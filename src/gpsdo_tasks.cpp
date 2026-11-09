@@ -80,6 +80,8 @@ float         g_ltic_voltage   = 0.0f;
  * once and let every reader use the latch: the two paths then agree with each
  * other and with the loop by construction, whenever they happen to be drawn. */
 static float  s_ltic_qerr_ns   = 0.0f;
+static bool   s_ltic_qerr_valid = false; /* validity of the qErr captured with Vphase */
+static bool   s_ltic_held       = false; /* true when the previous accepted Vphase is reused */
 
 /* ltic_read_fast — read PA1 (the TIC ramp) ~50 µs after the PPS edge, from
  * vFreqRelayTask (which is woken directly by the GPS-PPS ISR). Oversamples
@@ -150,14 +152,18 @@ void ltic_read_fast(void)
     int16_t accepted;
     if (last_ok < 0 || abs(med - last_ok) <= thr) {
         accepted = med;  pending = -1;
+        s_ltic_held = false;
     } else if (pending >= 0 && abs(med - pending) <= thr) {
         accepted = med;  pending = -1;
+        s_ltic_held = false;
     } else {
         pending = med;   accepted = last_ok;
+        s_ltic_held = true;
     }
     last_ok = accepted;
     g_ltic_adc_avg = accepted;
     g_ltic_voltage = ((float)accepted / 4096.0f) * 3.3f;
+    s_ltic_qerr_valid = g_qerr_enable && g_qerr_valid;
     s_ltic_qerr_ns = ubx_timtp_correction_ns();   /* this pulse's, latched */
     /* ...and tell the loop which pulse it belongs to, so it can use THIS number
      * instead of re-deriving one that measured 3x noisier. See
@@ -726,14 +732,9 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
                 p=sa(buf,p,"LSB/C");
             }
         }
-        /* qErr is shared: the sawtooth is removed from dph whatever is steering
-         * (both LTIC branches subtract it), so the log must show what was
-         * subtracted or the phase figure cannot be checked afterwards. */
-        if (g_qerr_enable) {                          /* sawtooth correction */
-            p=sa(buf,p," qErr=");
-            if (g_qerr_valid) { p=sd(buf,p,(double)g_qerr_ns,1); p=sa(buf,p,"ns"); }
-            else              { p=sa(buf,p,"(wait)"); }
-        }
+        /* qErr is reported beside Vphase below, using the value latched on
+         * this LTIC read cycle rather than whatever TIM-TP frame is latest
+         * when the human report happens to be printed. */
     } else {
         p=sa(buf,p,"\r\nLearn: off");
     }
@@ -751,6 +752,16 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
     p=sd(buf,p,(double)g_ltic_voltage,3);
     p=sa(buf,p,"V");
 
+    p=sa(buf,p," qErr:");
+    if (!g_qerr_enable) {
+        p=sa(buf,p,"off");
+    } else if (s_ltic_qerr_valid) {
+        p=sd(buf,p,(double)s_ltic_qerr_ns,1);
+        p=sa(buf,p,"ns");
+    } else {
+        p=sa(buf,p,"wait");
+    }
+
     {
         double ph_ns = 0.0;
         bool ok = ltic_display_phase(&ph_ns);
@@ -765,6 +776,7 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
             }
         }
     }
+    if (s_ltic_held) p=sa(buf,p," LTIC:held");
 #endif
     /* CPU load, appended LAST on purpose: every reader of this line — the
      * tuner, the log scrapers — searches for its field rather than anchoring at
