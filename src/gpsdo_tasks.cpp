@@ -91,57 +91,641 @@ static bool   s_ltic_held       = false; /* true when the previous accepted Vpha
  * through leakage (~25 ms << 1 s pulse spacing), and driving the pin low was
  * both unnecessary and a way to corrupt the very charge we want to measure.
  * The pin stays INPUT_ANALOG for the whole life of the program. */
-void ltic_read_fast(void)
+
+extern volatile uint32_t g_pps_ccr3;
+
+#define LTIC_PRECHARGE_TICKS  600u
+#define LTIC_PRE_TICKS        100u
+#define LTIC_SETTLE_TICKS      50u
+#define LTIC_WAIT_TICKS       200u
+#define LTIC_REACH_TICKS     3000u
+#define LTIC_CARRY_TICKS    10000u
+#define LTIC_FIT_SLACK          3u
+#define LTIC_FIT_MIN           16
+#define LTIC_FIT_OUTLIER      6.0f
+#define LTIC_FIT_DROPS         20   /* upstream robust fit: isolated glitches may be dropped */
+#define LTIC_FIT_THIRD       6.0f   /* minimum offset for one periodic third [ADC codes] */
+#define LTIC_FIT_THIRD_SIG   3.0f   /* and minimum significance versus burst noise */
+#define LTIC_BEND_MAX        3.5f   /* edge bend must differ this much from board's normal */
+#define LTIC_BEND_TRACK        32   /* slow bend-reference tracking time [bursts] */
+#define LTIC_BEND_CLIP       1.0f   /* max one burst contributes to slow tracking [codes] */
+#define LTIC_BEND_WIN          15   /* median window for a sustained bend-level change */
+#define LTIC_HOLD_MAX           3u
+#define LTIC_VREFINT_CH        17u
+#define LTIC_ADC_GUARD       1000u
+#define LTIC_MASK_GUARD      1000u
+#define LTIC_SPIN_GUARD     50000u
+
+static_assert(LTIC_EDGE_N >= LTIC_FIT_MIN &&
+              LTIC_EDGE_N >= LTIC_OVERSAMPLE &&
+              LTIC_EDGE_N <= 64,
+              "LTIC edge buffer/fitted-mask size");
+static_assert(LTIC_ADC_CHANNEL < 10, "LTIC ADC channel must use SMPR2");
+
+#if defined(ADC1_COMMON)
+  #define LTIC_ADC_COMMON ADC1_COMMON
+#elif defined(ADC123_COMMON)
+  #define LTIC_ADC_COMMON ADC123_COMMON
+#else
+  #define LTIC_ADC_COMMON ADC
+#endif
+
+uint8_t g_ltic_read_mode = LTIC_READ_EDGE;
+float    g_ltic_bend = 0.0f;
+float    g_ltic_bend_ref = 0.0f;
+uint32_t g_ltic_bend_rejects = 0u;
+uint32_t g_ltic_third_rejects = 0u;
+
+static uint32_t s_ltic_cap1 = 0u, s_ltic_cap0 = 0u;
+static bool     s_ltic_cap_ok = false;
+static uint32_t s_ltic_tref = 0u;
+static int16_t  s_ltic_bvref = -1;
+static uint8_t  s_ltic_bn = 0u;
+static int16_t  s_ltic_code[LTIC_EDGE_N];
+static uint16_t s_ltic_t[LTIC_EDGE_N];
+static uint8_t  s_ltic_dur[LTIC_EDGE_N];
+
+static void ltic_adc_on(void)
 {
-    /* THE WHOLE MEASUREMENT IS ATOMIC AGAINST OTHER TASKS, AND IT HAD TO BE.
-     *
-     * This part is 50 µs of settling followed by one discarded settling
-     * conversion and the retained median burst, and both
-     * halves were interruptible by any other task. Two things follow from that,
-     * and both were measured on the bench rather than reasoned about here:
-     *
-     * 1. THE ADC IS SHARED. PA1 is ADC1_IN1 and PIN_VCTL_ADC (PB1) is
-     *    ADC1_IN9 - one ADC on this part - and the core's analogRead()
-     *    reconfigures the channel on a shared handle and is not reentrant.
-     *    ControlTask reads Vctl/Vcc/Vdd every 200 ms with no interlock at all.
-     *    The 03.09 10:08 capture caught the consequence on the harmless side:
-     *    Vctl, a 10-deep moving average, dropped to exactly 0.900 of its value
-     *    seven times - which is one conversion returning zero, to four figures
-     *    (1.800 -> 1.620). On this side the same collision corrupts a PHASE.
-     * 2. THE 50 µs IS A DEADLINE, not a delay. The ramp decays with a ~5 ms
-     *    leakage constant, so a read that slips by 1 ms lands 20 % down it.
-     *    A task switch inside the settle was therefore a 20 % phase error with
-     *    no outward sign.
-     *
-     * Suspending the scheduler fixes both without a mutex and without the PPS
-     * path ever waiting on anything: no task can run here, so no task can touch
-     * the ADC or displace the deadline. INTERRUPTS STAY ENABLED - the PPS
-     * capture, the timers and SysTick are untouched - and the section is about
-     * 350 µs, which is 7 % of the leakage constant and 0.035 % of a second.
-     *
-     * ControlTask does the same around its own ADC measurements, so the cheap
-     * side yields to the deadline instead of the other way round.
-     * A mutex was considered and rejected: the only correct timeout on this
-     * side is zero, and a zero-timeout take that fails leaves the choice
-     * between racing anyway and dropping a phase measurement. */
+    RCC->APB2ENR |= RCC_APB2ENR_ADC1EN;
+    (void)RCC->APB2ENR;
+    LTIC_ADC_COMMON->CCR = (LTIC_ADC_COMMON->CCR & ~ADC_CCR_ADCPRE)
+                         | ADC_CCR_ADCPRE_0 | ADC_CCR_TSVREFE;
+    ADC1->CR1 = 0u;
+    ADC1->SMPR1 |= (7u << (3u * (LTIC_VREFINT_CH - 10u)));
+    ADC1->SMPR2 = (ADC1->SMPR2 & ~(7u << (3u * LTIC_ADC_CHANNEL)))
+                | (1u << (3u * LTIC_ADC_CHANNEL));
+    ADC1->SQR1 = 0u;
+    ADC1->SQR3 = LTIC_ADC_CHANNEL;
+    ADC1->CR2  = ADC_CR2_EOCS | ADC_CR2_ADON;
+}
+
+static void ltic_adc_off(void)
+{
+    ADC1->CR2 = 0u;
+    RCC->APB2RSTR |= RCC_APB2RSTR_ADCRST;
+    RCC->APB2RSTR &= ~RCC_APB2RSTR_ADCRST;
+    RCC->APB2ENR &= ~RCC_APB2ENR_ADC1EN;
+}
+
+static inline int32_t ltic_adc_conv(void)
+{
+    ADC1->CR2 = ADC_CR2_EOCS | ADC_CR2_ADON | ADC_CR2_SWSTART;
+    for (uint32_t g = 0u; !(ADC1->SR & ADC_SR_EOC); )
+        if (++g > LTIC_ADC_GUARD) return -1;
+    return (int32_t)(ADC1->DR & 0x0FFFu);
+}
+
+static int16_t ltic_precharge(void)
+{
+    ADC1->SQR3 = LTIC_VREFINT_CH;
+    int32_t v = ltic_adc_conv();
+    ADC1->SQR3 = LTIC_ADC_CHANNEL;
+    return (int16_t)v;
+}
+
+static uint8_t ltic_burst(uint32_t ref)
+{
+    uint8_t n = 0u;
+    while (n < LTIC_EDGE_N) {
+        uint32_t a = TIM2->CNT;
+        int32_t v = ltic_adc_conv();
+        uint32_t b = TIM2->CNT;
+        if (v < 0) break;
+
+        uint32_t t = a - ref;
+        uint32_t d = b - a;
+        s_ltic_code[n] = (int16_t)v;
+        s_ltic_t[n] = (uint16_t)(t > 65535u ? 65535u : t);
+        s_ltic_dur[n] = (uint8_t)(d > 255u ? 255u : d);
+        ++n;
+    }
+    return n;
+}
+
+static int ltic_spin_to(uint32_t at)
+{
+    for (uint32_t g = 0u; (int32_t)(TIM2->CNT - at) < 0; ) {
+        if (g_pps_ccr3 != s_ltic_cap1) return 1;
+        if (++g > LTIC_SPIN_GUARD) return 2;
+    }
+    return (g_pps_ccr3 == s_ltic_cap1) ? 0 : 1;
+}
+
+bool ltic_edge_sync(void)
+{
+    if (g_ltic_read_mode != LTIC_READ_EDGE) return false;
+    if (!s_ltic_cap_ok ||
+        g_pps_ccr3 != s_ltic_cap1 ||
+        (xEventGroupGetBits(xSysEvents) & EVT_TUNNEL_MODE))
+        return false;
+
+    const uint32_t sec = s_ltic_cap1 - s_ltic_cap0;
+    const uint32_t ms = sec / 1000u;
+    if (ms == 0u) return false;
+
+    const uint32_t edge = s_ltic_cap1 + sec;
+    const int32_t rem = (int32_t)(edge - TIM2->CNT);
+    if (rem < 3 * (int32_t)ms || rem > (int32_t)sec) return false;
+
+    vTaskDelay(pdMS_TO_TICKS((uint32_t)rem / ms - 1u));
+
+    bool got = false;
+    int why = 0;
+
     vTaskSuspendAll();
+    ltic_adc_on();
 
-    /* Settle onto the ramp peak. Charging ends on the picPPS edge, at most
-     * ~2 µs after the GPS-PPS edge that woke the caller; 50 µs clears the
-     * widest pulse while sitting only ~1 % down the ~5 ms leakage decay. */
-    delayMicroseconds(50);
+    why = ltic_spin_to(edge - LTIC_PRECHARGE_TICKS);
+    if (why == 0) {
+        s_ltic_bvref = ltic_precharge();
+        why = ltic_spin_to(edge - LTIC_PRE_TICKS);
+        if (why == 0) {
+            taskENTER_CRITICAL();
+            __disable_irq();
 
-    int16_t samples[LTIC_OVERSAMPLE];
-    int16_t med =
-        gpsdo_adc_read_median_settled(PIN_LTIC_VPHASE,
-                                      samples,
-                                      LTIC_OVERSAMPLE);
+            if (g_pps_ccr3 == s_ltic_cap1) {
+                uint32_t g = 0u;
+                while (!(TIM2->SR & TIM_SR_CC3IF)
+                       && (int32_t)(TIM2->CNT - (edge + LTIC_WAIT_TICKS)) <= 0
+                       && ++g <= LTIC_MASK_GUARD) {
+                }
 
+                if (TIM2->SR & TIM_SR_CC3IF) {
+                    s_ltic_tref = TIM2->CNT;
+                    g = 0u;
+                    while ((int32_t)(TIM2->CNT -
+                                     (s_ltic_tref + LTIC_SETTLE_TICKS)) < 0
+                           && ++g <= LTIC_MASK_GUARD) {
+                    }
+
+                    __enable_irq();
+                    s_ltic_bn = ltic_burst(s_ltic_tref);
+                    got = true;
+                }
+            }
+
+            __enable_irq();
+            taskEXIT_CRITICAL();
+        }
+    }
+
+    ltic_adc_off();
     xTaskResumeAll();
+    (void)why;
+    return got;
+}
 
-    g_ltic_adc_raw = med;
+static int16_t ltic_median(const int16_t *x, int n)
+{
+    static int16_t sorted[LTIC_EDGE_N];
+    if (n <= 0) return 0;
+    for (int i = 0; i < n; ++i) {
+        int16_t v = x[i];
+        int j = i;
+        while (j > 0 && sorted[j - 1] > v) {
+            sorted[j] = sorted[j - 1];
+            --j;
+        }
+        sorted[j] = v;
+    }
+    return sorted[n / 2];
+}
 
-    static int16_t last_ok = -1, pending = -1;
+/* Median of v[0..n-1], sorting in place. */
+static float ltic_fmedian(float *v, int n)
+{
+    for (int i = 1; i < n; ++i) {
+        const float a = v[i];
+        int j = i;
+        while (j > 0 && v[j - 1] > a) {
+            v[j] = v[j - 1];
+            --j;
+        }
+        v[j] = a;
+    }
+    return (n & 1) ? v[n / 2]
+                   : 0.5f * (v[n / 2 - 1] + v[n / 2]);
+}
+
+/* Upstream periodic-third rejection. */
+static int ltic_third(const float *r, uint64_t use, int n, float *off)
+{
+    static float v[LTIC_EDGE_N];
+    float gm[3];
+    *off = 0.0f;
+
+    for (int g = 0; g < 3; ++g) {
+        int c = 0;
+        for (int i = g; i < n; i += 3)
+            if ((use >> i) & 1u)
+                v[c++] = r[i];
+        if (c < LTIC_FIT_MIN / 2) return -1;
+        gm[g] = ltic_fmedian(v, c);
+    }
+
+    int m = 0;
+    for (int i = 0; i < n; ++i)
+        if ((use >> i) & 1u)
+            v[m++] = fabsf(r[i] - gm[i % 3]);
+
+    const float noise = 1.4826f * ltic_fmedian(v, m);
+
+    int worst = 0;
+    float other_diff = 0.0f;
+    for (int g = 0; g < 3; ++g) {
+        const float a = gm[(g + 1) % 3];
+        const float b = gm[(g + 2) % 3];
+        const float o = gm[g] - 0.5f * (a + b);
+        if (worst == 0 || fabsf(o) > fabsf(*off)) {
+            *off = o;
+            other_diff = fabsf(a - b);
+            worst = g + 1;
+        }
+    }
+
+    const float thr =
+        fmaxf(LTIC_FIT_THIRD, LTIC_FIT_THIRD_SIG * noise);
+
+    if (fabsf(*off) <= thr) return 0;
+    if (other_diff > fminf(thr, 0.5f * fabsf(*off))) return 0;
+
+    const float mid =
+        0.5f * (gm[worst % 3] + gm[(worst + 1) % 3]);
+
+    int c = 0, k = 0;
+    for (int i = worst - 1; i < n; i += 3) {
+        if ((use >> i) & 1u) {
+            ++c;
+            if ((r[i] - mid) * *off > 0.5f * *off * *off)
+                ++k;
+        }
+    }
+
+    if (3 * k < 2 * c) return 0;
+    return worst;
+}
+
+static bool ltic_fit(const int16_t *x, const uint16_t *t, const uint8_t *dur,
+                     int n, bool bend_gate, float bend_ref,
+                     float *bend_out, bool *bend_rejected,
+                     int *third_out, float *third_off_out,
+                     float *level, float *slope)
+{
+    static float resid[LTIC_EDGE_N];
+    static float work[LTIC_EDGE_N];
+
+    *bend_out = 0.0f;
+    *bend_rejected = false;
+    *third_out = -1;
+    *third_off_out = 0.0f;
+
+    if (n < LTIC_FIT_MIN) return false;
+
+    uint8_t dmin = 255u;
+    for (int i = 0; i < n; ++i)
+        if (dur[i] < dmin) dmin = dur[i];
+
+    uint64_t use = 0u;
+    for (int i = 0; i < n; ++i)
+        if (dur[i] <= (uint8_t)(dmin + LTIC_FIT_SLACK))
+            use |= ((uint64_t)1u << i);
+
+    bool third_judged = false;
+
+    for (int drop = 0; ; ++drop) {
+        int m = 0;
+        float st = 0.0f, sx = 0.0f;
+
+        for (int i = 0; i < n; ++i) if ((use >> i) & 1u) {
+            ++m;
+            st += (float)t[i];
+            sx += (float)x[i];
+        }
+        if (m < LTIC_FIT_MIN) return false;
+
+        const float mt = st / (float)m;
+        const float mx = sx / (float)m;
+
+        float stt = 0.0f, stx = 0.0f;
+        for (int i = 0; i < n; ++i) if ((use >> i) & 1u) {
+            const float dt = (float)t[i] - mt;
+            stt += dt * dt;
+            stx += dt * ((float)x[i] - mx);
+        }
+        if (!(stt > 0.0f)) return false;
+
+        const float k = stx / stt;
+        const float at = mx - k * mt;
+
+        int nr = 0;
+        for (int i = 0; i < n; ++i) if ((use >> i) & 1u) {
+            const float r = (float)x[i] - (at + k * (float)t[i]);
+            resid[i] = r;
+
+            int j = nr++;
+            while (j > 0 && work[j - 1] > r) {
+                work[j] = work[j - 1];
+                --j;
+            }
+            work[j] = r;
+        }
+
+        const float rmed = (nr & 1)
+            ? work[nr / 2]
+            : 0.5f * (work[nr / 2 - 1] + work[nr / 2]);
+
+        int na = 0, worst = -1;
+        float worst_abs = 0.0f;
+
+        for (int i = 0; i < n; ++i) if ((use >> i) & 1u) {
+            const float a = fabsf(resid[i] - rmed);
+
+            if (a > worst_abs) {
+                worst_abs = a;
+                worst = i;
+            }
+
+            int j = na++;
+            while (j > 0 && work[j - 1] > a) {
+                work[j] = work[j - 1];
+                --j;
+            }
+            work[j] = a;
+        }
+
+        const float mad = 1.4826f * ((na & 1)
+            ? work[na / 2]
+            : 0.5f * (work[na / 2 - 1] + work[na / 2]));
+
+        if (!third_judged) {
+            third_judged = true;
+            *third_out = ltic_third(resid, use, n, third_off_out);
+
+            if (*third_out > 0) {
+                for (int i = *third_out - 1; i < n; i += 3)
+                    use &= ~((uint64_t)1u << i);
+
+                drop = -1;
+                continue;
+            }
+        }
+
+        if (worst_abs <= fmaxf(LTIC_FIT_OUTLIER, 4.0f * mad)) {
+            float q3[3] = { 0.0f, 0.0f, 0.0f };
+            float t0 = 0.0f, t1 = 0.0f, dd = 0.0f;
+            int c3[3] = { 0, 0, 0 };
+            int j = 0, ip = -1;
+
+            for (int i = 0; i < n; ++i)
+                if ((use >> i) & 1u) {
+                    const int gi = (3 * j) / m;
+                    if (j++ == 0) t0 = (float)t[i];
+                    t1 = (float)t[i];
+                    q3[gi] += resid[i];
+                    c3[gi]++;
+
+                    if (ip >= 0) {
+                        const float e = resid[i] - resid[ip];
+                        dd += e * e;
+                    }
+                    ip = i;
+                }
+
+            const float q =
+                0.5f * (q3[0] / (float)c3[0] +
+                        q3[2] / (float)c3[2]) -
+                q3[1] / (float)c3[1];
+
+            const float h = 0.5f * (t1 - t0);
+            if (!(h > 0.0f) || m < 2) return false;
+
+            const float sn =
+                sqrtf(dd / (2.0f * (float)(m - 1)));
+
+            const float g =
+                2.25f * mt * mt / (h * h) - 0.75f;
+
+            const float bend = q * g;
+
+            *level = at;
+            *slope = k;
+            *bend_out = bend;
+
+            if (bend_gate &&
+                fabsf(q - bend_ref / g) >
+                    5.0f * sn * sqrtf(4.5f / (float)m) &&
+                fabsf(bend - bend_ref) > LTIC_BEND_MAX) {
+                *bend_rejected = true;
+                return false;
+            }
+
+            return at > -0.5f && at < 4095.5f;
+        }
+
+        if (drop >= LTIC_FIT_DROPS || worst < 0)
+            return false;
+
+        use &= ~((uint64_t)1u << worst);
+    }
+}
+
+static float ltic_bend_track(float ref, float bend,
+                             float level, float lo, float hi)
+{
+    if (!(level >= lo && level <= hi))
+        return ref;
+
+    float e = bend - ref;
+
+    if (e >  LTIC_BEND_CLIP) e =  LTIC_BEND_CLIP;
+    if (e < -LTIC_BEND_CLIP) e = -LTIC_BEND_CLIP;
+
+    return ref + e / (float)LTIC_BEND_TRACK;
+}
+
+typedef struct {
+    float b[LTIC_BEND_WIN];
+    uint8_t n, i;
+} ltic_bend_win_t;
+
+static float ltic_bend_follow(float ref, float bend,
+                              float level, float lo, float hi,
+                              ltic_bend_win_t *w)
+{
+    if (!(level >= lo && level <= hi))
+        return ref;
+
+    w->b[w->i] = bend;
+    w->i = (uint8_t)((w->i + 1u) % LTIC_BEND_WIN);
+
+    if (w->n < LTIC_BEND_WIN)
+        w->n++;
+
+    if (w->n == LTIC_BEND_WIN) {
+        static float v[LTIC_BEND_WIN];
+
+        for (int k = 0; k < LTIC_BEND_WIN; ++k)
+            v[k] = w->b[k];
+
+        const float med = ltic_fmedian(v, LTIC_BEND_WIN);
+
+        if (fabsf(med - ref) > LTIC_BEND_MAX)
+            return med;
+    }
+
+    return ltic_bend_track(ref, bend, level, lo, hi);
+}
+
+static void ltic_band_codes(float *lo, float *hi)
+{
+    float vlo = 0.02f, vhi = 3.28f;
+
+    if (g_ltic.range_ns > 1.0f && g_ltic.ns_per_volt > 1.0f) {
+        const float span_v = g_ltic.range_ns / g_ltic.ns_per_volt;
+        const float a = g_ltic.zero_offset - 0.55f * span_v;
+        const float b = g_ltic.zero_offset + 0.55f * span_v;
+
+        if (a > vlo) vlo = a;
+        if (b < vhi) vhi = b;
+    }
+
+    *lo = vlo * (4096.0f / 3.3f);
+    *hi = vhi * (4096.0f / 3.3f);
+}
+
+void ltic_read_fast(bool synced)
+{
+    const uint32_t cap = g_pps_ccr3;
+    const bool fresh = (cap != s_ltic_cap1);
+
+    if (fresh) {
+        s_ltic_cap0 = s_ltic_cap1;
+        s_ltic_cap1 = cap;
+        const uint32_t d = s_ltic_cap1 - s_ltic_cap0;
+        s_ltic_cap_ok = (d > FREQ_LOWER && d < FREQ_UPPER);
+    } else {
+        s_ltic_cap_ok = false;
+    }
+
+    float est = 0.0f;
+    bool hold = false;
+
+    static uint8_t s_hold = 0u;
+    static float s_last_slope_per_tick = 0.0f;
+    static bool s_last_slope_ok = false;
+    static float s_bend_ref = 0.0f;
+    static ltic_bend_win_t s_bend_win = {};
+
+    if (g_ltic_read_mode == LTIC_READ_MEDIAN) {
+        vTaskSuspendAll();
+        delayMicroseconds(50);
+
+        int16_t samples[LTIC_OVERSAMPLE];
+        int16_t med =
+            gpsdo_adc_read_median_settled(PIN_LTIC_VPHASE,
+                                          samples,
+                                          LTIC_OVERSAMPLE);
+
+        xTaskResumeAll();
+
+        est = (float)med;
+        synced = false;
+    } else {
+        int32_t lag = 0;
+
+        if (!synced) {
+            vTaskSuspendAll();
+            ltic_adc_on();
+            delayMicroseconds(10);
+            s_ltic_bvref = ltic_precharge();
+
+            taskENTER_CRITICAL();
+            s_ltic_tref = fresh ? cap : TIM2->CNT;
+            s_ltic_bn = ltic_burst(s_ltic_tref);
+            taskEXIT_CRITICAL();
+
+            ltic_adc_off();
+            xTaskResumeAll();
+        } else {
+            lag = (int32_t)(s_ltic_tref - cap);
+        }
+
+        const int n = (int)s_ltic_bn;
+        const int16_t med = ltic_median(s_ltic_code, n);
+        est = (float)med;
+
+        const bool known =
+            fresh && n > 0 && lag >= 0 && lag < (int32_t)LTIC_PRE_TICKS;
+
+        if (known && lag != 0) {
+            for (int i = 0; i < n; ++i) {
+                uint32_t tt = (uint32_t)s_ltic_t[i] + (uint32_t)lag;
+                s_ltic_t[i] = (uint16_t)(tt > 65535u ? 65535u : tt);
+            }
+        }
+
+        const bool timed =
+            known && n > 0 && s_ltic_t[0] <= LTIC_REACH_TICKS;
+
+        float level = 0.0f, slope = 0.0f, bend = 0.0f;
+        float third_off = 0.0f;
+        bool bend_rejected = false;
+        int third = -1;
+
+        const bool fit_ok =
+            timed && ltic_fit(s_ltic_code, s_ltic_t, s_ltic_dur,
+                              n, synced, s_bend_ref,
+                              &bend, &bend_rejected,
+                              &third, &third_off,
+                              &level, &slope);
+
+        if (third > 0)
+            ++g_ltic_third_rejects;
+
+        if (timed && synced && (fit_ok || bend_rejected)) {
+            float lo, hi;
+            ltic_band_codes(&lo, &hi);
+
+            s_bend_ref =
+                ltic_bend_follow(s_bend_ref, bend, level,
+                                 lo, hi, &s_bend_win);
+
+            g_ltic_bend = bend;
+            g_ltic_bend_ref = s_bend_ref;
+
+            if (bend_rejected)
+                ++g_ltic_bend_rejects;
+        }
+
+        (void)third_off;
+
+        if (fit_ok) {
+            est = level;
+            s_last_slope_per_tick = slope;
+            s_last_slope_ok = true;
+        } else if (known && n > 0 && s_last_slope_ok) {
+            const int mid = n - 1 - n / 2;
+            if (s_ltic_t[mid] <= LTIC_CARRY_TICKS)
+                est = (float)med -
+                      s_last_slope_per_tick * (float)s_ltic_t[mid];
+        }
+
+        if (fit_ok && synced) {
+            s_hold = 0u;
+        } else if (fresh && s_hold < LTIC_HOLD_MAX) {
+            ++s_hold;
+            hold = true;
+        }
+    }
+
+    if (est < 0.0f) est = 0.0f;
+    if (est > 4095.0f) est = 4095.0f;
+
+    g_ltic_adc_raw = (int16_t)lroundf(est);
+
+    static float last_ok = -1.0f, pending = -1.0f;
+
     int16_t thr = 120;
     if (g_ltic.range_ns > 1.0f && g_ltic.ns_per_volt > 1.0f) {
         float span_v = g_ltic.range_ns / g_ltic.ns_per_volt;
@@ -149,37 +733,37 @@ void ltic_read_fast(void)
         if (thr < 60)  thr = 60;
         if (thr > 400) thr = 400;
     }
-    int16_t accepted;
-    if (last_ok < 0 || abs(med - last_ok) <= thr) {
-        accepted = med;  pending = -1;
+
+    float accepted;
+    if (hold && last_ok >= 0.0f) {
+        accepted = last_ok;
+        s_ltic_held = true;
+    } else if (last_ok < 0.0f || fabsf(est - last_ok) <= (float)thr) {
+        accepted = est;
+        pending = -1.0f;
         s_ltic_held = false;
-    } else if (pending >= 0 && abs(med - pending) <= thr) {
-        accepted = med;  pending = -1;
+    } else if (pending >= 0.0f && fabsf(est - pending) <= (float)thr) {
+        accepted = est;
+        pending = -1.0f;
         s_ltic_held = false;
     } else {
-        pending = med;   accepted = last_ok;
+        pending = est;
+        accepted = last_ok;
         s_ltic_held = true;
     }
+
     last_ok = accepted;
-    g_ltic_adc_avg = accepted;
-    g_ltic_voltage = ((float)accepted / 4096.0f) * 3.3f;
+    g_ltic_adc_avg = (int16_t)lroundf(accepted);
+    g_ltic_voltage = (accepted / 4096.0f) * 3.3f;
+
+    /* Build-62 qErr semantics intentionally retained here: when Vphase is
+     * held, qErr still advances to the current pulse. Build 63 fixes that
+     * pairing separately; keep it unfixed here so B->C remains measurable. */
     s_ltic_qerr_valid = g_qerr_enable && g_qerr_valid;
-    s_ltic_qerr_ns = ubx_timtp_correction_ns();   /* this pulse's, latched */
-    /* ...and tell the loop which pulse it belongs to, so it can use THIS number
-     * instead of re-deriving one that measured 3x noisier. See
-     * ubx_timtp_latch(). */
+    s_ltic_qerr_ns = ubx_timtp_correction_ns();
     ubx_timtp_latch(gFreqSnap.ppscount);
 
 #ifdef GPSDO_LTIC_ACTIVE_RESET
-    /* Active discharge for the current-source ramp detector. The classic RC
-     * Kaashoek detector self-clears through leakage and must NOT be driven low
-     * (it corrupts the charge being measured), so this is OFF by default and
-     * only compiled in for the current-source variant, where the diode-hold
-     * node has no leakage path and the cap would otherwise stay charged from
-     * the previous cycle. We read first (above), THEN pulse PA1 low to zero the
-     * cap, then hand the pin straight back to analogue input so the next FF
-     * pulse starts from a clean zero. Reset happens ~immediately after the read,
-     * ~1 s before the next pulse, so there is ample settle time. */
     pinMode(PIN_LTIC_VPHASE, OUTPUT);
     digitalWrite(PIN_LTIC_VPHASE, LOW);
     delayMicroseconds(LTIC_RESET_US);
@@ -250,7 +834,6 @@ void vSensorTask(void *pvParameters)
     vTaskSuspendAll();
     analogRead(PIN_LTIC_VPHASE);   /* dummy read to settle ADC mux */
     xTaskResumeAll();
-    ltic_read_fast();              /* no discharge; pin stays analog */
     /* PA1 setup only; external detector presence is not inferable here. */
 #endif
 

@@ -271,6 +271,13 @@ extern volatile uint16_t g_svin_acc_m;       /* current mean 3D accuracy [m] */
 #ifdef GPSDO_LTIC
   extern volatile bool  g_ltic_must_read;   /* set by PPS capture ISR   */
   extern int16_t        g_ltic_adc_raw;     /* last ADC reading          */
-  extern int16_t        g_ltic_adc_avg;     /* 10-sample moving average  */
-  extern float          g_ltic_voltage;     /* averaged voltage (V)      */
+  extern int16_t        g_ltic_adc_avg;     /* published ADC reading      */
+  extern float          g_ltic_voltage;     /* published voltage (V)      */
+  #define LTIC_READ_MEDIAN  0u
+  #define LTIC_READ_EDGE    1u
+  extern uint8_t        g_ltic_read_mode;   /* LRM, not saved; default edge */
+  extern float          g_ltic_bend;        /* last measured edge bend [ADC codes] */
+  extern float          g_ltic_bend_ref;    /* learned normal bend [ADC codes] */
+  extern uint32_t       g_ltic_bend_rejects;/* bursts rejected by bend gate */
+  extern uint32_t       g_ltic_third_rejects;/* bursts with one periodic third removed */
 #endif

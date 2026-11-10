@@ -138,7 +138,10 @@ void gpsdo_calc_averages(FreqData_t *f)
 /* -----------------------------------------------------------------------
  * vFreqRelayTask
  * ----------------------------------------------------------------------- */
-extern void ltic_read_fast(void);
+#ifdef GPSDO_LTIC
+extern bool ltic_edge_sync(void);
+extern void ltic_read_fast(bool synced);
+#endif
 
 void vFreqRelayTask(void *pvParameters)
 {
@@ -147,11 +150,14 @@ void vFreqRelayTask(void *pvParameters)
 
     for (;;)
     {
-        /* Block until ISR notifies us (2 s safety timeout) */
+#ifdef GPSDO_LTIC
+        const bool ltic_synced = ltic_edge_sync();
+#endif
+
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(2000));
 
 #ifdef GPSDO_LTIC
-        /* FAST LTIC READ — must happen HERE, microseconds after the PPS edge.
+        /* Convert this pulse's detector acquisition into the published value.
          * The Kaashoek ramp on C13 charges during the FF pulse (width = phase,
          * ≤ ~2 µs) and its peak then holds under ~1 ms before the ~25 ms
          * leakage decay pulls it down (confirmed on Marek's scope). The old
@@ -162,14 +168,7 @@ void vFreqRelayTask(void *pvParameters)
          * The end of the pulse is at most ~2 µs after the edge and the peak
          * holds ~1 ms, so a ~300 µs settle catches the top for any phase. */
         {
-            /* Charging STARTS on the GPS-PPS edge (this ISR's trigger) and
-             * ENDS on the picPPS edge — so the ramp PEAK is at the END of the
-             * pulse, [phase] µs after the edge, phase ≤ ~2 µs across the
-             * working window. ltic_read_fast() waits past the widest pulse
-             * (~50 µs, done inside it where Arduino timing is available) then
-             * samples the peak. No discharge: the diode blocks and the ~25 ms
-             * leakage clears the cap before the next 1 Hz pulse. */
-            ltic_read_fast();
+            ltic_read_fast(ltic_synced);
         }
 #endif
 

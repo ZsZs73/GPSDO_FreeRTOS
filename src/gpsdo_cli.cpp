@@ -271,6 +271,7 @@ static void print_help(void)
     cli_putln("  -- LTIC (algo 10) phase-discipline params --");
     cli_putln("  LC          LTIC self-Calibrate (ns/V, offset, range)");
     cli_putln("  LL          List all LTIC params + state");
+    cli_putln("  LRM [0|1]   LTIC read: 1=edge fit (default), 0=15-sample median");
     cli_putln("  LNV/LZO/LRN cal: ns/V, zero-offset V, range ns");
     cli_putln("  AQP/I/D/L   ACQ PID Kp/Ki/Kd/I_LIMIT");
     cli_putln("  DPP/I/D/L   DPLL PID Kp/Ki/Kd/I_LIMIT");
@@ -1463,6 +1464,47 @@ if (cli_ieq(verb, "AV")) {
         }
         return;
     }
+    /* ---- LRM [0|1] — upstream LTIC A/B read selector ---------------- */
+    if (cli_ieq(verb, "LRM")) {
+#ifdef GPSDO_LTIC
+        if (arg != NULL) {
+            if ((arg[0] == '0' || arg[0] == '1') && arg[1] == '\0') {
+                g_ltic_read_mode = (uint8_t)(arg[0] - '0');
+            } else {
+                cli_reject("LRM: 1=edge fit (default), 0=15-sample median");
+                return;
+            }
+        }
+
+        char t[96];
+        if (g_ltic_read_mode == LTIC_READ_EDGE)
+            snprintf(t, sizeof(t),
+                     "ltic_read=1 (line through %u direct ADC conversions at the edge)",
+                     (unsigned)LTIC_EDGE_N);
+        else
+            snprintf(t, sizeof(t),
+                     "ltic_read=0 (median of %u analogRead samples)",
+                     (unsigned)LTIC_OVERSAMPLE);
+        cli_putln(t);
+
+        cli_puts("  bend=");
+        cli_putfloat(g_ltic_bend, 2);
+        cli_puts(" ref=");
+        cli_putfloat(g_ltic_bend_ref, 2);
+        cli_puts(" bendReject=");
+        cli_putint((int)g_ltic_bend_rejects);
+        cli_puts(" thirdDrop=");
+        cli_putint((int)g_ltic_third_rejects);
+        cli_putln("");
+
+        if (arg != NULL)
+            cli_putln("  not saved; boot default is edge fit");
+#else
+        cli_reject("LRM unavailable: LTIC not compiled");
+#endif
+        return;
+    }
+
     /* ---- LCV [volts] — ACQ centring target (0=use range middle) ---- */
     if (cli_ieq(verb, "LCV")) {
         if (arg == NULL) { cli_puts("centre_v="); cli_putfloat(g_ltic.centre_v, 3); }

@@ -27,6 +27,7 @@
  * These are ONLY accessed from ISR context — no mutex needed.
  * ----------------------------------------------------------------------- */
 static volatile bool  s_overflow_pending = false;
+volatile uint32_t g_pps_ccr3 = 0;   /* last hardware-captured PPS edge */
 static volatile uint32_t s_capture_value = 0;
 static volatile bool  s_capture_ready    = false;
 
@@ -61,6 +62,7 @@ extern "C" void Timer2_Capture_ISR(void)
 
     PpsEvent_t evt;
     evt.ccr_value     = TIM2->CCR3;
+    g_pps_ccr3        = evt.ccr_value;
     evt.overflow_flag = s_overflow_pending;
     s_overflow_pending = false;
 
