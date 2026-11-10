@@ -218,6 +218,11 @@ void ubx_timtp_latch(uint32_t ppscount)
     s_latch_pps = ppscount;
 }
 
+void ubx_timtp_latch_keep(uint32_t ppscount)
+{
+    s_latch_pps = ppscount; /* value/validity stay */
+}
+
 float ubx_timtp_correction_for_pps(uint32_t ppscount)
 {
     if (!g_qerr_enable || !g_qerr_valid) return 0.0f;

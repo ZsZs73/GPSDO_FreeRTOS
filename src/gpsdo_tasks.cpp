@@ -854,12 +854,15 @@ void ltic_read_fast(bool synced)
     g_ltic_adc_avg = (int16_t)lroundf(accepted);
     g_ltic_voltage = (accepted / 4096.0f) * 3.3f;
 
-    /* Build-62 qErr semantics intentionally retained here: when Vphase is
-     * kept, qErr still advances to the current pulse. The next, separate
-     * commit fixes that pairing. */
-    s_ltic_qerr_valid = g_qerr_enable && g_qerr_valid;
-    s_ltic_qerr_ns = ubx_timtp_correction_ns();
-    ubx_timtp_latch(gFreqSnap.ppscount);
+    /* A kept Vphase keeps the sawtooth correction that belongs to it.
+     * Only a newly accepted phase reading takes the current qErr. */
+    if (kept) {
+        ubx_timtp_latch_keep(gFreqSnap.ppscount);
+    } else {
+        s_ltic_qerr_valid = g_qerr_enable && g_qerr_valid;
+        s_ltic_qerr_ns = ubx_timtp_correction_ns();
+        ubx_timtp_latch(gFreqSnap.ppscount);
+    }
 
 #ifdef GPSDO_LTIC_ACTIVE_RESET
     pinMode(PIN_LTIC_VPHASE, OUTPUT);

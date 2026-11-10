@@ -104,6 +104,7 @@ extern volatile uint32_t g_qerr_latchlag[QERR_LAG_BINS];
  * should use the number the sampler already holds. This records it with the
  * pulse it belongs to so the loop can ask for exactly that one. */
 void ubx_timtp_latch(uint32_t ppscount);
+void ubx_timtp_latch_keep(uint32_t ppscount);
 float ubx_timtp_correction_for_pps(uint32_t ppscount);
 
 #ifdef __cplusplus
