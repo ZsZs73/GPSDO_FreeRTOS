@@ -136,6 +136,18 @@ float    g_ltic_bend_ref = 0.0f;
 uint32_t g_ltic_bend_rejects = 0u;
 uint32_t g_ltic_third_rejects = 0u;
 
+/* Upstream-style outcome counts. FreqRelay is the only writer; the CLI copies
+ * them with the scheduler held. Diagnostics only: no acceptance behavior. */
+static ltic_counts_t s_ltic_counts = {};
+
+enum {
+    LTIC_WHY_NONE = 0,
+    LTIC_WHY_FEW,
+    LTIC_WHY_OFF,
+    LTIC_WHY_BEND,
+    LTIC_WHY_OTHER
+};
+
 static uint32_t s_ltic_cap1 = 0u, s_ltic_cap0 = 0u;
 static bool     s_ltic_cap_ok = false;
 static uint32_t s_ltic_tref = 0u;
@@ -215,23 +227,32 @@ static int ltic_spin_to(uint32_t at)
 bool ltic_edge_sync(void)
 {
     if (g_ltic_read_mode != LTIC_READ_EDGE) return false;
+
     if (!s_ltic_cap_ok ||
         g_pps_ccr3 != s_ltic_cap1 ||
-        (xEventGroupGetBits(xSysEvents) & EVT_TUNNEL_MODE))
+        (xEventGroupGetBits(xSysEvents) & EVT_TUNNEL_MODE)) {
+        s_ltic_counts.untried++;
         return false;
+    }
 
     const uint32_t sec = s_ltic_cap1 - s_ltic_cap0;
     const uint32_t ms = sec / 1000u;
-    if (ms == 0u) return false;
+    if (ms == 0u) {
+        s_ltic_counts.untried++;
+        return false;
+    }
 
     const uint32_t edge = s_ltic_cap1 + sec;
     const int32_t rem = (int32_t)(edge - TIM2->CNT);
-    if (rem < 3 * (int32_t)ms || rem > (int32_t)sec) return false;
+    if (rem < 3 * (int32_t)ms || rem > (int32_t)sec) {
+        s_ltic_counts.untried++;
+        return false;
+    }
 
     vTaskDelay(pdMS_TO_TICKS((uint32_t)rem / ms - 1u));
 
     bool got = false;
-    int why = 0;
+    int why = 3;                            /* 1 early, 2 TIM2 stuck, 3 missed */
 
     vTaskSuspendAll();
     ltic_adc_on();
@@ -262,7 +283,11 @@ bool ltic_edge_sync(void)
                     __enable_irq();
                     s_ltic_bn = ltic_burst(s_ltic_tref);
                     got = true;
+                } else {
+                    why = (g > LTIC_MASK_GUARD) ? 2 : 3;
                 }
+            } else {
+                why = 1;
             }
 
             __enable_irq();
@@ -270,11 +295,16 @@ bool ltic_edge_sync(void)
         }
     }
 
+    if (got)           s_ltic_counts.caught++;
+    else if (why == 1) s_ltic_counts.early++;
+    else if (why == 2) s_ltic_counts.stuck++;
+    else               s_ltic_counts.missed++;
+
     ltic_adc_off();
     xTaskResumeAll();
-    (void)why;
     return got;
 }
+
 
 static int16_t ltic_median(const int16_t *x, int n)
 {
@@ -370,7 +400,7 @@ static bool ltic_fit(const int16_t *x, const uint16_t *t, const uint8_t *dur,
                      int n, bool bend_gate, float bend_ref,
                      float *bend_out, bool *bend_rejected,
                      int *third_out, float *third_off_out,
-                     float *level, float *slope)
+                     float *level, float *slope, uint8_t *why_out)
 {
     static float resid[LTIC_EDGE_N];
     static float work[LTIC_EDGE_N];
@@ -379,8 +409,12 @@ static bool ltic_fit(const int16_t *x, const uint16_t *t, const uint8_t *dur,
     *bend_rejected = false;
     *third_out = -1;
     *third_off_out = 0.0f;
+    *why_out = LTIC_WHY_NONE;
 
-    if (n < LTIC_FIT_MIN) return false;
+    if (n < LTIC_FIT_MIN) {
+        *why_out = LTIC_WHY_FEW;
+        return false;
+    }
 
     uint8_t dmin = 255u;
     for (int i = 0; i < n; ++i)
@@ -402,7 +436,10 @@ static bool ltic_fit(const int16_t *x, const uint16_t *t, const uint8_t *dur,
             st += (float)t[i];
             sx += (float)x[i];
         }
-        if (m < LTIC_FIT_MIN) return false;
+        if (m < LTIC_FIT_MIN) {
+            *why_out = LTIC_WHY_FEW;
+            return false;
+        }
 
         const float mt = st / (float)m;
         const float mx = sx / (float)m;
@@ -413,7 +450,10 @@ static bool ltic_fit(const int16_t *x, const uint16_t *t, const uint8_t *dur,
             stt += dt * dt;
             stx += dt * ((float)x[i] - mx);
         }
-        if (!(stt > 0.0f)) return false;
+        if (!(stt > 0.0f)) {
+            *why_out = LTIC_WHY_OTHER;
+            return false;
+        }
 
         const float k = stx / stt;
         const float at = mx - k * mt;
@@ -498,7 +538,10 @@ static bool ltic_fit(const int16_t *x, const uint16_t *t, const uint8_t *dur,
                 q3[1] / (float)c3[1];
 
             const float h = 0.5f * (t1 - t0);
-            if (!(h > 0.0f) || m < 2) return false;
+            if (!(h > 0.0f) || m < 2) {
+                *why_out = LTIC_WHY_OTHER;
+                return false;
+            }
 
             const float sn =
                 sqrtf(dd / (2.0f * (float)(m - 1)));
@@ -517,18 +560,26 @@ static bool ltic_fit(const int16_t *x, const uint16_t *t, const uint8_t *dur,
                     5.0f * sn * sqrtf(4.5f / (float)m) &&
                 fabsf(bend - bend_ref) > LTIC_BEND_MAX) {
                 *bend_rejected = true;
+                *why_out = LTIC_WHY_BEND;
                 return false;
             }
 
-            return at > -0.5f && at < 4095.5f;
+            if (at > -0.5f && at < 4095.5f)
+                return true;
+
+            *why_out = LTIC_WHY_OTHER;
+            return false;
         }
 
-        if (drop >= LTIC_FIT_DROPS || worst < 0)
+        if (drop >= LTIC_FIT_DROPS || worst < 0) {
+            *why_out = LTIC_WHY_OFF;
             return false;
+        }
 
         use &= ~((uint64_t)1u << worst);
     }
 }
+
 
 static float ltic_bend_track(float ref, float bend,
                              float level, float lo, float hi)
@@ -551,8 +602,10 @@ typedef struct {
 
 static float ltic_bend_follow(float ref, float bend,
                               float level, float lo, float hi,
-                              ltic_bend_win_t *w)
+                              ltic_bend_win_t *w, bool *moved)
 {
+    *moved = false;
+
     if (!(level >= lo && level <= hi))
         return ref;
 
@@ -570,12 +623,15 @@ static float ltic_bend_follow(float ref, float bend,
 
         const float med = ltic_fmedian(v, LTIC_BEND_WIN);
 
-        if (fabsf(med - ref) > LTIC_BEND_MAX)
+        if (fabsf(med - ref) > LTIC_BEND_MAX) {
+            *moved = true;
             return med;
+        }
     }
 
     return ltic_bend_track(ref, bend, level, lo, hi);
 }
+
 
 static void ltic_band_codes(float *lo, float *hi)
 {
@@ -593,6 +649,14 @@ static void ltic_band_codes(float *lo, float *hi)
     *lo = vlo * (4096.0f / 3.3f);
     *hi = vhi * (4096.0f / 3.3f);
 }
+
+void ltic_counts_get(ltic_counts_t *out)
+{
+    vTaskSuspendAll();
+    *out = s_ltic_counts;
+    xTaskResumeAll();
+}
+
 
 void ltic_read_fast(bool synced)
 {
@@ -634,6 +698,9 @@ void ltic_read_fast(bool synced)
     } else {
         int32_t lag = 0;
 
+        if (!fresh)
+            s_ltic_counts.noedge++;
+
         if (!synced) {
             vTaskSuspendAll();
             ltic_adc_on();
@@ -671,17 +738,21 @@ void ltic_read_fast(bool synced)
         float level = 0.0f, slope = 0.0f, bend = 0.0f;
         float third_off = 0.0f;
         bool bend_rejected = false;
+        bool bend_moved = false;
         int third = -1;
+        uint8_t fit_why = LTIC_WHY_NONE;
 
         const bool fit_ok =
             timed && ltic_fit(s_ltic_code, s_ltic_t, s_ltic_dur,
                               n, synced, s_bend_ref,
                               &bend, &bend_rejected,
                               &third, &third_off,
-                              &level, &slope);
+                              &level, &slope, &fit_why);
 
-        if (third > 0)
+        if (third > 0) {
             ++g_ltic_third_rejects;
+            ++s_ltic_counts.third;
+        }
 
         if (timed && synced && (fit_ok || bend_rejected)) {
             float lo, hi;
@@ -689,13 +760,33 @@ void ltic_read_fast(bool synced)
 
             s_bend_ref =
                 ltic_bend_follow(s_bend_ref, bend, level,
-                                 lo, hi, &s_bend_win);
+                                 lo, hi, &s_bend_win, &bend_moved);
+
+            if (bend_moved)
+                ++s_ltic_counts.bendjump;
 
             g_ltic_bend = bend;
             g_ltic_bend_ref = s_bend_ref;
 
             if (bend_rejected)
                 ++g_ltic_bend_rejects;
+        }
+
+        if (fresh) {
+            if (fit_ok) {
+                ++s_ltic_counts.line;
+            } else if (!timed) {
+                if (n < LTIC_FIT_MIN) ++s_ltic_counts.few;
+                else                  ++s_ltic_counts.other;
+            } else if (fit_why == LTIC_WHY_FEW) {
+                ++s_ltic_counts.few;
+            } else if (fit_why == LTIC_WHY_OFF) {
+                ++s_ltic_counts.off;
+            } else if (fit_why == LTIC_WHY_BEND) {
+                ++s_ltic_counts.bend;
+            } else {
+                ++s_ltic_counts.other;
+            }
         }
 
         (void)third_off;
@@ -735,9 +826,12 @@ void ltic_read_fast(bool synced)
     }
 
     float accepted;
+    bool kept = false;
+
     if (hold && last_ok >= 0.0f) {
         accepted = last_ok;
         s_ltic_held = true;
+        kept = true;
     } else if (last_ok < 0.0f || fabsf(est - last_ok) <= (float)thr) {
         accepted = est;
         pending = -1.0f;
@@ -750,15 +844,19 @@ void ltic_read_fast(bool synced)
         pending = est;
         accepted = last_ok;
         s_ltic_held = true;
+        kept = true;
     }
+
+    if (kept)
+        ++s_ltic_counts.kept;
 
     last_ok = accepted;
     g_ltic_adc_avg = (int16_t)lroundf(accepted);
     g_ltic_voltage = (accepted / 4096.0f) * 3.3f;
 
     /* Build-62 qErr semantics intentionally retained here: when Vphase is
-     * held, qErr still advances to the current pulse. Build 63 fixes that
-     * pairing separately; keep it unfixed here so B->C remains measurable. */
+     * kept, qErr still advances to the current pulse. The next, separate
+     * commit fixes that pairing. */
     s_ltic_qerr_valid = g_qerr_enable && g_qerr_valid;
     s_ltic_qerr_ns = ubx_timtp_correction_ns();
     ubx_timtp_latch(gFreqSnap.ppscount);
@@ -770,6 +868,7 @@ void ltic_read_fast(bool synced)
     pinMode(PIN_LTIC_VPHASE, INPUT_ANALOG);
 #endif
 }
+
 
 /* THE PHASE AS A DISPLAY MAY REPORT IT - ONE COPY, BECAUSE TWO DISAGREED.
  *

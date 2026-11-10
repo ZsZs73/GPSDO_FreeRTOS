@@ -280,4 +280,18 @@ extern volatile uint16_t g_svin_acc_m;       /* current mean 3D accuracy [m] */
   extern float          g_ltic_bend_ref;    /* learned normal bend [ADC codes] */
   extern uint32_t       g_ltic_bend_rejects;/* bursts rejected by bend gate */
   extern uint32_t       g_ltic_third_rejects;/* bursts with one periodic third removed */
+  typedef struct {
+      uint32_t caught;                      /* edge caught by predictor */
+      uint32_t early;                       /* edge came before prediction */
+      uint32_t stuck;                       /* TIM2/poll guard expired */
+      uint32_t missed;                      /* no edge in prediction window */
+      uint32_t untried;                     /* no usable prediction / tunnel */
+      uint32_t line;                        /* fitted line accepted */
+      uint32_t few, off, bend, other;       /* fit refusal reasons */
+      uint32_t kept;                        /* previous published reading kept */
+      uint32_t noedge;                      /* no fresh PPS edge for read */
+      uint32_t third;                       /* one periodic third removed */
+      uint32_t bendjump;                    /* bend_ref fast-follow jump */
+  } ltic_counts_t;
+  void ltic_counts_get(ltic_counts_t *out);
 #endif

@@ -1487,15 +1487,37 @@ if (cli_ieq(verb, "AV")) {
                      (unsigned)LTIC_OVERSAMPLE);
         cli_putln(t);
 
+        ltic_counts_t c;
+        ltic_counts_get(&c);
+
         cli_puts("  bend=");
         cli_putfloat(g_ltic_bend, 2);
         cli_puts(" ref=");
         cli_putfloat(g_ltic_bend_ref, 2);
-        cli_puts(" bendReject=");
-        cli_putint((int)g_ltic_bend_rejects);
-        cli_puts(" thirdDrop=");
-        cli_putint((int)g_ltic_third_rejects);
         cli_putln("");
+
+        snprintf(t, sizeof(t), "  fit: line=%lu",
+                 (unsigned long)c.line);
+        cli_putln(t);
+
+        snprintf(t, sizeof(t),
+                 "  refused: few=%lu off=%lu bendReject=%lu other=%lu",
+                 (unsigned long)c.few, (unsigned long)c.off,
+                 (unsigned long)c.bend, (unsigned long)c.other);
+        cli_putln(t);
+
+        snprintf(t, sizeof(t),
+                 "  kept=%lu noEdge=%lu thirdDrop=%lu bendJump=%lu",
+                 (unsigned long)c.kept, (unsigned long)c.noedge,
+                 (unsigned long)c.third, (unsigned long)c.bendjump);
+        cli_putln(t);
+
+        snprintf(t, sizeof(t),
+                 "  edge: caught=%lu early=%lu missed=%lu stuck=%lu untried=%lu",
+                 (unsigned long)c.caught, (unsigned long)c.early,
+                 (unsigned long)c.missed, (unsigned long)c.stuck,
+                 (unsigned long)c.untried);
+        cli_putln(t);
 
         if (arg != NULL)
             cli_putln("  not saved; boot default is edge fit");
