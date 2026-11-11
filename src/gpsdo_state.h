@@ -294,4 +294,56 @@ extern volatile uint16_t g_svin_acc_m;       /* current mean 3D accuracy [m] */
       uint32_t bendjump;                    /* bend_ref fast-follow jump */
   } ltic_counts_t;
   void ltic_counts_get(ltic_counts_t *out);
+  #define LTIC_BEND_DIAG_BINS 8
+  #define LTIC_BEND_ERR_HIST_BINS 64
+  #define LTIC_BEND_ERR_HIST_STEP 0.25f
+  typedef struct {
+      uint32_t n;
+      uint32_t reject;
+      float bend_sum;
+      float err_sum;
+  } ltic_bend_diag_bin_t;
+
+  typedef struct {
+      uint32_t n;
+      uint32_t neither;
+      uint32_t bend_only;
+      uint32_t sigma_only;
+      uint32_t both;
+      uint32_t rejected;
+      uint32_t mismatch;
+
+      float level_min, level_max;
+      float band_lo, band_hi;
+
+      /* Online Welford moments; also used by ltic_bend_diag_get() to derive
+       * slopes/correlations without cancellation from large ADC levels. */
+      float mean_level, mean_bend, mean_err;
+      float m2_level, m2_bend, m2_err;
+      float cov_level_bend, cov_level_err;
+
+      /* Full judged-burst bend-error distribution. Histogram is |bend-ref|
+       * in 0.25-code buckets from 0 to <16 codes; the last slot is >=16. */
+      uint32_t err_abs_hist[LTIC_BEND_ERR_HIST_BINS + 1];
+      uint32_t err_neg, err_pos;
+      uint32_t err_hi_neg, err_hi_pos;
+
+      /* Filled in the snapshot returned by ltic_bend_diag_get(). */
+      float bend_max;
+      float bend_level_slope, bend_level_corr;
+      float err_level_slope, err_level_corr;
+      float err_std;
+      float err_abs_p50, err_abs_p90, err_abs_p95, err_abs_p99;
+
+      uint32_t err_lt5, err_5_8, err_8_up;
+      uint32_t sig_5_6, sig_6_10, sig_10_up;
+      float rej_err_min, rej_err_max;
+      float rej_sig_min, rej_sig_max;
+
+      uint32_t below_band, above_band;
+      ltic_bend_diag_bin_t bin[LTIC_BEND_DIAG_BINS];
+  } ltic_bend_diag_t;
+
+  void ltic_bend_diag_get(ltic_bend_diag_t *out);
+  void ltic_bend_diag_reset(void);
 #endif

@@ -219,6 +219,16 @@ static void cli_putfloat(float v, int dec)
     }
 }
 
+/* cli_putfloat() is line-oriented. LRD builds compact multi-value lines,
+ * so use the same dtostrf conversion without appending CR/LF. */
+static void cli_putfloat_inline(float v, int dec)
+{
+    char tmp[24];
+    dtostrf(v, -1, dec, tmp);
+    cli_puts(tmp);
+}
+
+
 /* Shared with control.cpp / gpsdo_tasks.cpp */
 extern float   g_pressure_offset;
 extern float   g_altitude_offset;
@@ -272,6 +282,7 @@ static void print_help(void)
     cli_putln("  LC          LTIC self-Calibrate (ns/V, offset, range)");
     cli_putln("  LL          List all LTIC params + state");
     cli_putln("  LRM [0|1]   LTIC read: 1=edge fit (default), 0=15-sample median");
+    cli_putln("  LRD [R]     LTIC bend diagnostics; R resets statistics");
     cli_putln("  LNV/LZO/LRN cal: ns/V, zero-offset V, range ns");
     cli_putln("  AQP/I/D/L   ACQ PID Kp/Ki/Kd/I_LIMIT");
     cli_putln("  DPP/I/D/L   DPLL PID Kp/Ki/Kd/I_LIMIT");
@@ -1523,6 +1534,173 @@ if (cli_ieq(verb, "AV")) {
             cli_putln("  not saved; boot default is edge fit");
 #else
         cli_reject("LRM unavailable: LTIC not compiled");
+#endif
+        return;
+    }
+
+    /* ---- LRD [R] — bend-gate diagnostics ----------------------------- */
+    if (cli_ieq(verb, "LRD")) {
+#ifdef GPSDO_LTIC
+        if (arg != NULL) {
+            if (cli_ieq(arg, "R")) {
+                ltic_bend_diag_reset();
+                cli_putln("LTIC bend diagnostics reset");
+                return;
+            }
+            cli_reject("LRD: no argument to show, R to reset");
+            return;
+        }
+
+        ltic_bend_diag_t d;
+        ltic_bend_diag_get(&d);
+
+        char t[112];
+        snprintf(t, sizeof(t),
+                 "bend diag: n=%lu reject=%lu mismatch=%lu",
+                 (unsigned long)d.n, (unsigned long)d.rejected,
+                 (unsigned long)d.mismatch);
+        cli_putln(t);
+
+        snprintf(t, sizeof(t),
+                 "  gate: neither=%lu bendOnly=%lu sigmaOnly=%lu both=%lu",
+                 (unsigned long)d.neither, (unsigned long)d.bend_only,
+                 (unsigned long)d.sigma_only, (unsigned long)d.both);
+        cli_putln(t);
+
+        if (d.n == 0u) {
+            cli_putln("  no judged edge bursts since reset");
+            return;
+        }
+
+        cli_puts("  level: min=");
+        cli_putfloat_inline(d.level_min, 1);
+        cli_puts(" max=");
+        cli_putfloat_inline(d.level_max, 1);
+        cli_puts(" band=");
+        cli_putfloat_inline(d.band_lo, 1);
+        cli_puts("..");
+        cli_putfloat_inline(d.band_hi, 1);
+        snprintf(t, sizeof(t), " below=%lu above=%lu",
+                 (unsigned long)d.below_band, (unsigned long)d.above_band);
+        cli_putln(t);
+
+        cli_puts("  bend/level: slope=");
+        cli_putfloat_inline(d.bend_level_slope, 4);
+        cli_puts(" corr=");
+        cli_putfloat_inline(d.bend_level_corr, 3);
+        cli_puts(" meanBend=");
+        cli_putfloat_inline(d.mean_bend, 2);
+        cli_putln("");
+
+        cli_puts("  error/level: slope=");
+        cli_putfloat_inline(d.err_level_slope, 4);
+        cli_puts(" corr=");
+        cli_putfloat_inline(d.err_level_corr, 3);
+        cli_puts(" meanErr=");
+        cli_putfloat_inline(d.mean_err, 2);
+        cli_putln("");
+
+        cli_puts("  error std=");
+        cli_putfloat_inline(d.err_std, 2);
+        cli_puts("  |err| p50=");
+        cli_putfloat_inline(d.err_abs_p50, 2);
+        cli_puts("  |err| p90=");
+        cli_putfloat_inline(d.err_abs_p90, 2);
+        cli_puts("  |err| p95=");
+        cli_putfloat_inline(d.err_abs_p95, 2);
+        cli_puts("  |err| p99=");
+        cli_putfloat_inline(d.err_abs_p99, 2);
+        cli_putln("");
+
+        char bend_max[12];
+        dtostrf(d.bend_max, -1, 1, bend_max);
+
+        snprintf(t, sizeof(t),
+                 "  error sign: neg=%lu pos=%lu  |err|>%s neg=%lu pos=%lu",
+                 (unsigned long)d.err_neg, (unsigned long)d.err_pos,
+                 bend_max,
+                 (unsigned long)d.err_hi_neg, (unsigned long)d.err_hi_pos);
+        cli_putln(t);
+
+        cli_putln("  |bend-ref| histogram (all judged bursts):");
+        for (int j = 0; j < 16; ++j) {
+            /* Display 0.5-code bins while retaining 0.25-code internal
+             * resolution for percentile estimates. */
+            const int i = 2 * j;
+            const uint32_t c =
+                d.err_abs_hist[i] + d.err_abs_hist[i + 1];
+
+            snprintf(t, sizeof(t),
+                     "    %d.%d..%d.%d: %lu",
+                     j / 2, (j & 1) ? 5 : 0,
+                     (j + 1) / 2, ((j + 1) & 1) ? 5 : 0,
+                     (unsigned long)c);
+            cli_putln(t);
+        }
+
+        uint32_t tail_8_16 = 0u;
+        for (int i = 32; i < LTIC_BEND_ERR_HIST_BINS; ++i)
+            tail_8_16 += d.err_abs_hist[i];
+
+        snprintf(t, sizeof(t),
+                 "    8.0..16.0: %lu  >=16.0: %lu",
+                 (unsigned long)tail_8_16,
+                 (unsigned long)d.err_abs_hist[LTIC_BEND_ERR_HIST_BINS]);
+        cli_putln(t);
+
+        snprintf(t, sizeof(t),
+                 "  rejected |err|: <5=%lu 5..8=%lu >=8=%lu",
+                 (unsigned long)d.err_lt5, (unsigned long)d.err_5_8,
+                 (unsigned long)d.err_8_up);
+        cli_puts(t);
+        cli_puts(" range=");
+        cli_putfloat_inline(d.rej_err_min, 2);
+        cli_puts("..");
+        cli_putfloat_inline(d.rej_err_max, 2);
+        cli_putln("");
+
+        snprintf(t, sizeof(t),
+                 "  rejected sigma: 5..6=%lu 6..10=%lu >=10=%lu",
+                 (unsigned long)d.sig_5_6, (unsigned long)d.sig_6_10,
+                 (unsigned long)d.sig_10_up);
+        cli_puts(t);
+        cli_puts(" range=");
+        cli_putfloat_inline(d.rej_sig_min, 2);
+        cli_puts("..");
+        cli_putfloat_inline(d.rej_sig_max, 2);
+        cli_putln("");
+
+        if (d.band_hi > d.band_lo) {
+            for (int i = 0; i < LTIC_BEND_DIAG_BINS; ++i) {
+                const float a = d.band_lo +
+                    (d.band_hi - d.band_lo) * (float)i /
+                    (float)LTIC_BEND_DIAG_BINS;
+                const float b = d.band_lo +
+                    (d.band_hi - d.band_lo) * (float)(i + 1) /
+                    (float)LTIC_BEND_DIAG_BINS;
+
+                const uint32_t n = d.bin[i].n;
+                const float mb = n ? d.bin[i].bend_sum / (float)n : 0.0f;
+                const float me = n ? d.bin[i].err_sum  / (float)n : 0.0f;
+
+                snprintf(t, sizeof(t),
+                         "  bin%d ", i);
+                cli_puts(t);
+                cli_putfloat_inline(a, 0);
+                cli_puts("..");
+                cli_putfloat_inline(b, 0);
+                snprintf(t, sizeof(t), ": n=%lu reject=%lu",
+                         (unsigned long)n, (unsigned long)d.bin[i].reject);
+                cli_puts(t);
+                cli_puts(" bend=");
+                cli_putfloat_inline(mb, 2);
+                cli_puts(" err=");
+                cli_putfloat_inline(me, 2);
+                cli_putln("");
+            }
+        }
+#else
+        cli_reject("LRD unavailable: LTIC not compiled");
 #endif
         return;
     }
