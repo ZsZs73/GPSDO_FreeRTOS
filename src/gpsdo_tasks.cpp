@@ -106,7 +106,7 @@ extern volatile uint32_t g_pps_ccr3;
 #define LTIC_FIT_DROPS         20   /* upstream robust fit: isolated glitches may be dropped */
 #define LTIC_FIT_THIRD       6.0f   /* minimum offset for one periodic third [ADC codes] */
 #define LTIC_FIT_THIRD_SIG   3.0f   /* and minimum significance versus burst noise */
-#define LTIC_BEND_MAX        3.5f   /* edge bend must differ this much from board's normal */
+#define LTIC_BEND_MAX        5.0f   /* edge bend must differ this much from board's normal */
 #define LTIC_BEND_TRACK        32   /* slow bend-reference tracking time [bursts] */
 #define LTIC_BEND_CLIP       1.0f   /* max one burst contributes to slow tracking [codes] */
 #define LTIC_BEND_WIN          15   /* median window for a sustained bend-level change */
