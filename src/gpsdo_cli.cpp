@@ -228,6 +228,32 @@ static void cli_putfloat_inline(float v, int dec)
     cli_puts(tmp);
 }
 
+/* Format floats without printf float support.  The STM32 build deliberately
+ * leaves that support out, so %f/%e in snprintf produces empty fields. */
+static void cli_fmt_fixed(char *out, size_t n, double v, int dec, bool force_sign=false)
+{
+    char tmp[24];
+    dtostrf(v, -1, dec, tmp);
+    if (force_sign && v >= 0.0) snprintf(out, n, "+%s", tmp);
+    else                        snprintf(out, n, "%s", tmp);
+}
+
+static void cli_fmt_exp(char *out, size_t n, double v, int dec, bool force_sign=false)
+{
+    const bool neg = (v < 0.0);
+    double a = neg ? -v : v;
+    int e = 0;
+    if (a > 0.0) {
+        while (a >= 10.0) { a /= 10.0; ++e; }
+        while (a <   1.0) { a *= 10.0; --e; }
+    }
+    char m[24];
+    dtostrf(a, -1, dec, m);
+    const char sign = neg ? '-' : (force_sign ? '+' : '\0');
+    if (sign) snprintf(out, n, "%c%se%+03d", sign, m, e);
+    else      snprintf(out, n, "%se%+03d", m, e);
+}
+
 
 /* Shared with control.cpp / gpsdo_tasks.cpp */
 extern float   g_pressure_offset;
@@ -316,6 +342,7 @@ static void print_help(void)
     cli_putln("  MF [0-3]    Limits: 0=default(formula) 1=stored 2=formula 3=measured");
     cli_putln("  KR/KQ/KT    Algo 13 Kalman: noise R [ns], Q, ESTIMATOR horizon [s] (0=measure)");
     cli_putln("  KC          Algo 13: CONTROLLER horizon [s] - phase nulling (0 = KT/3)");
+    cli_putln("  KF          Algo 13: fast disturbance horizon [s] (10..250, 0=off)");
     cli_putln("  KL          List the Kalman state and what it has measured");
     cli_putln("  MFT [s]     MF 3: target s between noise-driven corrections");
     cli_putln("  ML          List all algo-12 parameters");
@@ -1419,9 +1446,11 @@ if (cli_ieq(verb, "AV")) {
                 /* Almost certainly an old ADC-count value, typed from notes or
                  * from a manual that predates the change. Say what it means in
                  * the new unit rather than a bare "out of range". */
-                char t[72];
-                snprintf(t, sizeof(t), "LTO now takes VOLTS (0..%.3f). %ld counts = %.4f V — type that.",
-                         ADC_FULL_SCALE_V, (long)v, adc_to_v((uint16_t)v));
+                char t[72], fs[16], fv[16];
+                cli_fmt_fixed(fs, sizeof(fs), ADC_FULL_SCALE_V, 3);
+                cli_fmt_fixed(fv, sizeof(fv), adc_to_v((uint16_t)v), 4);
+                snprintf(t, sizeof(t), "LTO now takes VOLTS (0..%s). %ld counts = %s V — type that.",
+                         fs, (long)v, fv);
                 cli_reject(t);
             } else {
                 cli_reject("LTO: 0..3.300 V (phase reference)");
@@ -1465,9 +1494,11 @@ if (cli_ieq(verb, "AV")) {
                 cli_puts(" V ("); cli_putint(g_lars.temp_ref); cli_puts(" counts)");
                 cli_manual_save("ES LTIC");
             } else if (v > ADC_FULL_SCALE_V && v <= 4095.0) {
-                char t[72];
-                snprintf(t, sizeof(t), "LTR now takes VOLTS (0..%.3f). %ld counts = %.4f V — type that.",
-                         ADC_FULL_SCALE_V, (long)v, adc_to_v((uint16_t)v));
+                char t[72], fs[16], fv[16];
+                cli_fmt_fixed(fs, sizeof(fs), ADC_FULL_SCALE_V, 3);
+                cli_fmt_fixed(fv, sizeof(fv), adc_to_v((uint16_t)v), 4);
+                snprintf(t, sizeof(t), "LTR now takes VOLTS (0..%s). %ld counts = %s V — type that.",
+                         fs, (long)v, fv);
                 cli_reject(t);
             } else {
                 cli_reject("LTR: 0..3.300 V (temperature reference)");
@@ -2082,30 +2113,48 @@ if (cli_ieq(verb, "AV")) {
                  (unsigned long)h.updates, (unsigned long)h.gated,
                  (unsigned)h.peak);
         cli_putln(line);
-        snprintf(line, sizeof(line),
-                 "  RMS  100=%.2f  1k=%.2f  10k=%.2f  100k=%.2f LSB",
-                 h.rms_100, h.rms_1k, h.rms_10k, h.rms_100k);
-        cli_putln(line);
+        {
+            char f1[24], f2[24], f3[24], f4[24];
+            cli_fmt_fixed(f1, sizeof(f1), h.rms_100,  2);
+            cli_fmt_fixed(f2, sizeof(f2), h.rms_1k,   2);
+            cli_fmt_fixed(f3, sizeof(f3), h.rms_10k,  2);
+            cli_fmt_fixed(f4, sizeof(f4), h.rms_100k, 2);
+            snprintf(line, sizeof(line),
+                     "  RMS  100=%s  1k=%s  10k=%s  100k=%s LSB",
+                     f1, f2, f3, f4);
+            cli_putln(line);
+        }
 
         /* Windows are counted in corrections, not seconds, because the rate
          * depends on the algorithm and on LIV. Print what they currently mean in
          * wall-clock time so the reader does not have to work it out. */
         if (h.secs_per_corr > 0.0) {
             double w100k = 100000.0 * h.secs_per_corr / 3600.0;
+            char f1[24], f2[24], f3[24];
+            cli_fmt_fixed(f1, sizeof(f1), h.secs_per_corr, 1);
+            cli_fmt_fixed(f2, sizeof(f2), 100.0 * h.secs_per_corr / 60.0, 1);
+            cli_fmt_fixed(f3, sizeof(f3), w100k, 1);
             snprintf(line, sizeof(line),
-                     "  (corrections, %.1f s apart: 100 = %.1f min, 100k = %.1f h)",
-                     h.secs_per_corr, 100.0 * h.secs_per_corr / 60.0, w100k);
+                     "  (corrections, %s s apart: 100 = %s min, 100k = %s h)",
+                     f1, f2, f3);
             cli_putln(line);
         }
 
         if (h.have_k) {
             double f = h.k_hz_per_lsb / 10.0e6;
+            char f1[24], f2[24], f3[24], f4[24];
+            cli_fmt_exp(f1, sizeof(f1), h.rms_100  * f, 2);
+            cli_fmt_exp(f2, sizeof(f2), h.rms_1k   * f, 2);
+            cli_fmt_exp(f3, sizeof(f3), h.rms_10k  * f, 2);
+            cli_fmt_exp(f4, sizeof(f4), h.rms_100k * f, 2);
             snprintf(line, sizeof(line),
-                     "  as df/f: 100=%.2e  1k=%.2e  10k=%.2e  100k=%.2e",
-                     h.rms_100 * f, h.rms_1k * f, h.rms_10k * f, h.rms_100k * f);
+                     "  as df/f: 100=%s  1k=%s  10k=%s  100k=%s",
+                     f1, f2, f3, f4);
             cli_putln(line);
-            snprintf(line, sizeof(line), "  steady bias: %+.2f LSB = %+.2e df/f per correction",
-                     h.bias_100k, h.bias_100k * f);
+            cli_fmt_fixed(f1, sizeof(f1), h.bias_100k,     2, true);
+            cli_fmt_exp  (f2, sizeof(f2), h.bias_100k * f, 2, true);
+            snprintf(line, sizeof(line), "  steady bias: %s LSB = %s df/f per correction",
+                     f1, f2);
             cli_putln(line);
         } else {
             cli_putln("  (run CT to express these in fractional frequency)");
@@ -2120,16 +2169,18 @@ if (cli_ieq(verb, "AV")) {
     }
     /* ---- Algorithm 12: multi-level accumulator ------------------------- */
     if (cli_ieq(verb, "MG")) {                 /* gain, LSB per ns */
-        char t[40];
+        char t[40], fv[24];
         if (arg == NULL) {
-            snprintf(t, sizeof(t), "m_gain=%.3f%s", (double)g_mlacc_gain,
+            cli_fmt_fixed(fv, sizeof(fv), (double)g_mlacc_gain, 3);
+            snprintf(t, sizeof(t), "m_gain=%s%s", fv,
                      g_mlacc_gain <= 0.0f ? " (auto from CT)" : " LSB/ns");
             cli_putln(t);
         } else {
             double v = atof(arg);
             if (v >= 0.0 && v <= 10000.0) {
                 g_mlacc_gain = (float)v;
-                snprintf(t, sizeof(t), "m_gain=%.3f", v); cli_putln(t);
+                cli_fmt_fixed(fv, sizeof(fv), v, 3);
+                snprintf(t, sizeof(t), "m_gain=%s", fv); cli_putln(t);
                 /* Check it against the gain CT measured, and say so here as
                  * well as in the loop. MG and algorithm 11's LG are both
                  * printed "LSB per ns" and are different quantities; copying LG
@@ -2138,7 +2189,8 @@ if (cli_ieq(verb, "AV")) {
                 {
                     double der = hw_cal_lsb_per_hz() / 100.0;
                     if (v > 0.0 && der > 0.0 && (v > 4.0 * der || v * 4.0 < der)) {
-                        snprintf(t, sizeof(t), "  CT measured %.2f LSB/ns", der);
+                        cli_fmt_fixed(fv, sizeof(fv), der, 2);
+                        snprintf(t, sizeof(t), "  CT measured %s LSB/ns", fv);
                         cli_putln(t);
                         cli_putln("  that is far from what you typed - algo 12's"
                                   " corrections scale with it.");
@@ -2163,14 +2215,20 @@ if (cli_ieq(verb, "AV")) {
     }
     /* ---- Algorithm 13: Kalman ------------------------------------------ */
     if (cli_ieq(verb, "KR") || cli_ieq(verb, "KQ") || cli_ieq(verb, "KT")) {
-        char t[72];
+        char t[72], fv[24];
         bool isR = cli_ieq(verb, "KR"), isQ = cli_ieq(verb, "KQ");
         if (arg == NULL) {
-            if (isR)      snprintf(t, sizeof(t), "k_R=%.3f ns%s", (double)g_kf_r_ns,
-                                   g_kf_r_ns <= 0.0f ? " (measured)" : "");
-            else if (isQ) snprintf(t, sizeof(t), "k_Q=%.3e (ns/s)^2/s%s", (double)g_kf_q,
-                                   g_kf_q <= 0.0f ? " (adapted)" : "");
-            else          snprintf(t, sizeof(t), "k_T=%u s", (unsigned)g_kf_horizon_s);
+            if (isR) {
+                cli_fmt_fixed(fv, sizeof(fv), (double)g_kf_r_ns, 3);
+                snprintf(t, sizeof(t), "k_R=%s ns%s", fv,
+                         g_kf_r_ns <= 0.0f ? " (measured)" : "");
+            } else if (isQ) {
+                cli_fmt_exp(fv, sizeof(fv), (double)g_kf_q, 3);
+                snprintf(t, sizeof(t), "k_Q=%s (ns/s)^2/s%s", fv,
+                         g_kf_q <= 0.0f ? " (adapted)" : "");
+            } else {
+                snprintf(t, sizeof(t), "k_T=%u s", (unsigned)g_kf_horizon_s);
+            }
             cli_putln(t);
         } else {
             double v = atof(arg);
@@ -2185,11 +2243,17 @@ if (cli_ieq(verb, "AV")) {
                                : "KT: 10..10000 s");
             } else {
                 kf_store_save();
-                if (isR)      snprintf(t, sizeof(t), "k_R=%.3f ns%s", (double)g_kf_r_ns,
-                                       g_kf_r_ns <= 0.0f ? " (measured)" : "");
-                else if (isQ) snprintf(t, sizeof(t), "k_Q=%.3e%s", (double)g_kf_q,
-                                       g_kf_q <= 0.0f ? " (adapted)" : "");
-                else          snprintf(t, sizeof(t), "k_T=%u s", (unsigned)g_kf_horizon_s);
+                if (isR) {
+                    cli_fmt_fixed(fv, sizeof(fv), (double)g_kf_r_ns, 3);
+                    snprintf(t, sizeof(t), "k_R=%s ns%s", fv,
+                             g_kf_r_ns <= 0.0f ? " (measured)" : "");
+                } else if (isQ) {
+                    cli_fmt_exp(fv, sizeof(fv), (double)g_kf_q, 3);
+                    snprintf(t, sizeof(t), "k_Q=%s%s", fv,
+                             g_kf_q <= 0.0f ? " (adapted)" : "");
+                } else {
+                    snprintf(t, sizeof(t), "k_T=%u s", (unsigned)g_kf_horizon_s);
+                }
                 cli_putln(t);
                 cli_putln("  saved");
                 /* Said here because the loop cannot say it any other way. The
@@ -2250,18 +2314,56 @@ if (cli_ieq(verb, "AV")) {
         }
         return;
     }
-    if (cli_ieq(verb, "KL")) {
+    /* KF (build 69): controller horizon used only while a disturbance lasts. */
+    if (cli_ieq(verb, "KF")) {
         char t[80];
+        if (arg != NULL) {
+            double v = atof(arg);
+            if (!(v == 0.0 || (v >= 10.0 && v <= 250.0))) {
+                cli_reject("KF: 10..250 s, or 0 for off");
+                return;
+            }
+            g_kf_fast_s = (uint16_t)v;
+            kf_store_save();
+        }
+
+        kf_stats_t k; kf_get_stats(&k);
+        if (g_kf_fast_s == 0u) {
+            snprintf(t, sizeof(t), "k_F=0 (off)   (in force: %u s)",
+                     (unsigned)k.ctl_s);
+        } else {
+            snprintf(t, sizeof(t), "k_F=%u s%s   (in force: %u s%s)",
+                     (unsigned)g_kf_fast_s,
+                     g_kf_fast_s == 16u ? " (default)" : "",
+                     (unsigned)k.ctl_s,
+                     k.dist ? ", disturbance" : "");
+        }
+        cli_putln(t);
+        if (arg != NULL) cli_putln("  saved");
+        return;
+    }
+
+    if (cli_ieq(verb, "KL")) {
+        char t[128], f1[24], f2[24], f3[24];
         kf_stats_t k; kf_get_stats(&k);
         cli_putln("Algo 13 (Kalman: phase, frequency, aging):");
-        snprintf(t, sizeof(t), "  KR=%.3f ns%s   KQ=%.3e%s   KT=%u s   KC=%u s%s",
-                 (double)g_kf_r_ns, g_kf_r_ns <= 0.0f ? "(meas)" : "",
-                 (double)g_kf_q,    g_kf_q    <= 0.0f ? "(adapt)" : "",
+        cli_fmt_fixed(f1, sizeof(f1), (double)g_kf_r_ns, 3);
+        cli_fmt_exp  (f2, sizeof(f2), (double)g_kf_q, 3);
+        snprintf(t, sizeof(t), "  KR=%s ns%s   KQ=%s%s   KT=%u s   KC=%u s%s",
+                 f1, g_kf_r_ns <= 0.0f ? "(meas)" : "",
+                 f2, g_kf_q    <= 0.0f ? "(adapt)" : "",
                  (unsigned)g_kf_horizon_s, (unsigned)k.ctl_s,
                  g_kf_ctl_s == 0u ? "(auto)" : "");
         cli_putln(t);
-        snprintf(t, sizeof(t), "  in use: R=%.2f ns  Q=%.3e (ns/s)^2/s%s",
-                 (double)k.r_ns, (double)k.q,
+        snprintf(t, sizeof(t), "  KF=%u s%s   disturbance: %s",
+                 (unsigned)g_kf_fast_s,
+                 g_kf_fast_s == 0u ? " (off)" : "",
+                 k.dist ? "yes, KF in force" : "no");
+        cli_putln(t);
+        cli_fmt_fixed(f1, sizeof(f1), (double)k.r_ns, 2);
+        cli_fmt_exp  (f2, sizeof(f2), (double)k.q, 3);
+        snprintf(t, sizeof(t), "  in use: R=%s ns  Q=%s (ns/s)^2/s%s",
+                 f1, f2,
                  k.q_at_max ? "  [at ceiling]"
                             : (k.q_at_min ? "  [at floor]"
                                           : (k.q_held ? "  [held]" : "")));
@@ -2273,11 +2375,14 @@ if (cli_ieq(verb, "AV")) {
          * and "Q = 8.2e-06 at the ceiling" reads identically whether Q sat
          * there all night or arrived a minute ago. */
         if (k.q_adapting) {
-            snprintf(t, sizeof(t), "          ratio %.2f (%s)   Q while tracking: %.3e .. %.3e",
-                     (double)k.q_ratio,
+            cli_fmt_fixed(f1, sizeof(f1), (double)k.q_ratio, 2);
+            cli_fmt_exp  (f2, sizeof(f2), (double)k.q_lo, 3);
+            cli_fmt_exp  (f3, sizeof(f3), (double)k.q_hi, 3);
+            snprintf(t, sizeof(t), "          ratio %s (%s)   Q while tracking: %s .. %s",
+                     f1,
                      (k.q_ratio > 1.05f) ? "wants more Q"
                                          : ((k.q_ratio < 0.95f) ? "wants less" : "consistent"),
-                     (double)k.q_lo, (double)k.q_hi);
+                     f2, f3);
             cli_putln(t);
         }
         /* The other half of the clock model. Q above is Sg, the frequency random
@@ -2285,8 +2390,8 @@ if (cli_ieq(verb, "AV")) {
          * differences at two lags. Zero means the two lags agree, i.e. the
          * detector shows no walk this filter can distinguish from its own
          * estimator noise - which is the right answer on a clean detector. */
-        snprintf(t, sizeof(t), "          Sf=%.3e ns^2/s (phase walk, measured)",
-                 (double)k.sf);
+        cli_fmt_exp(f1, sizeof(f1), (double)k.sf, 3);
+        snprintf(t, sizeof(t), "          Sf=%s ns^2/s (phase walk, measured)", f1);
         cli_putln(t);
         /* The ceiling is the loop refusing to run more than twice as fast as
          * its horizon. Sitting on it is not a fault - it is the filter being
@@ -2294,8 +2399,9 @@ if (cli_ieq(verb, "AV")) {
          * the state that used to end in 195x the seed and a DAC moving four
          * times more than it needed to, so it is worth naming. */
         if (k.q_at_max) {
-            snprintf(t, sizeof(t), "  ^ Q at ceiling %.3e: innovations want a loop"
-                                   " faster than KT %u s.", (double)k.q_max,
+            cli_fmt_exp(f1, sizeof(f1), (double)k.q_max, 3);
+            snprintf(t, sizeof(t), "  ^ Q at ceiling %s: innovations want a loop"
+                                   " faster than KT %u s.", f1,
                      (unsigned)g_kf_horizon_s);
             cli_putln(t);
         }
@@ -2306,8 +2412,9 @@ if (cli_ieq(verb, "AV")) {
          * of the three looked like a healthy adaptation and a whole KT sweep
          * was spent measuring where a rail happened to sit. */
         if (k.q_at_min) {
-            snprintf(t, sizeof(t), "  ^ Q on the FLOOR %.3e: the adaptation has"
-                                   " walked all the way down.", (double)k.q_min);
+            cli_fmt_exp(f1, sizeof(f1), (double)k.q_min, 3);
+            snprintf(t, sizeof(t), "  ^ Q on the FLOOR %s: the adaptation has"
+                                   " walked all the way down.", f1);
             cli_putln(t);
             cli_putln("    Q that small makes the filter trust its own model over"
                       " the detector - expect a slow loop whatever KT says.");
@@ -2330,14 +2437,19 @@ if (cli_ieq(verb, "AV")) {
                           " white floor - nothing to infer about Q this second.");
             }
         }
-        snprintf(t, sizeof(t), "  estimate: phase %+.2f ns  freq %+.3f ps/s  aging %+.2e ns/s2",
-                 (double)k.phase_ns, (double)k.freq_ns_s * 1000.0, (double)k.aging_ns_s2);
+        cli_fmt_fixed(f1, sizeof(f1), (double)k.phase_ns, 2, true);
+        cli_fmt_fixed(f2, sizeof(f2), (double)k.freq_ns_s * 1000.0, 3, true);
+        cli_fmt_exp  (f3, sizeof(f3), (double)k.aging_ns_s2, 2, true);
+        snprintf(t, sizeof(t), "  estimate: phase %s ns  freq %s ps/s  aging %s ns/s2",
+                 f1, f2, f3);
         cli_putln(t);
-        snprintf(t, sizeof(t), "  sigma(phase)=%.2f ns  last innovation %+.2f ns",
-                 (double)k.sigma_ns, (double)k.innov_ns);
+        cli_fmt_fixed(f1, sizeof(f1), (double)k.sigma_ns, 2);
+        cli_fmt_fixed(f2, sizeof(f2), (double)k.innov_ns, 2, true);
+        snprintf(t, sizeof(t), "  sigma(phase)=%s ns  last innovation %s ns", f1, f2);
         cli_putln(t);
-        snprintf(t, sizeof(t), "  gate rejected %lu readings, %.1f%% over the last ~5 min",
-                 (unsigned long)k.rejects, (double)k.rej_pct);
+        cli_fmt_fixed(f1, sizeof(f1), (double)k.rej_pct, 1);
+        snprintf(t, sizeof(t), "  gate rejected %lu readings, %s%% over the last ~5 min",
+                 (unsigned long)k.rejects, f1);
         cli_putln(t);
         /* Said here because it is the setting that causes a rejection storm and
          * the one nobody remembers changing. A twelve-hour run on 29.08 threw
@@ -2469,10 +2581,11 @@ if (cli_ieq(verb, "MF")) {                 /* where the limits come from */
         return;
     }
     if (cli_ieq(verb, "ML")) {
-        char line[76];
+        char line[76], fgain[24];
         cli_putln("Algo 12 (multi-level accumulator, after MIS42N):");
-        snprintf(line, sizeof(line), " m_gain=%.3f%s  m_run_level=%u",
-                 (double)g_mlacc_gain,
+        cli_fmt_fixed(fgain, sizeof(fgain), (double)g_mlacc_gain, 3);
+        snprintf(line, sizeof(line), " m_gain=%s%s  m_run_level=%u",
+                 fgain,
                  g_mlacc_gain <= 0.0f ? " (auto from CT)" : " LSB/ns", (unsigned)g_mlacc_run_level);
         cli_putln(line);
         {

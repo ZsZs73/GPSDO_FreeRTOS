@@ -81,7 +81,7 @@ float         g_ltic_voltage   = 0.0f;
  * other and with the loop by construction, whenever they happen to be drawn. */
 static float  s_ltic_qerr_ns   = 0.0f;
 static bool   s_ltic_qerr_valid = false; /* validity of the qErr captured with Vphase */
-static bool   s_ltic_held       = false; /* true when the previous accepted Vphase is reused */
+volatile bool g_ltic_kept        = false; /* true when the previous accepted Vphase is reused */
 
 /* ltic_read_fast — read PA1 (the TIC ramp) ~50 µs after the PPS edge, from
  * vFreqRelayTask (which is woken directly by the GPS-PPS ISR). Oversamples
@@ -1034,20 +1034,16 @@ void ltic_read_fast(bool synced)
 
     if (hold && last_ok >= 0.0f) {
         accepted = last_ok;
-        s_ltic_held = true;
         kept = true;
     } else if (last_ok < 0.0f || fabsf(est - last_ok) <= (float)thr) {
         accepted = est;
         pending = -1.0f;
-        s_ltic_held = false;
     } else if (pending >= 0.0f && fabsf(est - pending) <= (float)thr) {
         accepted = est;
         pending = -1.0f;
-        s_ltic_held = false;
     } else {
         pending = est;
         accepted = last_ok;
-        s_ltic_held = true;
         kept = true;
     }
 
@@ -1056,6 +1052,7 @@ void ltic_read_fast(bool synced)
 
     last_ok = accepted;
     g_ltic_adc_avg = (int16_t)lroundf(accepted);
+    g_ltic_kept    = kept;
     g_ltic_voltage = (accepted / 4096.0f) * 3.3f;
 
     /* A kept Vphase keeps the sawtooth correction that belongs to it.
@@ -1603,6 +1600,7 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
             if (k.arms) { p=sa(buf,p," arm="); p=si(buf,p,(int)k.arms); }
             if (k.holdover_s) { p=sa(buf,p," HOLD="); p=si(buf,p,(int)k.holdover_s);
                                 p=sa(buf,p,"s"); }
+            p=sa(buf,p," locked="); p=sa(buf,p,kf_locked() ? "yes" : "no");
         } else if (c->active_algo == 10) {
             /* Algo 10 (LTIC three-stage) is a state machine, not an LRN loop. */
             static const char *ltic_st[] = { "ACQ", "DPLL", "LOCK" };
@@ -1665,7 +1663,7 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
             }
         }
     }
-    if (s_ltic_held) p=sa(buf,p," LTIC:held");
+    if (g_ltic_kept) p=sa(buf,p," LTIC:held");
 #endif
     /* CPU load, appended LAST on purpose: every reader of this line — the
      * tuner, the log scrapers — searches for its field rather than anchoring at

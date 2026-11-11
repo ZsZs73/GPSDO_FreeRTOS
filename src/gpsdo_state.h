@@ -273,6 +273,7 @@ extern volatile uint16_t g_svin_acc_m;       /* current mean 3D accuracy [m] */
   extern int16_t        g_ltic_adc_raw;     /* last ADC reading          */
   extern int16_t        g_ltic_adc_avg;     /* published ADC reading      */
   extern float          g_ltic_voltage;     /* published voltage (V)      */
+  extern volatile bool  g_ltic_kept;        /* last published reading reused */
   #define LTIC_READ_MEDIAN  0u
   #define LTIC_READ_EDGE    1u
   extern uint8_t        g_ltic_read_mode;   /* LRM, not saved; default edge */

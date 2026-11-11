@@ -517,9 +517,14 @@ static double damp_e_freq(const FreqSnapshot_t *s, double e_freq_default,
     }
 }
 
+/* Voltage paired with the phase returned below. Algorithm 13 uses it for
+ * the low-side ramp tail without re-reading a value another task can update. */
+static float s_ltic_v_read;
+
 static double ltic_phase_error_ns(bool *valid, uint32_t ppscount)
 {
     float v = g_ltic_voltage;
+    s_ltic_v_read = v;
     *valid = (v > 0.02f && v < 3.28f);          /* not railed low/high */
 
     /* SATURATION GUARD for the Kaashoek RC detector.
@@ -3632,30 +3637,91 @@ uint16_t g_kf_horizon_s = 100u;
  * with a detector wander of tau ~60 s; KT/3 = 33 s lands there. */
 uint16_t g_kf_ctl_s = 0u;
 
-/* KC EARNS ITS SPEED, IT IS NOT BORN WITH IT. The fast nulling is a
- * locked-state optimisation - acting quickly on a belief the filter has
- * already smoothed. During acquisition the belief is neither smooth nor
- * settled: an arm lands the phase half a band out, and x0/KC at that
- * distance commands 1278/33 = 39 ns/s of nulling against a limiter meant
- * for a walking pace. The 03.09 20:11 boot rode that limiter through six
- * rail-bounces (+1437/-2482 ns, 116 rejects) before locking. So KC waits
- * until the loop has actually settled once - the phase inside the
- * acquisition band on a reading the filter is using - and then keeps it
- * for good: later excursions are tens of nanoseconds, where the two
- * horizons differ by nothing the limiter cares about, and toggling a
- * controller time constant on every GPS episode would be its own fault.
- * The Q ceiling uses the same shape ("in force only while tracking") for
- * the same reason. The latch lives where `have` is computed, and kf_reset
- * drops it: a restart re-earns it. */
+/* Build 69: short controller horizon while a real disturbance lasts.
+ * Zero disables this fast path; 16 s is the upstream default. */
+uint16_t g_kf_fast_s = 16u;
+
+/* KC earns its shorter horizon only after the acquisition filter has had one
+ * acquisition horizon of fresh phase data and reached the acquisition band. */
 static bool s_kf_ctl_fast = false;
 
-/* The controller horizon in force, floored like KT's. */
+/* Build 69 disturbance detector. It stays blocked through acquisition and an
+ * arm, enters on a large filtered phase error or when the innovation gate has
+ * to give way, and returns to KC only after two calm minutes. */
+#define KF_DIST_CALM_S   120u
+#define KF_DIST_FLOOR_NS 2.0
+#define KF_DIST_A        3.0
+#define KF_DIST_B        10.0
+typedef struct { bool on; bool blocked; uint16_t calm; } kf_dist_t;
+
+static bool kf_dist_step(kf_dist_t *d, double ax, double a, double b,
+                         bool gave_way)
+{
+    if (d->blocked) {
+        if (ax < a) d->blocked = false;
+        d->on = false;
+        d->calm = 0;
+        return false;
+    }
+    if (!d->on) {
+        if (ax > b || gave_way) {
+            d->on = true;
+            d->calm = 0;
+        }
+    } else if (ax < a && !gave_way) {
+        if (++d->calm >= KF_DIST_CALM_S) {
+            d->on = false;
+            d->calm = 0;
+        }
+    } else {
+        d->calm = 0;
+    }
+    return d->on;
+}
+
+static kf_dist_t s_kf_dist = { false, true, 0u };
+static bool      s_kf_gave_way;
+static double    s_kf_dist_scale;
+
+/* KF uses the spare byte in the existing v2 Algo-13 record. Older records
+ * contain zero there, which deliberately decodes to the 16 s default. */
+static uint8_t kf_fast_to_byte(uint16_t sec)
+{
+    return (sec == 16u) ? 0u : (sec == 0u) ? 1u : (uint8_t)sec;
+}
+
+static uint16_t kf_fast_from_byte(uint8_t b)
+{
+    if (b == 0u) return 16u;
+    if (b == 1u) return 0u;
+    return (b >= 10u && b <= 250u) ? (uint16_t)b : 16u;
+}
+
+/* Build 67: acquisition must not inherit an arbitrarily long KT. Tracking
+ * still uses the operator's full KT; only the cold-start/acquisition path is
+ * capped at the 100 s horizon it was designed and measured with. */
+#define KF_ACQ_HORIZON_MAX 100u
+static double kf_acq_horizon(void)
+{
+    uint16_t t = g_kf_horizon_s;
+    if (t > KF_ACQ_HORIZON_MAX) t = KF_ACQ_HORIZON_MAX;
+    if (t < 10u) t = 10u;
+    return (double)t;
+}
+
 static double kf_ctl_horizon(void)
 {
     uint16_t t;
-    if (!s_kf_ctl_fast)        t = g_kf_horizon_s;       /* acquisition: the gentle one */
-    else if (g_kf_ctl_s == 0u) t = (uint16_t)(g_kf_horizon_s / 3u);
-    else                       t = g_kf_ctl_s;
+    if (!s_kf_ctl_fast) {
+        return kf_acq_horizon();
+    } else if (g_kf_ctl_s == 0u) {
+        t = (uint16_t)(g_kf_horizon_s / 3u);
+    } else {
+        t = g_kf_ctl_s;
+    }
+
+    if (s_kf_dist.on && g_kf_fast_s > 0u && g_kf_fast_s < t)
+        t = g_kf_fast_s;
     if (t < 10u) t = 10u;
     return (double)t;
 }
@@ -3733,10 +3799,13 @@ static uint16_t s_kf_f_blank;      /* seconds of TIM2 silence left after a reset
 static uint16_t s_kf_ph_blank;     /* ...and of DETECTOR silence after an arm    */
 static uint32_t s_kf_far_s;        /* seconds the phase has stayed far out   */
 static bool     s_kf_start_arm;    /* (re)start: re-reference once, no wait   */
+static bool     s_kf_ph_ref;       /* phase state refers to a real reading    */
 static uint32_t s_kf_railed;       /* seconds the detector has said nothing  */
 static double   s_kf_arm_land;     /* where an arm actually lands, ns (EMA)  */
 static bool     s_kf_arm_land_ok;  /* ...once one has been seen              */
 static bool     s_kf_arm_wait;     /* an arm is in flight; catch its landing */
+static double   s_kf_arm_pre;      /* reading immediately before an arm       */
+static bool     s_kf_arm_pre_ok;
 static uint32_t s_kf_blind;        /* seconds with no readable phase at all  */
 static uint32_t s_kf_arm_hold;     /* seconds to leave the divider alone     */
 static uint32_t s_kf_arms;         /* picDIV arms this session               */
@@ -3746,7 +3815,12 @@ static double   s_kf_fprev;
 static bool     s_kf_fprev_valid;
 /* Does the phase actually move the way TIM2 says it must? See the test. */
 #define KF_TRUST_W 32u
+#define KF_PH_LOSE_S 10u
+#define KF_KEPT_MAX   4u
+static uint32_t s_kf_kept_run;
 static bool     s_kf_trust = true;
+/* Fresh phase measurements the filter has actually consumed since reset. */
+static uint32_t s_kf_upd_n;
 static uint32_t s_kf_w_n;
 static double   s_kf_w_ph0, s_kf_w_exp;
 static uint32_t s_kf_dead_run;
@@ -3755,6 +3829,7 @@ static bool     s_kf_convicted;    /* this detector has been caught before    */
 /* The part of a correction the output stage could not take, kept for the next
  * second. See the end of kalman_ctl() for why discarding it parks the loop. */
 static double   s_kf_carry;
+static double   s_kf_du_prev;      /* previous requested correction for slew limiter */
 
 /* ---- EVERYTHING THIS LOOP NEEDS TO KNOW ABOUT THE BOARD -----------------
  *
@@ -3790,7 +3865,8 @@ typedef struct {
     double p0;          /* cold-start phase variance                        */
     double p1;          /* cold-start frequency variance                    */
     double p2;          /* cold-start aging variance                        */
-    double q_seed;      /* first guess at the oscillator's walk             */
+    double q_seed;      /* acquisition seed: R / min(KT,100)^3              */
+    double q_seed_kt;   /* tracking seed/ceiling basis: R / KT^3              */
     double q_floor;     /* numerical rail under Q - NOT a function of KT     */
     double qa;          /* aging process noise                              */
     double arm_hz;      /* frequency close enough to disturb the divider    */
@@ -3803,6 +3879,7 @@ static void kf_scale(kf_scale_t *k, double lsb_per_ns)
     double nsv   = (double)g_ltic.ns_per_volt;
     double range = (double)g_ltic.range_ns;
     double T     = (double)((g_kf_horizon_s < 10u) ? 10u : g_kf_horizon_s);
+    double Ta    = kf_acq_horizon();
 
     if (nsv   < 1.0)   nsv   = 100.0;     /* LC not run: something sane so the */
     if (range < 10.0)  range = 1000.0;    /* numbers below stay finite         */
@@ -3824,18 +3901,14 @@ static void kf_scale(kf_scale_t *k, double lsb_per_ns)
     /* And the frequency can be anything that crosses that band within one
      * horizon — beyond that the phase would leave the detector before the loop
      * could act on it, so it is the widest rate worth entertaining. */
-    { double f = range / (2.0 * T); k->p1 = f * f; }
+    { double f = range / (2.0 * Ta); k->p1 = f * f; }
 
-    /* Q, the oscillator's frequency random walk. There is no measurement of it
-     * at CT or LC time — it is a property of the crystal, not of the wiring —
-     * but it does not need one: the filter adapts Q from its own innovations
-     * within minutes. What the seed must do is set a sane BANDWIDTH for those
-     * first minutes, and the scale-correct way to say that is "let the phase
-     * noise and the frequency walk balance at the horizon": Q = R / T^3, whose
-     * units are (ns/s)^2 per second exactly. On this board that is 6.6e-6
-     * against the 2.0e-6 the night run measured — the same order from two
-     * completely different routes, which is the most one can ask of a seed. */
-    k->q_seed = k->r_seed / (T * T * T);
+    /* Q, the oscillator's frequency random walk. Build 67 separates the
+     * acquisition seed from the tracking horizon: cold start uses Ta (KT capped
+     * at 100 s), while q_seed_kt retains the full KT for tracking and its
+     * ceiling. At KT <= 100 they are identical. */
+    k->q_seed    = k->r_seed / (Ta * Ta * Ta);
+    k->q_seed_kt = k->r_seed / (T * T * T);
 
     /* THE FLOOR UNDER Q, AND WHY IT MUST NOT CONTAIN T.
      *
@@ -3874,11 +3947,9 @@ static void kf_scale(kf_scale_t *k, double lsb_per_ns)
     }
 
 
-    /* Aging is the one state with no measurement behind its prior, so it gets
-     * the tightest one: it may not contribute more than a hundredth of Q's
-     * effect over a horizon. A loose aging prior is how a filter explains a
-     * transient as a permanent trend and then steers on it. */
-    k->qa = k->q_seed / (100.0 * T * T);
+    /* Aging is tracking state, so it follows KT's own seed rather than the
+     * acquisition seed. */
+    k->qa = k->q_seed_kt / (100.0 * T * T);
     k->p2 = k->qa * 3600.0;              /* an hour of that walk */
 
     /* Arming re-syncs the divider and lands the phase at a quantised offset, so
@@ -3892,7 +3963,7 @@ static void kf_scale(kf_scale_t *k, double lsb_per_ns)
      * landing offset alone turned out to be most of the band. A quarter of the
      * band over one horizon is the conservative first guess, and measurement
      * replaces it as soon as one arm has landed. */
-    { double T2 = (T < 10.0) ? 10.0 : T;
+    { double T2 = (Ta < 10.0) ? 10.0 : Ta;
       k->arm_hz = range / (4.0 * 100.0 * T2); }
 
     /* A correction is only useful while the phase stays measurable: 1% of the
@@ -3943,6 +4014,7 @@ void kf_get_stats(kf_stats_t *out)
     out->r_pinned    = (g_kf_r_ns > 0.0f);
     out->holdover_s  = s_kf_holdover;
     out->arms        = s_kf_arms;
+    out->dist        = s_kf_dist.on && g_kf_fast_s > 0u;
 }
 
 static void kf_reset(const kf_scale_t *k)
@@ -3981,6 +4053,8 @@ static void kf_reset(const kf_scale_t *k)
     s_kf_last_S     = 0.0;
     s_kf_ph_hist_n  = 0;
     s_kf_ph_hist_i  = 0;
+    s_kf_upd_n      = 0;
+    s_kf_du_prev    = 0.0;
     s_kf_locked     = false;   /* a filter that has just been reset knows nothing */
     s_kf_holdover   = 0;
     s_kf_rej_run    = 0;
@@ -3994,16 +4068,24 @@ static void kf_reset(const kf_scale_t *k)
     s_kf_arm_land   = 0.0;
     s_kf_arm_land_ok = false;
     s_kf_arm_wait   = false;
+    s_kf_arm_pre_ok = false;
     s_kf_blind      = 0;
     s_kf_arm_hold   = 0;
     s_kf_fprev_valid = false;
     s_kf_trust      = true;
+    s_kf_kept_run   = 0;
     s_kf_ctl_fast   = false;    /* KC re-earns its speed after a restart */
+    s_kf_dist.on = false;
+    s_kf_dist.blocked = true;
+    s_kf_dist.calm = 0;
+    s_kf_gave_way   = false;
+    s_kf_dist_scale = 0.0;
     s_kf_w_n        = 0;
     s_kf_dead_run   = 0;
     s_kf_quiet      = 0;
     s_kf_convicted  = false;
     s_kf_carry      = 0.0;
+    s_kf_ph_ref     = false;
     s_kf_init       = true;
 }
 
@@ -4013,7 +4095,7 @@ static void kf_reset(const kf_scale_t *k)
  * older firmware simply never asks for this type, and a record written by an
  * older version of this layout is rejected on the version byte rather than
  * misread. */
-#define AL13_REC_VER 2u          /* 1 = R,Q,KT (12 B); 2 = adds KC (14 B) */
+#define AL13_REC_VER 2u          /* 1 = R,Q,KT (12 B); 2 = adds KC; spare byte carries KF */
 
 
 /* ---- algorithm-private persistence ------------------------------------ */
@@ -4158,7 +4240,8 @@ bool algo12_store_load(void)
 bool kf_store_save(void)
 {
     uint8_t b[14];
-    b[0] = AL13_REC_VER; b[1] = 0;
+    b[0] = AL13_REC_VER;
+    b[1] = kf_fast_to_byte(g_kf_fast_s);
     memcpy(&b[4], &g_kf_r_ns, 4);
     memcpy(&b[8], &g_kf_q,    4);
     /* KT rides in the two spare header bytes rather than growing the record. */
@@ -4179,6 +4262,7 @@ kf_config_status_t kf_store_load_status(uint8_t *stored_version)
     g_kf_q         = 0.0f;
     g_kf_horizon_s = 100u;
     g_kf_ctl_s     = 0u;
+    g_kf_fast_s    = 16u;
 
     uint8_t b[14];
     memset(b, 0, sizeof(b));
@@ -4217,16 +4301,19 @@ kf_config_status_t kf_store_load_status(uint8_t *stored_version)
         return KF_CONFIG_INVALID_KT;
 
     uint16_t c = 0u;
+    uint16_t f = 16u;
     if (b[0] == AL13_REC_VER) {
         c = (uint16_t)b[12] | ((uint16_t)b[13] << 8);
         if (!(c == 0u || (c >= 10u && c <= (uint16_t)KF_HORIZON_MAX)))
             return KF_CONFIG_INVALID_KC;
+        f = kf_fast_from_byte(b[1]);
     }
 
     g_kf_r_ns      = r;
     g_kf_q         = q;
     g_kf_horizon_s = t;
     g_kf_ctl_s     = c;
+    g_kf_fast_s    = f;
     return recovered ? KF_CONFIG_RECOVERED : KF_CONFIG_OK;
 }
 
@@ -4234,6 +4321,15 @@ bool kf_store_load(void)
 {
     kf_config_status_t st = kf_store_load_status(NULL);
     return st == KF_CONFIG_OK || st == KF_CONFIG_RECOVERED;
+}
+
+/* Build 66: below the normal LTIC window the low side of the RC ramp remains
+ * monotonic and useful to Algo 13. Stop before the pulse approaches wrapping. */
+static double kf_tail_floor_v(void)
+{
+    double span_v = (double)g_ltic.range_ns / (double)g_ltic.ns_per_volt;
+    double fl = (double)g_ltic.zero_offset - 0.90 * span_v;
+    return (fl < 0.15) ? 0.15 : fl;
 }
 
 uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
@@ -4330,9 +4426,43 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
     double f_meas = s.have100 ? (s.avg100 - 10000000.0) : s_kf_f_ema;
     double z_f    = -100.0 * f_meas;              /* ns/s */
 
+    /* Build 65: carry the 100 s boxcar to the present using the exact
+     * corrections the loop has booked during that window. */
+    double du_lag;
+    {
+        double m = 0.0;
+        for (unsigned i = 0; i < KF_FWIN; i++)
+            m += (double)s_kf_du_ring[i];
+        du_lag = s_kf_du_cum - m / (double)KF_FWIN;
+    }
+
     bool   ph_valid = false;
     double ph       = ltic_phase_error_ns(&ph_valid, ppscount);
     bool   raw      = (ph_valid && g_ltic.ns_per_volt > 1.0f);
+
+    /* Build 66: Algo 13 can still use the monotonic low-side RC ramp below
+     * the normal LTIC window. Other algorithms keep the normal validity gate. */
+    bool tail = false;
+    if (!raw && g_ltic.ns_per_volt > 1.0f && g_ltic.range_ns > 1.0f) {
+        double span_v = (double)g_ltic.range_ns / (double)g_ltic.ns_per_volt;
+        double v = (double)s_ltic_v_read;
+        if (v >= kf_tail_floor_v() &&
+            v < (double)g_ltic.zero_offset - 0.55 * span_v) {
+            raw = true;
+            tail = true;
+        }
+    }
+
+    /* A held LTIC publication is the previous pulse's phase, not a second
+     * measurement of it. Four consecutive kept seconds still count as a
+     * repeated reading; beyond that Algo 13 treats the detector as silent. */
+    const bool fresh = !g_ltic_kept;
+    if (fresh)
+        s_kf_kept_run = 0u;
+    else if (s_kf_kept_run < 0xFFFFFFFFu)
+        s_kf_kept_run++;
+    if (!fresh && s_kf_kept_run > KF_KEPT_MAX)
+        raw = false;
 
     /* ...AND A READING TAKEN WHILE THE DIVIDER IS STOPPED IS NOT A PHASE.
      *
@@ -4393,6 +4523,7 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
      * is not three plus a safety margin - it is the cycle the rail actually
      * ends on, twice, and the number to raise if a capture ever shows a fifth. */
     if (s_kf_ph_blank > 0u) { s_kf_ph_blank--; raw = false; }
+    if (!raw) tail = false;
 
     int32_t ph_i    = raw ? (int32_t)(ph + (ph < 0 ? -0.5 : 0.5)) : 0;
 
@@ -4434,9 +4565,13 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
          * always runs. */
         if (!raw || !s.have100) {
             s_kf_w_n = 0;                    /* nothing to test */
-        } else {
+        } else if (fresh) {
             if (s_kf_w_n == 0u) { s_kf_w_ph0 = (double)ph_i; s_kf_w_exp = 0.0; }
-            s_kf_w_exp += z_f;
+            /* Build 65: compare against the frequency now, not the lagged
+             * boxcar. Round the booked lag to the counter's own 1 ns/s step. */
+            double dl = (du_lag < 0.0) ? -floor(-du_lag + 0.5)
+                                       :  floor( du_lag + 0.5);
+            s_kf_w_exp += z_f + dl;
             if (++s_kf_w_n >= KF_TRUST_W) {
                 double moved  = (double)ph_i - s_kf_w_ph0;
                 double aexp   = (s_kf_w_exp < 0.0) ? -s_kf_w_exp : s_kf_w_exp;
@@ -4536,6 +4671,13 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
                 }
                 s_kf_w_n = 0;
             }
+        } else if (s_kf_w_n > 0u) {
+            /* A kept second is not a phase sample, but the real phase still
+             * moves through that second and its expected motion belongs in an
+             * already-open follow window. */
+            double dl = (du_lag < 0.0) ? -floor(-du_lag + 0.5)
+                                       :  floor( du_lag + 0.5);
+            s_kf_w_exp += z_f + dl;
         }
     }
     /* An untrusted detector is not a detector. Everything below treats it
@@ -4543,12 +4685,15 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
      * the only thing that can repair it. */
     bool have = raw && s_kf_trust;
 
-    /* THE LATCH THAT LETS KC OFF ITS LEASH - see s_kf_ctl_fast. One-way: set
-     * on the first in-band reading the filter is actually using, never
-     * cleared except by kf_reset. */
-    if (have && !s_kf_ctl_fast) {
+    /* KC is a settled-loop optimisation. Build 67 waits for one acquisition
+     * horizon of fresh phase updates before allowing the shorter KC horizon. */
+    if (have && fresh && s_kf_upd_n < 0xFFFFu)
+        s_kf_upd_n++;
+    if (have && fresh && !s_kf_ctl_fast &&
+        s_kf_upd_n >= (uint32_t)kf_acq_horizon()) {
         double axp = (ph_i < 0) ? -(double)ph_i : (double)ph_i;
-        if (axp <= (double)g_ltic.acq_threshold_ns) s_kf_ctl_fast = true;
+        if (axp <= (double)g_ltic.acq_threshold_ns)
+            s_kf_ctl_fast = true;
     }
 
     /* ---- R, measured from the detector's differences at lag KF_R_LAG ---- */
@@ -4580,7 +4725,7 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
         double mv = fabs(s_kf_x1) + fabs(s_kf_x0) / Th;
         bool moving = (mv > 1.0);
         if (s_kf_q_freeze > 0u) s_kf_q_freeze--;
-        if (have) {
+        if (have && fresh) {
             /* Lag 1, under exactly the same guards, because the PAIR is what
              * carries the information: see the Sf derivation below. */
             if (s_kf_ph_prev1_ok) {
@@ -4630,8 +4775,9 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
                 s_kf_ph_hist[s_kf_ph_hist_i] = ph_i;
                 if (++s_kf_ph_hist_i >= KF_R_LAG) s_kf_ph_hist_i = 0;
             }
-        } else {
-            /* A gap breaks the spacing the lag assumes; refill from scratch. */
+        } else if (!have) {
+            /* A real gap breaks the spacing the lag assumes. A kept second is
+             * skipped without pretending it is a new phase sample. */
             s_kf_ph_hist_n = 0;
             s_kf_ph_hist_i = 0;
             s_kf_ph_prev1_ok = false;
@@ -4767,7 +4913,7 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
      * The ADAPTED value reaches neither: it is bounded at R/KT^3 above and by
      * the same numerical floor below, where the adaptation runs. */
     if (Q < ks.q_floor)         Q = ks.q_floor;
-    if (Q > ks.q_seed * 1.0e+3) Q = ks.q_seed * 1.0e+3;
+    if (Q > ks.q_seed_kt * 1.0e+3) Q = ks.q_seed_kt * 1.0e+3;
     const double QA = ks.qa;             /* aging walks over weeks */
     const double SF = s_kf_sf;           /* white FM: the h0 half of the model */
 
@@ -4794,12 +4940,23 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
         for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) s_kf_P[r][c] = P2[r][c];
     }
 
+    /* Build 65: no detector reading means no phase reference. Do not let
+     * prediction or the TIM2 correlation manufacture a phase nobody measured. */
+    if (!s_kf_ph_ref) {
+        s_kf_x0 = 0.0;
+        s_kf_P[0][0] = ks.p0;
+        s_kf_P[0][1] = s_kf_P[1][0] = 0.0;
+        s_kf_P[0][2] = s_kf_P[2][0] = 0.0;
+    }
+
     /* ---- update, if the detector has anything to say ---- */
     if (!have) {
         /* HOLDOVER, and it needs no code of its own: stop updating and keep
          * predicting. The state still carries frequency and aging, so the
          * control below goes on steering from the model. */
         if (s_kf_holdover < 0xFFFFFFFFu) s_kf_holdover++;
+        if (s_kf_holdover >= KF_PH_LOSE_S)
+            s_kf_ph_ref = false;
         /* NOPH, not HOLD. Three unrelated states used the same word on one
          * screen: this one (the detector said nothing THIS SECOND), the
          * operator's or the automatic holdover mode printed as [HOLDOVER]
@@ -4807,9 +4964,31 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
          * running without PPS. Algorithm 12 already calls this NOPH; there was
          * no reason for 13 to name it differently, and every reason not to. */
         set_trend("NOPH");
+    } else if (!fresh) {
+        /* Build 66: the detector repeated its previous publication. Keep
+         * continuity/lock bookkeeping, but do not feed the old phase twice. */
+        s_kf_holdover = 0;
+        set_trend("KEPT");
     } else {
         s_kf_holdover = 0;
-        double S = s_kf_P[0][0] + R;
+
+        /* Build 66: phase readings become less trustworthy toward the edges,
+         * and the low-side tail is deliberately much noisier. Inside LAT this
+         * reduces exactly to R, so normal locked operation is unchanged. */
+        double Rm = R;
+        {
+            double h  = 0.5 * (double)g_ltic.range_ns;
+            double h0 = 0.5 * h;
+            if (h0 < (double)g_ltic.acq_threshold_ns)
+                h0 = (double)g_ltic.acq_threshold_ns;
+            double x = (ph_i < 0) ? -(double)ph_i : (double)ph_i;
+            double a = tail ? 1.5 : (h > h0 ? (x - h0) / (h - h0) : 0.0);
+            if (!tail && a > 1.0) a = 1.0;
+            if (a > 0.0)
+                Rm = R * (1.0 + 99.0 * a * a);
+        }
+
+        double S = s_kf_P[0][0] + Rm;
         double y = (double)ph_i - s_kf_x0;
         s_kf_last_innov = y;
         s_kf_last_S     = S;
@@ -4834,6 +5013,7 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
             if (++s_kf_rej_run >= 10u) {
                 s_kf_P[0][0] += y * y;
                 s_kf_rej_run  = 0;
+                s_kf_gave_way = true;
             }
         } else {
             s_kf_rej_run = 0;
@@ -4860,9 +5040,10 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
                 }
                 double KK[3] = { K0, K1, K2 };
                 for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++)
-                    s_kf_P[r][c] = P2[r][c] + KK[r] * R * KK[c];
+                    s_kf_P[r][c] = P2[r][c] + KK[r] * Rm * KK[c];
             }
             set_trend("KAL ");
+            s_kf_ph_ref = true;
             /* ---- Q, adapted from the innovations ----
              * The filter predicts that y^2 should average S. If it consistently
              * does not, the model is wrong, and on this plant the term that is
@@ -4951,7 +5132,7 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
                      * capture, and it corrected mine: I had the two EMAs the
                      * wrong way round and called a documented design decision a
                      * 30% error in R. The lag names now say which is which.) */
-                    double Ppred = S - R;                       /* HPH', predicted */
+                    double Ppred = S - Rm;                      /* HPH', predicted */
                     double Pobs  = s_kf_ms_innov - s_kf_ms_diff1;  /* HPH', implied */
                     bool   quiet = (s_kf_q_freeze == 0u) && (s_kf_rej_rate < 0.05);
                     if (Pobs > 0.0 && Ppred > 0.0 && quiet) {
@@ -5265,24 +5446,21 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
         s_kf_fprev       = z_f;
         s_kf_fprev_valid = true;
 
-        /* AND IT IS NOT A MEASUREMENT OF THE FREQUENCY NOW. A boxcar over the
-         * last hundred seconds describes the average over that window, so it
-         * sits about fifty seconds behind - and whenever the loop is correcting,
-         * fifty seconds is exactly when the frequency was different. loopsim.cpp
-         * has said this about the simulator's plant model since 26.08 and the
-         * filter was never told.
-         *
-         * The loop knows precisely how much frequency it commanded over that
-         * window, because it books every correction into x1. If the change was
-         * du over the window then the window's average sits about du/2 below
-         * where x1 is now, so predict the measurement as x1 - du/2 rather than
-         * as x1. It is a correction, not an inflation: the number is known, not
-         * merely bounded. */
-        double lag = 0.0;
-        {
-            double cum_old = (double)s_kf_du_ring[s_kf_du_i];
-            lag = 0.5 * (s_kf_du_cum - cum_old);
+        /* AND IT IS NOT A MEASUREMENT OF THE FREQUENCY NOW. The 100 s
+         * boxcar describes the average over its window, not this second. Build
+         * 65 carries it to the present with the exact corrections the loop has
+         * booked over that same window; this is exact for an arbitrary pull-in
+         * shape rather than the old half-of-the-endpoint-change approximation. */
+        double lag = du_lag;
+
+        /* Build 65: without a phase measurement, uncertainty in CT's gain must
+         * leave enough covariance for TIM2 to correct the booked frequency. */
+        if (!s_kf_ph_ref) {
+            double pk = 0.25 * du_lag;
+            if (s_kf_P[1][1] < pk * pk)
+                s_kf_P[1][1] = pk * pk;
         }
+
         double Sfz = s_kf_P[1][1] + Rf;
         double yf = z_f - (s_kf_x1 - lag);
         double limf = 4.0 * sqrt(Sfz);
@@ -5314,11 +5492,26 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
          * and 1.9 LSB/s, the best of the three, and every healthy case
          * (railed, 400 LSB cold start, clean run) is bit-for-bit unchanged. */
         bool tim2_ok = (yf <= limf && yf >= -limf);
+        bool adopt = false;
         if (!tim2_ok && ++s_kf_frej_run >= 10u) {
-            yf = (yf > 0.0) ? limf : -limf;
-            tim2_ok = true;
+            if (!s_kf_ph_ref) {
+                adopt = true;
+            } else {
+                yf = (yf > 0.0) ? limf : -limf;
+                tim2_ok = true;
+            }
         }
-        if (tim2_ok) {
+
+        if (adopt) {
+            /* With no phase, TIM2 is the only instrument left. After ten
+             * refusals adopt the boxcar carried to the present rather than
+             * clipping forever against a stale state. */
+            s_kf_frej_run = 0;
+            s_kf_x1 = z_f + lag;
+            s_kf_P[1][1] = Rf;
+            s_kf_P[0][1] = s_kf_P[1][0] = 0.0;
+            s_kf_P[1][2] = s_kf_P[2][1] = 0.0;
+        } else if (tim2_ok) {
             s_kf_frej_run = 0;
             double K0 = s_kf_P[0][1] / Sfz;
             double K1 = s_kf_P[1][1] / Sfz;
@@ -5463,37 +5656,66 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
          * so the old window applies - tightened, because half the band was
          * always the wrong budget. */
         double half_ns = 0.5 * (double)g_ltic.range_ns;
-        double drift   = -100.0 * f_meas;            /* ns/s the phase will move */
-        /* AND THIS ONE STAYS ON KT, DELIBERATELY. It asks how far the drift
-         * carries the landing before the loop has authority over it, which is
-         * not the same question as how fast a known phase is nulled - and the
-         * blind escape below is a safety timer where the longer horizon is the
-         * conservative value. Using KC would project a shorter reach and admit
-         * MORE arms; after the week this arm gate has had, the conservative
-         * side is the one to be on without a measurement demanding otherwise,
-         * and the harness shows none (STUCK=300: 16 arms either way). */
-        double horiz   = (double)((g_kf_horizon_s < 10u) ? 10u : g_kf_horizon_s);
+
+        /* Build 65: the 100 s frequency boxcar is carried to the present with
+         * the correction bookkeeping. A quarter of that correction is allowed
+         * as CT-gain uncertainty when deciding whether an arm can stay readable. */
+        double drift = z_f + du_lag;
+        double unc   = 0.25 * fabs(du_lag);
+        double horiz = kf_acq_horizon();
+
+        /* Build 66: the low-side tail admitted above is part of the readable
+         * range for this algorithm, so an arm need not land inside +/-half. */
+        double lo_ns = -half_ns;
+        if (g_ltic.ns_per_volt > 1.0f) {
+            double fl = (kf_tail_floor_v() - (double)g_ltic.zero_offset)
+                      * (double)g_ltic.ns_per_volt;
+            if (fl < lo_ns) lo_ns = fl;
+        }
+
         bool freq_close;
         if (s_kf_arm_land_ok) {
-            double endp = s_kf_arm_land + drift * horiz;
-            freq_close = (s_kf_arm_land < half_ns && s_kf_arm_land > -half_ns)
-                      && (endp < half_ns * 0.95 && endp > -half_ns * 0.95);
+            double e1 = s_kf_arm_land + (drift - unc) * horiz;
+            double e2 = s_kf_arm_land + (drift + unc) * horiz;
+            freq_close = (s_kf_arm_land < half_ns && s_kf_arm_land > lo_ns)
+                      && (e1 < half_ns * 0.95 && e1 > lo_ns * 0.95)
+                      && (e2 < half_ns * 0.95 && e2 > lo_ns * 0.95);
         } else {
-            freq_close = (f_meas > -ks.arm_hz && f_meas < ks.arm_hz);
+            double f_now = -drift / 100.0;
+            double f_unc = unc / 100.0;
+            freq_close = (f_now - f_unc > -ks.arm_hz)
+                      && (f_now + f_unc <  ks.arm_hz);
         }
-        /* AND AN ESCAPE, because a gate that can refuse forever is a gate that
-         * will. If the detector has said nothing for ten horizons the loop is
-         * getting no phase either way, and a lottery ticket beats no ticket. */
-        if (s_kf_blind > 10u * (uint32_t)horiz) freq_close = true;
+
+        /* Build 67 caps this safety wait at ten acquisition horizons. */
+        if (s_kf_blind > 10u * (uint32_t)horiz)
+            freq_close = true;
 
         bool want_arm = false;
 
-        /* The landing itself: the first readable phase after an arm. That is the
-         * number the gate above needs and nothing else in the loop records it. */
-        if (s_kf_arm_wait && raw) {
+        /* The landing itself must be a fresh phase, not a held pre-arm value. */
+        if (s_kf_arm_wait && raw && fresh) {
             s_kf_arm_wait = false;
-            if (!s_kf_arm_land_ok) { s_kf_arm_land = (double)ph_i; s_kf_arm_land_ok = true; }
-            else s_kf_arm_land += 0.35 * ((double)ph_i - s_kf_arm_land);
+            if (!s_kf_arm_land_ok) {
+                s_kf_arm_land = (double)ph_i;
+                s_kf_arm_land_ok = true;
+            } else {
+                s_kf_arm_land += 0.35 * ((double)ph_i - s_kf_arm_land);
+            }
+
+            /* Build 65: if a previously distrusted detector moves with the
+             * divider arm, it is demonstrably not frozen. */
+            if (!s_kf_trust && s_kf_arm_pre_ok) {
+                double jump  = fabs((double)ph_i - s_kf_arm_pre);
+                double still = 4.0 * sqrt(2.0 * R);
+                if (still < ks.trust_ns) still = ks.trust_ns;
+                if (jump > still) {
+                    s_kf_trust = true;
+                    s_kf_dead_run = 0;
+                    s_kf_quiet = 0;
+                }
+            }
+            s_kf_arm_pre_ok = false;
         }
         if (raw) s_kf_blind = 0;
         else if (s_kf_blind < 0xFFFFFFFFu) s_kf_blind++;
@@ -5573,6 +5795,12 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
              * rest of the run only fills the console. */
             s_kf_arms++;
             s_kf_start_arm = false;
+            /* Build 69: a divider landing belongs to acquisition, not to the
+             * disturbance fast-controller state. */
+            s_kf_dist.on = false;
+            s_kf_dist.blocked = true;
+            s_kf_dist.calm = 0;
+            s_kf_gave_way = false;
             s_kf_arm_hold = (s_kf_arms <= 3u) ? 60u : 600u;
             /* And the Q adaptation stands down for ten minutes either way. An
              * arm moves the reference; the innovations that follow describe the
@@ -5602,6 +5830,8 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
              * earn that back: it gets in again through the test above, or
              * through the expiry, and not before. */
             if (!raw) s_kf_trust = true;
+            s_kf_arm_pre_ok = raw;
+            s_kf_arm_pre    = (double)ph_i;
             /* WIDEN THE PHASE BELIEF, DO NOT RESET THE FILTER. Arming re-syncs
              * the divider, so everything the filter believed about PHASE is now
              * about a zero that no longer exists — but nothing it learned about
@@ -5610,6 +5840,7 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
              * accumulator away here; this is what carrying a covariance buys.
              * The earlier version set s_kf_init = false and discarded the lot. */
             s_kf_x0 = 0.0;
+            s_kf_ph_ref = false;
             s_kf_P[0][0] = ks.p0;         /* half the band again: the divider
                                            * just moved the zero and the phase
                                            * could be anywhere it can show */
@@ -5633,6 +5864,45 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
     /* KC, not KT - see the derivation at g_kf_ctl_s. The frequency term is the
      * estimator's own output and needs no horizon; the phase term is the only
      * place a controller time constant belongs. */
+
+    /* Build 69: while a genuine disturbance lasts, temporarily use KF rather
+     * than KC. Thresholds come from the board's own calm detector noise and
+     * are frozen while the disturbance is active. */
+    if (s_kf_ctl_fast) {
+        double rn = (g_kf_r_ns > 0.0f)
+                  ? (double)g_kf_r_ns : sqrt(s_kf_ms_diff16);
+        if (rn < KF_DIST_FLOOR_NS) rn = KF_DIST_FLOOR_NS;
+        if (s_kf_dist_scale <= 0.0) s_kf_dist_scale = rn;
+
+        double a  = KF_DIST_A * s_kf_dist_scale;
+        double b  = KF_DIST_B * s_kf_dist_scale;
+        double ax = fabs(s_kf_x0);
+
+        if (!s_kf_dist.on && ax < a)
+            s_kf_dist_scale += (rn - s_kf_dist_scale) / 600.0;
+
+        unsigned t0 = (unsigned)kf_ctl_horizon();
+        bool now = kf_dist_step(&s_kf_dist, ax, a, b, s_kf_gave_way);
+        unsigned t1 = (unsigned)kf_ctl_horizon();
+
+        if (t1 != t0) {
+            char m[80];
+            if (now) {
+                char ph[24];
+                dtostrf(ax, -1, 0, ph);
+                snprintf(m, sizeof(m),
+                         "KAL: disturbance (|phase| %s ns) - controller %u -> %u s",
+                         ph, t0, t1);
+            } else {
+                snprintf(m, sizeof(m),
+                         "KAL: calm for %u s - controller %u -> %u s",
+                         (unsigned)KF_DIST_CALM_S, t0, t1);
+            }
+            OUT_SERIAL.println(m);
+        }
+    }
+    s_kf_gave_way = false;
+
     double T = kf_ctl_horizon();
     double u = -(s_kf_x1 + s_kf_x0 / T);          /* wanted change, ns/s */
     double polarity = (g_ltic.polarity == -1) ? -1.0 : 1.0;
@@ -5679,6 +5949,19 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
         du += s_kf_carry;
         if (du >  lim_lsb) du =  lim_lsb;
         if (du < -lim_lsb) du = -lim_lsb;
+
+        /* Build 65: limit only growth away from zero. Braking a large
+         * acquisition correction must be allowed immediately; a reversal
+         * crosses zero and then grows at the normal rate. */
+        {
+            double rate = lim_lsb / T;
+            if (rate < 1.0) rate = 1.0;
+            double hi = ((s_kf_du_prev > 0.0) ? s_kf_du_prev : 0.0) + rate;
+            double lo = ((s_kf_du_prev < 0.0) ? s_kf_du_prev : 0.0) - rate;
+            if (du > hi) du = hi;
+            if (du < lo) du = lo;
+        }
+        s_kf_du_prev = du;
 
         double target = base + du;
         double out;

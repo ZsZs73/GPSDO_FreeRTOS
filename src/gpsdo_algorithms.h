@@ -314,6 +314,7 @@ extern float    g_kf_r_ns;        /* KR: measurement noise [ns], 0 = measure  */
 extern float    g_kf_q;           /* KQ: process noise [(ns/s)^2/s], 0 = adapt */
 extern uint16_t g_kf_horizon_s;   /* KT: ESTIMATOR horizon [s] - Q ceiling    */
 extern uint16_t g_kf_ctl_s;       /* KC: CONTROLLER horizon [s], 0 = KT/3     */
+extern uint16_t g_kf_fast_s;      /* KF: horizon while disturbed [s], 0 = off */
 
 typedef struct {
     float    phase_ns;      /* estimated phase                                */
@@ -340,6 +341,7 @@ typedef struct {
     bool     r_pinned;      /* true when KR fixed R instead of measuring it    */
     uint32_t holdover_s;    /* seconds running on the model alone             */
     uint32_t arms;          /* picDIV re-arms this session                    */
+    bool     dist;          /* disturbance mode: KF is in force               */
 } kf_stats_t;
 void kf_get_stats(kf_stats_t *out);   /* kf_locked() is declared above */
 typedef enum {
