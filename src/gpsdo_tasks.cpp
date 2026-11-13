@@ -27,7 +27,8 @@
 #include "gpsdo_hw.h"
 #include "gpsdo_health.h"
 #include "gpsdo_ubx_timtp.h"
-#include "gpsdo_algorithms.h"   /* g_ltic (calibrated span) for the ADC outlier gate */
+#include "gpsdo_algorithms.h"
+#include "gpsdo_hw_cal.h"      /* shared LTIC detector calibration */
 #include "gpsdo_dac.h"          /* g_adc_vdiv: scale Vctl ADC readings */
 #include "gpsdo_adc.h"
 #include <Arduino.h>
@@ -653,10 +654,10 @@ static void ltic_band_codes(float *lo, float *hi)
 {
     float vlo = 0.02f, vhi = 3.28f;
 
-    if (g_ltic.range_ns > 1.0f && g_ltic.ns_per_volt > 1.0f) {
-        const float span_v = g_ltic.range_ns / g_ltic.ns_per_volt;
-        const float a = g_ltic.zero_offset - 0.55f * span_v;
-        const float b = g_ltic.zero_offset + 0.55f * span_v;
+    if (g_ltic_cal.range_ns > 1.0f && g_ltic_cal.ns_per_volt > 1.0f) {
+        const float span_v = g_ltic_cal.range_ns / g_ltic_cal.ns_per_volt;
+        const float a = g_ltic_cal.zero_offset - 0.55f * span_v;
+        const float b = g_ltic_cal.zero_offset + 0.55f * span_v;
 
         if (a > vlo) vlo = a;
         if (b < vhi) vhi = b;
@@ -1022,8 +1023,8 @@ void ltic_read_fast(bool synced)
     static float last_ok = -1.0f, pending = -1.0f;
 
     int16_t thr = 120;
-    if (g_ltic.range_ns > 1.0f && g_ltic.ns_per_volt > 1.0f) {
-        float span_v = g_ltic.range_ns / g_ltic.ns_per_volt;
+    if (g_ltic_cal.range_ns > 1.0f && g_ltic_cal.ns_per_volt > 1.0f) {
+        float span_v = g_ltic_cal.range_ns / g_ltic_cal.ns_per_volt;
         thr = (int16_t)(0.25f * span_v * 4096.0f / 3.3f);
         if (thr < 60)  thr = 60;
         if (thr > 400) thr = 400;
@@ -1095,15 +1096,15 @@ void ltic_read_fast(bool synced)
  * anyway still has it - but it has been told. */
 static bool ltic_display_phase(double *ns_out)
 {
-    if (g_ltic.ns_per_volt <= 1.0f) return false;
+    if (g_ltic_cal.ns_per_volt <= 1.0f) return false;
 
-    double centre = (g_ltic.zero_offset > 0.001f)
-                    ? (double)g_ltic.zero_offset : 0.22;
+    double centre = (g_ltic_cal.zero_offset > 0.001f)
+                    ? (double)g_ltic_cal.zero_offset : 0.22;
     double vsat_est = centre / 0.63212;
     double v = (double)g_ltic_voltage;
 
     if (ns_out) {
-        *ns_out = (v - centre) * (double)g_ltic.ns_per_volt
+        *ns_out = (v - centre) * (double)g_ltic_cal.ns_per_volt
                   - (double)s_ltic_qerr_ns;
     }
 
@@ -1653,7 +1654,7 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
         double ph_ns = 0.0;
         bool ok = ltic_display_phase(&ph_ns);
 
-        if (g_ltic.ns_per_volt > 1.0f) {
+        if (g_ltic_cal.ns_per_volt > 1.0f) {
             p=sa(buf,p," dph:");
             if (ok) {
                 p=sd(buf,p,ph_ns,1);
@@ -3368,7 +3369,7 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
        * the constant were set. */
       {
           static char fv[8]; dtostrf((double)g_ltic_voltage, 5, 3, fv);
-          const bool cal = (g_ltic.ns_per_volt > 1.0f);
+          const bool cal = (g_ltic_cal.ns_per_volt > 1.0f);
 
           double ns = 0.0;
           const bool in_band = ltic_display_phase(&ns);

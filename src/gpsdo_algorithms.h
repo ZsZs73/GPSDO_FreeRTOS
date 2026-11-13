@@ -68,12 +68,9 @@ void algo_request_restart(void);
  * NOTE: the loop itself is not implemented yet (planned "phase A"); these
  * parameters, their CLI commands and EEPROM persistence exist now so the
  * configuration survives reboots and is ready when the loop is written.
- * Calibrate ns_per_volt / zero_offset / range_ns on real hardware first. */
+ * Shared detector calibration lives in gpsdo_hw_cal.*; this structure owns
+ * only algorithm-10 control/tuning state. */
 typedef struct {
-    /* TIC calibration */
-    float ns_per_volt;       /* voltage→time slope [ns/V] (0 = uncalibrated) */
-    float zero_offset;       /* TIC volts at zero phase difference [V]        */
-    float range_ns;          /* detector unambiguous range [ns] (wrap-around) */
     /* Three PID sets — ACQ (coarse pull-in), DPLL (wide-band), LOCK (narrow) */
     PidParams_t acq;         /* ACQ stage PID (coarse, frequency-led)         */
     PidParams_t dpll;        /* DPLL stage PID (fast settle)                  */
@@ -84,7 +81,6 @@ typedef struct {
     uint16_t lock_interval_s;/* LOCK update period [s] (default 300)          */
     uint8_t  state;          /* last ACQ/DPLL/LOCK state (resume after warm)  */
     uint8_t  submode;        /* 0 = pure LTIC, 1 = hybrid (reserved/future)   */
-    int8_t   polarity;       /* PWM→phase sign: 0 = auto-detect, +1/-1 forced */
     float    centre_v;       /* ACQ centring target [V]; 0 = use range middle */
 } LticParams_t;
 
@@ -94,7 +90,7 @@ void ltic_autotune(void);
 /* ---- Algorithm 11 (LTIC-Lars) — continuous PI loop after Lars Walenius ----
  * A single continuous PI loop (no ACQ/DPLL/LOCK state machine), with a filtered
  * phase term, adaptive pre-filter, and an optional temperature feed-forward.
- * Shares the algo-10 TIC calibration (ns_per_volt / zero_offset) for scale. */
+ * Uses the shared LTIC detector calibration from gpsdo_hw_cal.* for scale. */
 typedef struct {
     float    gain;           /* VCO gain: DAC bits per TIC ns (0 = auto from CT) */
     float    damping;        /* loop damping on the integral term            */

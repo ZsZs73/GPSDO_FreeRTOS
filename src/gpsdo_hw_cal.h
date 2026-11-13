@@ -6,6 +6,19 @@
 #define HW_CAL_K_MIN_HZ_PER_LSB  1.0e-5
 #define HW_CAL_K_MAX_HZ_PER_LSB  2.0e-3
 
+/* Shared LTIC detector calibration.
+ *
+ * These values describe the detector/board and are consumed by algorithms
+ * 10-13; they are not owned by algorithm 10. */
+typedef struct {
+    float  ns_per_volt;      /* detector phase slope [ns/V]                  */
+    float  zero_offset;      /* detector voltage at zero phase [V]           */
+    float  range_ns;         /* calibrated detector phase span [ns]          */
+    int8_t polarity;         /* PWM->phase sign: -1/+1, 0 until established  */
+} LticCal_t;
+
+extern LticCal_t g_ltic_cal;
+
 typedef enum {
     HW_CAL_OK = 0,
     HW_CAL_RECOVERED,
@@ -25,7 +38,7 @@ double hw_cal_lsb_per_hz(void);
 
 bool hw_cal_ltic_valid(void);
 bool hw_cal_set_ltic(float ns_per_volt, float zero_offset, float range_ns,
-                     int8_t polarity, float centre_v);
+                     int8_t polarity);
 
 bool hw_cal_save(void);
 hw_cal_status_t hw_cal_load_status(uint8_t *stored_version);

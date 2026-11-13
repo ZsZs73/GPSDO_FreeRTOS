@@ -1239,9 +1239,9 @@ static void do_ltic_calibrate(void)
     OUT_SERIAL.print("s -> "); OUT_SERIAL.print((int)t90);
     OUT_SERIAL.print("s at "); OUT_SERIAL.print(phase_rate, 2); OUT_SERIAL.println(" ns/s");
 
-    g_ltic.ns_per_volt = (float)nsv;
-    g_ltic.zero_offset = (float)zero_off;
-    g_ltic.range_ns    = (float)range_ns;
+    g_ltic_cal.ns_per_volt = (float)nsv;
+    g_ltic_cal.zero_offset = (float)zero_off;
+    g_ltic_cal.range_ns    = (float)range_ns;
     g_ltic.centre_v    = 0.0f;
     ltic_autotune();
 
@@ -1277,18 +1277,17 @@ static void do_ltic_calibrate(void)
             const int8_t detected_polarity =
                 ((phase_rate < 0.0) != falling) ? -1 : +1;
 
-            g_ltic.polarity = detected_polarity;
+            g_ltic_cal.polarity = detected_polarity;
 
             OUT_SERIAL.print("LC: polarity ");
-            OUT_SERIAL.print((int)g_ltic.polarity);
+            OUT_SERIAL.print((int)g_ltic_cal.polarity);
             OUT_SERIAL.println(" detected.");
             /* REC_HW_CAL owns detector calibration; SET_LTIC keeps LC-autotuned loop gains. */
             const bool hw_cal_saved =
-                hw_cal_set_ltic(g_ltic.ns_per_volt,
-                                g_ltic.zero_offset,
-                                g_ltic.range_ns,
-                                g_ltic.polarity,
-                                g_ltic.centre_v) &&
+                hw_cal_set_ltic(g_ltic_cal.ns_per_volt,
+                                g_ltic_cal.zero_offset,
+                                g_ltic_cal.range_ns,
+                                g_ltic_cal.polarity) &&
                 hw_cal_save();
 
             const bool ltic_settings_saved =

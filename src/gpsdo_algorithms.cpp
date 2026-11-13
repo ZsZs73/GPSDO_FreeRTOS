@@ -222,7 +222,7 @@ static float lrn_update_ef(double e_freq, double phase_ns, double dt, bool locke
      * what was seen on air (damp stuck at 0.5, drift hunting). Threshold =
      * 3 % of the measured range (clamped 5..150 ns) is the ADC + qErr noise
      * floor on a wide detector and a real oscillation on a narrow one. */
-    float amp_thr = (g_ltic.range_ns > 1.0f) ? 0.03f * g_ltic.range_ns : 5.0f;
+    float amp_thr = (g_ltic_cal.range_ns > 1.0f) ? 0.03f * g_ltic_cal.range_ns : 5.0f;
     if (amp_thr < 5.0f)   amp_thr = 5.0f;
     if (amp_thr > 150.0f) amp_thr = 150.0f;
     if (armed) {
@@ -384,14 +384,10 @@ void algo_coeffs_from_k(double K)
     g_nn_max_step = 0.05 / K;
 }
 
-/* Algorithm 10 (LTIC three-stage PLL) defaults. Calibration fields start at 0
- * (uncalibrated) — the loop must not run until they are set on real hardware.
- * The PID/threshold defaults are plausible starting points to be tuned once
- * the TIC is characterised; they are NOT validated (no hardware yet). */
+/* Algorithm 10 (LTIC three-stage PLL) defaults.
+ * Hardware detector calibration is owned by gpsdo_hw_cal.*; this structure
+ * contains only Algo10 controller/tuning state. */
 LticParams_t g_ltic = {
-    /* ns_per_volt */ 0.0f,    /* 0 = uncalibrated */
-    /* zero_offset */ 0.0f,
-    /* range_ns    */ 0.0f,    /* 0 = unknown; loop must refuse to run */
     /* acq   */ { 1.20, 0.02, 0.0, 8000.0 },   /* coarse, frequency-led  */
     /* dpll  */ { 0.40, 0.02, 2.0, 5000.0 },   /* wide-band, fast settle */
     /* lock  */ { 0.05, 0.001, 0.0, 2000.0 },  /* narrow-band, slow      */
@@ -400,8 +396,7 @@ LticParams_t g_ltic = {
     /* lock_interval_s  */ 300u,
     /* state   */ LTIC_ACQ,
     /* submode */ 0u,
-    /* polarity*/ 0,          /* 0 = auto-detect PWM→phase sign */
-    /* centre_v*/ 0.0f,       /* 0 = use detected range middle  */
+    /* centre_v*/ 0.0f,       /* 0 = use detected range middle */
 };
 
 /* Algorithm 11 (LTIC-Lars) parameters. gain 0 = auto from CT calibration; a
@@ -539,10 +534,10 @@ static double ltic_phase_error_ns(bool *valid, uint32_t ppscount)
      * exponential is too compressed / close to the rails for a trustworthy
      * phase measurement. */
     if (*valid &&
-        g_ltic.zero_offset > 0.001f &&
-        g_ltic.ns_per_volt > 1.0f) {
+        g_ltic_cal.zero_offset > 0.001f &&
+        g_ltic_cal.ns_per_volt > 1.0f) {
 
-        double vsat = (double)g_ltic.zero_offset / 0.63212;
+        double vsat = (double)g_ltic_cal.zero_offset / 0.63212;
         double lo   = 0.15 * vsat;
         double hi   = 0.85 * vsat;
 
@@ -555,8 +550,8 @@ static double ltic_phase_error_ns(bool *valid, uint32_t ppscount)
      * ns_per_volt is 0, since LC may set zero_offset/range without a trusted
      * slope. Only if nothing is known do we use a coarse 0.22 V guess that
      * matches the narrow low-band detectors seen in practice. */
-    double centre = (g_ltic.zero_offset > 0.001f) ? (double)g_ltic.zero_offset : 0.22;
-    double slope  = (g_ltic.ns_per_volt != 0.0f)  ? (double)g_ltic.ns_per_volt : 100.0;
+    double centre = (g_ltic_cal.zero_offset > 0.001f) ? (double)g_ltic_cal.zero_offset : 0.22;
+    double slope  = (g_ltic_cal.ns_per_volt != 0.0f)  ? (double)g_ltic_cal.ns_per_volt : 100.0;
     double phase  = ((double)v - centre) * slope;
 
     /* Sawtooth correction: the receiver's 1PPS lands on an internal clock
@@ -611,9 +606,9 @@ void ltic_autotune(void)
      * for, and the boot pass then lands on the same numbers anyway. */
     static double s_at_lsbhz = -1.0;
     static float  s_at_range = -1.0f;
-    if (lsb_per_hz == s_at_lsbhz && g_ltic.range_ns == s_at_range) return;
+    if (lsb_per_hz == s_at_lsbhz && g_ltic_cal.range_ns == s_at_range) return;
     s_at_lsbhz = lsb_per_hz;
-    s_at_range = g_ltic.range_ns;
+    s_at_range = g_ltic_cal.range_ns;
 
     /* Phase gain for DPLL. The original τ=20 s (lsb_per_hz/2000) crawled: with
      * a narrow detector (ns/V small, e.g. 34 on an LVC74 clocked at 10 MHz)
@@ -697,8 +692,8 @@ void ltic_autotune(void)
     g_ltic.lock.Ki = kd_lock / 40.0;
     g_ltic.lock.I_LIMIT = 2000.0;
 
-    if (g_ltic.range_ns > 1.0f) {
-        float th = g_ltic.range_ns / 4.0f;
+    if (g_ltic_cal.range_ns > 1.0f) {
+        float th = g_ltic_cal.range_ns / 4.0f;
         if (th < 20.0f)  th = 20.0f;
         if (th > 200.0f) th = 200.0f;
         g_ltic.acq_threshold_ns = (uint16_t)th;
@@ -918,7 +913,7 @@ uint16_t ltic_three_stage(uint16_t pwm, uint32_t ppscount)
     last_pps = ppscount;
 
     /* One-time uncalibrated warning */
-    if (g_ltic.ns_per_volt == 0.0f && !warned_uncal) {
+    if (g_ltic_cal.ns_per_volt == 0.0f && !warned_uncal) {
         OUT_SERIAL.println("LTIC: running UNCALIBRATED (run LC). Using nominal V-based phase.");
         warned_uncal = true;
     }
@@ -1070,7 +1065,7 @@ uint16_t ltic_three_stage(uint16_t pwm, uint32_t ppscount)
      * this cycle (a false huge slope would otherwise wreck the ACQ drive and
      * the slope-gated transitions). */
     double drift = 0.0;
-    double half_range = (g_ltic.range_ns > 1.0f) ? (double)g_ltic.range_ns * 0.5 : 150.0;
+    double half_range = (g_ltic_cal.range_ns > 1.0f) ? (double)g_ltic_cal.range_ns * 0.5 : 150.0;
     double dphase = phase_ns - last_phase;
     if (fabs(dphase) < half_range) {
         drift = dphase / (double)period;
@@ -1088,7 +1083,7 @@ uint16_t ltic_three_stage(uint16_t pwm, uint32_t ppscount)
      *       sign is board-dependent and set once by the user via LPOL (a
      *       single-cycle auto-probe proved unreliable on a narrow, drifting
      *       detector — the phase's own drift swamped the probe and the sign
-     *       came out wrong), so ACQ holds until g_ltic.polarity is set.
+     *       came out wrong), so ACQ holds until g_ltic_cal.polarity is set.
      * DPLL: frequency Kp + phase PI (same polarity).
      * LOCK: phase-led PI, frequency term dropped (TIM2 quantisation noise). */
 
@@ -1098,14 +1093,14 @@ uint16_t ltic_three_stage(uint16_t pwm, uint32_t ppscount)
     double centre_v;
     if (g_ltic.centre_v > 0.001f) {
         centre_v = (double)g_ltic.centre_v;          /* explicit LCV override  */
-    } else if (g_ltic.zero_offset > 0.001f) {
+    } else if (g_ltic_cal.zero_offset > 0.001f) {
         /* zero_offset IS the middle of the observed band since v0.66/v0.74 —
          * the old "+ span/2" here dated from when it was the band's floor and
          * made ACQ park the phase half a range away from the point the
          * ACQ→DPLL threshold is measured against (a permanent stalemate:
          * loop holds at its "centre", threshold never satisfied). One point
          * of truth now: the pull target equals the threshold's zero. */
-        centre_v = (double)g_ltic.zero_offset;
+        centre_v = (double)g_ltic_cal.zero_offset;
     } else {
         centre_v = 0.16;
     }
@@ -1121,7 +1116,7 @@ uint16_t ltic_three_stage(uint16_t pwm, uint32_t ppscount)
          * the sign comes out wrong), so we do NOT auto-probe. If polarity is
          * unset, hold and ask the user to set it once with LPOL (then ES). This
          * is reliable; the probe was not. */
-        int8_t pol = g_ltic.polarity;
+        int8_t pol = g_ltic_cal.polarity;
         /* warn_ms: hoisted to the top of this function so the restart block can
          * clear it; the storage and the initialiser are unchanged. */
 
@@ -1193,9 +1188,9 @@ uint16_t ltic_three_stage(uint16_t pwm, uint32_t ppscount)
              * DPLL and LOCK keep the strict band test: they integrate the
              * phase, and integrating a phantom is what the gate exists for. */
             bool v_usable = (vraw > 0.02f && vraw < 3.28f);
-            if (g_ltic.range_ns > 1.0f && g_ltic.ns_per_volt > 1.0f) {
-                double half = 0.55 * (double)g_ltic.range_ns
-                                   / (double)g_ltic.ns_per_volt;
+            if (g_ltic_cal.range_ns > 1.0f && g_ltic_cal.ns_per_volt > 1.0f) {
+                double half = 0.55 * (double)g_ltic_cal.range_ns
+                                   / (double)g_ltic_cal.ns_per_volt;
                 if (err_v >  half) err_v =  half;
                 if (err_v < -half) err_v = -half;
             }
@@ -1218,7 +1213,7 @@ uint16_t ltic_three_stage(uint16_t pwm, uint32_t ppscount)
         /* DPLL / LOCK: phase PI in ns. Apply the SAME board polarity as ACQ.
          * If polarity is still unknown (0), do NOT guess a sign and risk
          * running the phase onto a rail — hold PWM and let the machine drop
-         * back to ACQ, which will probe and set g_ltic.polarity.
+         * back to ACQ, which will probe and set g_ltic_cal.polarity.
          *
          * SATURATION HANDLING: if the phase read is INVALID (detector
          * saturated — see the guard in ltic_phase_error_ns), the
@@ -1230,7 +1225,7 @@ uint16_t ltic_three_stage(uint16_t pwm, uint32_t ppscount)
          * saturated read fed a false 1000 ns phase to the integrator and
          * drove the ~370 s limit cycle (saturate → slam → overshoot →
          * re-saturate). */
-        int8_t pol = g_ltic.polarity;
+        int8_t pol = g_ltic_cal.polarity;
         if (pol == 0) {
             u = 0.0;                    /* hold; polarity not established yet */
         } else if (!ph_valid) {
@@ -1423,9 +1418,9 @@ uint16_t ltic_three_stage(uint16_t pwm, uint32_t ppscount)
      * is zero_offset ± half the swept span, so a fixed 3.28 V only happens to be
      * right for one board. */
     float rail_hi = 3.28f;
-    if (g_ltic.range_ns > 1.0f && g_ltic.ns_per_volt > 1.0f) {
-        float span_v = g_ltic.range_ns / g_ltic.ns_per_volt;
-        rail_hi = g_ltic.zero_offset + 0.55f * span_v;   /* high edge of the band */
+    if (g_ltic_cal.range_ns > 1.0f && g_ltic_cal.ns_per_volt > 1.0f) {
+        float span_v = g_ltic_cal.range_ns / g_ltic_cal.ns_per_volt;
+        rail_hi = g_ltic_cal.zero_offset + 0.55f * span_v;   /* high edge of the band */
     }
     bool railed_now = (g_ltic_voltage <= 0.02f || g_ltic_voltage >= rail_hi);
     int32_t pwm_excursion = (int32_t)pwm - (int32_t)start_pwm;
@@ -1653,7 +1648,7 @@ uint16_t ltic_lars_pi(uint16_t pwm, uint32_t ppscount)
     }
     /* An unset polarity is a guess this loop refuses to make: with the wrong
      * sign every correction pushes the phase away. Hold, like algo 10's ACQ. */
-    if (g_ltic.polarity == 0) {
+    if (g_ltic_cal.polarity == 0) {
         if (!s_pol_warned) {
             OUT_SERIAL.println("LTIC: polarity unset - run 'LPOL -1' (or +1) then 'ES'. Holding.");
             s_pol_warned = true;
@@ -1662,7 +1657,7 @@ uint16_t ltic_lars_pi(uint16_t pwm, uint32_t ppscount)
         return pwm;
     }
     /* Refuse to run without TIC calibration — phase has no scale otherwise. */
-    if (g_ltic.ns_per_volt == 0.0f || g_ltic.range_ns == 0.0f) {
+    if (g_ltic_cal.ns_per_volt == 0.0f || g_ltic_cal.range_ns == 0.0f) {
         /* NOT set_trend(0). That passed a null pointer to strncpy(), which is
          * undefined behaviour rather than a blank indicator, and it was
          * reachable on every board that had not yet been through LC — which is
@@ -1807,7 +1802,7 @@ uint16_t ltic_lars_pi(uint16_t pwm, uint32_t ppscount)
      * multiply by gain-scaled term to pull PWM back toward the detector window.
      * The sign convention matches the phase path (positive error → reduce PWM),
      * with polarity honoured. */
-    double polarity = (g_ltic.polarity == -1) ? -1.0 : 1.0;
+    double polarity = (g_ltic_cal.polarity == -1) ? -1.0 : 1.0;
 
     /* Effective frequency-branch scale. g_lars.gain == 0 means "auto": derive it
      * from the CT calibration, exactly as algo 10 does. CT measures K in Hz per
@@ -2597,7 +2592,7 @@ uint16_t multi_level_accum(uint16_t pwm, uint32_t ppscount)
     if (!s.have10) { s_mla_quiet = 0; s_mla_locked = false; set_trend("WAIT"); return pwm; }
 
     /* Same refusal as algo 10/11: never steer on a guessed EFC polarity. */
-    if (g_ltic.polarity == 0) {
+    if (g_ltic_cal.polarity == 0) {
         /* s_pol_warned: hoisted to the top of this function so the restart block can
          * clear it; the storage and the initialiser are unchanged. */
         if (!s_pol_warned) {
@@ -2618,7 +2613,7 @@ uint16_t multi_level_accum(uint16_t pwm, uint32_t ppscount)
      * 25x finer than the design this comes from. */
     bool    ph_valid = false;
     double  ph       = ltic_phase_error_ns(&ph_valid, ppscount);
-    bool    have_phase = (ph_valid && g_ltic.ns_per_volt > 1.0f);
+    bool    have_phase = (ph_valid && g_ltic_cal.ns_per_volt > 1.0f);
     int32_t phase_ns   = have_phase
                        ? (int32_t)(ph + (ph < 0 ? -0.5 : 0.5))
                        : 0;
@@ -2822,7 +2817,7 @@ uint16_t multi_level_accum(uint16_t pwm, uint32_t ppscount)
              * branch carry opposite signs. With polarity == -1 this evaluates
              * to exactly what it did before, so nothing changes on this board;
              * on an LPOL +1 board the old line was positive feedback. */
-            double pol_f = (g_ltic.polarity == -1) ? -1.0 : 1.0;
+            double pol_f = (g_ltic_cal.polarity == -1) ? -1.0 : 1.0;
             int32_t d = (int32_t)(pol_f * f_use * lsb_per_hz * 0.5);
             s_mla_quiet = 0;
             set_trend("FLL ");
@@ -3314,7 +3309,7 @@ uint16_t multi_level_accum(uint16_t pwm, uint32_t ppscount)
      *     phase only          33.6 ns RMS
      *     phase + frequency   33.0 ns
      *     all three           22.4 ns   */
-    double polarity = (g_ltic.polarity == -1) ? -1.0 : 1.0;
+    double polarity = (g_ltic_cal.polarity == -1) ? -1.0 : 1.0;
     double span     = (double)(1u << (s_mla_last_level + 1));
     if (span < (double)MLACC_MIN_HORIZON) span = (double)MLACC_MIN_HORIZON;
 
@@ -3421,8 +3416,8 @@ uint16_t multi_level_accum(uint16_t pwm, uint32_t ppscount)
          * phase stays measurable. 1% of the band per second crosses it in 100 s,
          * comfortably slower than the 64 s minimum horizon. */
         double lim_lsb = 500.0;
-        if (g_ltic.range_ns > 100.0f && lsb_per_ns > 0.0) {
-            double l = (double)g_ltic.range_ns * 0.01 * lsb_per_ns;
+        if (g_ltic_cal.range_ns > 100.0f && lsb_per_ns > 0.0) {
+            double l = (double)g_ltic_cal.range_ns * 0.01 * lsb_per_ns;
             if (l > 10.0 && l < lim_lsb) lim_lsb = l;
         }
         if (dq >  lim_lsb) dq =  lim_lsb;
@@ -3876,8 +3871,8 @@ typedef struct {
 
 static void kf_scale(kf_scale_t *k, double lsb_per_ns)
 {
-    double nsv   = (double)g_ltic.ns_per_volt;
-    double range = (double)g_ltic.range_ns;
+    double nsv   = (double)g_ltic_cal.ns_per_volt;
+    double range = (double)g_ltic_cal.range_ns;
     double T     = (double)((g_kf_horizon_s < 10u) ? 10u : g_kf_horizon_s);
     double Ta    = kf_acq_horizon();
 
@@ -4327,8 +4322,8 @@ bool kf_store_load(void)
  * monotonic and useful to Algo 13. Stop before the pulse approaches wrapping. */
 static double kf_tail_floor_v(void)
 {
-    double span_v = (double)g_ltic.range_ns / (double)g_ltic.ns_per_volt;
-    double fl = (double)g_ltic.zero_offset - 0.90 * span_v;
+    double span_v = (double)g_ltic_cal.range_ns / (double)g_ltic_cal.ns_per_volt;
+    double fl = (double)g_ltic_cal.zero_offset - 0.90 * span_v;
     return (fl < 0.15) ? 0.15 : fl;
 }
 
@@ -4347,7 +4342,7 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
         /* R and Q survive: they describe the detector and the oscillator, not
          * the previous run. The same rule algo 12 follows. */
     }
-    if (g_ltic.polarity == 0) {
+    if (g_ltic_cal.polarity == 0) {
         if (!s_warned_pol) {
             OUT_SERIAL.println("LTIC: polarity unset - run 'LPOL -1' (or +1) then 'ES'. Holding.");
             s_warned_pol = true;
@@ -4356,7 +4351,7 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
         set_trend("NoPL");
         return pwm;
     }
-    if (g_ltic.ns_per_volt == 0.0f || g_ltic.range_ns == 0.0f) {
+    if (g_ltic_cal.ns_per_volt == 0.0f || g_ltic_cal.range_ns == 0.0f) {
         s_kf_locked = false;
         set_trend("NoCT");   /* not set_trend(0) — see algorithm 11's copy */
         return pwm;
@@ -4438,16 +4433,16 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
 
     bool   ph_valid = false;
     double ph       = ltic_phase_error_ns(&ph_valid, ppscount);
-    bool   raw      = (ph_valid && g_ltic.ns_per_volt > 1.0f);
+    bool   raw      = (ph_valid && g_ltic_cal.ns_per_volt > 1.0f);
 
     /* Build 66: Algo 13 can still use the monotonic low-side RC ramp below
      * the normal LTIC window. Other algorithms keep the normal validity gate. */
     bool tail = false;
-    if (!raw && g_ltic.ns_per_volt > 1.0f && g_ltic.range_ns > 1.0f) {
-        double span_v = (double)g_ltic.range_ns / (double)g_ltic.ns_per_volt;
+    if (!raw && g_ltic_cal.ns_per_volt > 1.0f && g_ltic_cal.range_ns > 1.0f) {
+        double span_v = (double)g_ltic_cal.range_ns / (double)g_ltic_cal.ns_per_volt;
         double v = (double)s_ltic_v_read;
         if (v >= kf_tail_floor_v() &&
-            v < (double)g_ltic.zero_offset - 0.55 * span_v) {
+            v < (double)g_ltic_cal.zero_offset - 0.55 * span_v) {
             raw = true;
             tail = true;
         }
@@ -4977,7 +4972,7 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
          * reduces exactly to R, so normal locked operation is unchanged. */
         double Rm = R;
         {
-            double h  = 0.5 * (double)g_ltic.range_ns;
+            double h  = 0.5 * (double)g_ltic_cal.range_ns;
             double h0 = 0.5 * h;
             if (h0 < (double)g_ltic.acq_threshold_ns)
                 h0 = (double)g_ltic.acq_threshold_ns;
@@ -5655,7 +5650,7 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
          * Until the first landing has been seen there is nothing to reason from,
          * so the old window applies - tightened, because half the band was
          * always the wrong budget. */
-        double half_ns = 0.5 * (double)g_ltic.range_ns;
+        double half_ns = 0.5 * (double)g_ltic_cal.range_ns;
 
         /* Build 65: the 100 s frequency boxcar is carried to the present with
          * the correction bookkeeping. A quarter of that correction is allowed
@@ -5667,9 +5662,9 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
         /* Build 66: the low-side tail admitted above is part of the readable
          * range for this algorithm, so an arm need not land inside +/-half. */
         double lo_ns = -half_ns;
-        if (g_ltic.ns_per_volt > 1.0f) {
-            double fl = (kf_tail_floor_v() - (double)g_ltic.zero_offset)
-                      * (double)g_ltic.ns_per_volt;
+        if (g_ltic_cal.ns_per_volt > 1.0f) {
+            double fl = (kf_tail_floor_v() - (double)g_ltic_cal.zero_offset)
+                      * (double)g_ltic_cal.ns_per_volt;
             if (fl < lo_ns) lo_ns = fl;
         }
 
@@ -5905,7 +5900,7 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
 
     double T = kf_ctl_horizon();
     double u = -(s_kf_x1 + s_kf_x0 / T);          /* wanted change, ns/s */
-    double polarity = (g_ltic.polarity == -1) ? -1.0 : 1.0;
+    double polarity = (g_ltic_cal.polarity == -1) ? -1.0 : 1.0;
     double du = polarity * u * lsb_per_ns;
 
     /* Clamp against the detector band, as algo 12 does: a correction is only

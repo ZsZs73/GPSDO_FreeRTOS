@@ -1,11 +1,10 @@
 /* Hardware calibration persistence: CT plant K + LC detector calibration. */
 #include "gpsdo_hw_cal.h"
 #include "gpsdo_flash_ring.h"
-#include "gpsdo_algorithms.h"
 #include <math.h>
 #include <string.h>
 
-#define HW_CAL_REC_VER   1u
+#define HW_CAL_REC_VER   2u
 #define HW_CAL_HAVE_K    0x01u
 #define HW_CAL_HAVE_LTIC 0x02u
 
@@ -15,11 +14,12 @@ typedef struct {
     float ltic_ns_per_volt;
     float ltic_zero_offset;
     float ltic_range_ns;
-    float ltic_centre_v;
     int8_t ltic_polarity;
     uint8_t reserved1[3];
 } hw_cal_record_t;
-static_assert(sizeof(hw_cal_record_t) == 28u, "hardware calibration record layout changed");
+static_assert(sizeof(hw_cal_record_t) == 24u, "hardware calibration record layout changed");
+
+LticCal_t g_ltic_cal = { 0.0f, 0.0f, 0.0f, 0 };
 
 static double s_k = 0.0;
 static bool s_have_k = false;
@@ -28,28 +28,32 @@ static bool s_have_ltic = false;
 static bool k_ok(double k) {
     return isfinite(k) && k >= HW_CAL_K_MIN_HZ_PER_LSB && k <= HW_CAL_K_MAX_HZ_PER_LSB;
 }
-static bool ltic_ok(float nsv, float zero, float range, int8_t pol, float centre) {
+static bool ltic_ok(float nsv, float zero, float range, int8_t pol) {
     return isfinite(nsv) && nsv > 0.0f && nsv <= 1.0e6f &&
            isfinite(zero) && zero >= 0.0f && zero <= 3.3f &&
            isfinite(range) && range > 0.0f && range <= 1.0e9f &&
-           (pol == -1 || pol == 1) &&
-           isfinite(centre) && centre >= 0.0f && centre <= 3.3f;
+           (pol == -1 || pol == 1);
 }
 
-void hw_cal_clear(void) { s_k = 0.0; s_have_k = false; s_have_ltic = false; }
+void hw_cal_clear(void) {
+    s_k = 0.0;
+    s_have_k = false;
+    s_have_ltic = false;
+    memset(&g_ltic_cal, 0, sizeof(g_ltic_cal));
+}
 bool hw_cal_k_valid(void) { return s_have_k && k_ok(s_k); }
 bool hw_cal_set_k(double k) { if (!k_ok(k)) return false; s_k = k; s_have_k = true; return true; }
 double hw_cal_k_hz_per_lsb(void) { return hw_cal_k_valid() ? s_k : 0.0; }
 double hw_cal_lsb_per_hz(void) { return hw_cal_k_valid() ? 1.0 / s_k : 0.0; }
 
 bool hw_cal_ltic_valid(void) {
-    return s_have_ltic && ltic_ok(g_ltic.ns_per_volt, g_ltic.zero_offset,
-                                  g_ltic.range_ns, g_ltic.polarity, g_ltic.centre_v);
+    return s_have_ltic && ltic_ok(g_ltic_cal.ns_per_volt, g_ltic_cal.zero_offset,
+                                  g_ltic_cal.range_ns, g_ltic_cal.polarity);
 }
-bool hw_cal_set_ltic(float nsv, float zero, float range, int8_t pol, float centre) {
-    if (!ltic_ok(nsv, zero, range, pol, centre)) return false;
-    g_ltic.ns_per_volt = nsv; g_ltic.zero_offset = zero; g_ltic.range_ns = range;
-    g_ltic.polarity = pol; g_ltic.centre_v = centre; s_have_ltic = true; return true;
+bool hw_cal_set_ltic(float nsv, float zero, float range, int8_t pol) {
+    if (!ltic_ok(nsv, zero, range, pol)) return false;
+    g_ltic_cal.ns_per_volt = nsv; g_ltic_cal.zero_offset = zero; g_ltic_cal.range_ns = range;
+    g_ltic_cal.polarity = pol; s_have_ltic = true; return true;
 }
 
 bool hw_cal_save(void) {
@@ -57,9 +61,8 @@ bool hw_cal_save(void) {
     if (hw_cal_k_valid()) { r.flags |= HW_CAL_HAVE_K; r.k_hz_per_lsb = (float)s_k; }
     if (hw_cal_ltic_valid()) {
         r.flags |= HW_CAL_HAVE_LTIC;
-        r.ltic_ns_per_volt = g_ltic.ns_per_volt; r.ltic_zero_offset = g_ltic.zero_offset;
-        r.ltic_range_ns = g_ltic.range_ns; r.ltic_centre_v = g_ltic.centre_v;
-        r.ltic_polarity = g_ltic.polarity;
+        r.ltic_ns_per_volt = g_ltic_cal.ns_per_volt; r.ltic_zero_offset = g_ltic_cal.zero_offset;
+        r.ltic_range_ns = g_ltic_cal.range_ns; r.ltic_polarity = g_ltic_cal.polarity;
     }
     if (!r.flags) return false;
     return flash_ring_write(REC_HW_CAL, (const uint8_t*)&r, (uint16_t)sizeof(r));
@@ -85,6 +88,6 @@ hw_cal_status_t hw_cal_load_status(uint8_t *stored_version) {
     if ((r.flags & HW_CAL_HAVE_K) && !hw_cal_set_k((double)r.k_hz_per_lsb)) return HW_CAL_INVALID;
     if ((r.flags & HW_CAL_HAVE_LTIC) &&
         !hw_cal_set_ltic(r.ltic_ns_per_volt, r.ltic_zero_offset, r.ltic_range_ns,
-                         r.ltic_polarity, r.ltic_centre_v)) return HW_CAL_INVALID;
+                         r.ltic_polarity)) return HW_CAL_INVALID;
     return recovered ? HW_CAL_RECOVERED : HW_CAL_OK;
 }

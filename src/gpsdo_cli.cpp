@@ -441,13 +441,13 @@ static uint16_t v_to_adc(double volts)
  * complaint and keeps the old wording. */
 static void cli_warn_ltic_cal(void)
 {
-    if (g_ltic.ns_per_volt == 0.0f && g_ltic.range_ns == 0.0f) {
+    if (g_ltic_cal.ns_per_volt == 0.0f && g_ltic_cal.range_ns == 0.0f) {
         cli_putln("WARNING: no detector calibrated, phase may be floating — is the");
         cli_putln("         hardware really there?  LC has never run: TIC slope and");
         cli_putln("         detector range are both still at build defaults. Without");
         cli_putln("         the ramp detector fitted, PA1 reads ADC noise and this");
         cli_putln("         algorithm will steer the OCXO from it. Run CT, then LC.");
-    } else if (g_ltic.ns_per_volt == 0.0f) {
+    } else if (g_ltic_cal.ns_per_volt == 0.0f) {
         cli_putln("WARNING: LTIC uncalibrated — run LC first for ns-accurate phase.");
     }
 }
@@ -1249,8 +1249,8 @@ if (cli_ieq(verb, "AV")) {
     {
         /* table-free dispatch: each verb maps to a float* and a range */
         float *fp = NULL; float lo = 0, hi = 0; const char *lbl = NULL;
-        if      (cli_ieq(verb,"LNV")) { fp=&g_ltic.ns_per_volt;     lo=0;     hi=1e6f;    lbl="ns_per_volt"; }
-        else if (cli_ieq(verb,"LZO")) { fp=&g_ltic.zero_offset;     lo=0;     hi=3.3f;    lbl="zero_offset[V]"; }
+        if      (cli_ieq(verb,"LNV")) { fp=&g_ltic_cal.ns_per_volt;     lo=0;     hi=1e6f;    lbl="ns_per_volt"; }
+        else if (cli_ieq(verb,"LZO")) { fp=&g_ltic_cal.zero_offset;     lo=0;     hi=3.3f;    lbl="zero_offset[V]"; }
         else if (cli_ieq(verb,"LAT")) { fp=&g_ltic.acq_threshold_ns;lo=0.001f;hi=1e9f;    lbl="acq_thresh_ns"; }
         else if (cli_ieq(verb,"LDT")) { fp=&g_ltic.dpll_lock_thresh;lo=1e-13f;hi=1.0f;    lbl="dpll_lock_thr"; }
         if (fp) {
@@ -1335,7 +1335,7 @@ if (cli_ieq(verb, "AV")) {
                  * (the float table used to claim this verb first, which
                  * made the 0|1|R form above unreachable). */
                 if (xSemaphoreTake(xCtrlMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-                    g_ltic.range_ns = (float)v;
+                    g_ltic_cal.range_ns = (float)v;
                     xSemaphoreGive(xCtrlMutex);
                     cli_puts("range_ns="); cli_putfloat((float)v, 6); cli_putln("");
                     cli_manual_save("ES LTIC");
@@ -1372,16 +1372,16 @@ if (cli_ieq(verb, "AV")) {
     }
     if (cli_ieq(verb, "LPOL")) {
         if (arg == NULL) {
-            cli_puts("polarity="); cli_putint(g_ltic.polarity);
+            cli_puts("polarity="); cli_putint(g_ltic_cal.polarity);
             /* NOT "(auto)". All three LTIC loops treat 0 as REFUSE TO RUN and
              * print a line asking for it to be set; calling that auto told the
              * operator the firmware would work it out, which is the one thing
              * it will not do. LC measures the polarity — that is the "auto"
              * that exists, and it has to be run. */
-            cli_putln(g_ltic.polarity == 0 ? " (not set - loop holds)" : "");
+            cli_putln(g_ltic_cal.polarity == 0 ? " (not set - loop holds)" : "");
         } else {
             int v = atoi(arg);
-            if (v == -1 || v == 0 || v == 1) { g_ltic.polarity = (int8_t)v; cli_puts("polarity="); cli_putint(v); }
+            if (v == -1 || v == 0 || v == 1) { g_ltic_cal.polarity = (int8_t)v; cli_puts("polarity="); cli_putint(v); }
             else cli_reject("LPOL: -1, 0 (not set), or 1");
         }
         if (arg != NULL) cli_manual_save("ES LTIC");
@@ -1750,10 +1750,10 @@ if (cli_ieq(verb, "AV")) {
     /* ---- LL — list all LTIC parameters + current state ---- */
     if (cli_ieq(verb, "LL")) {
         cli_putln("LTIC (algo 10) parameters:");
-        cli_puts("  cal: LNV="); cli_putfloat(g_ltic.ns_per_volt, 4);
-        cli_puts(" LZO=");       cli_putfloat(g_ltic.zero_offset, 4);
-        cli_puts(" LRN=");       cli_putfloat(g_ltic.range_ns, 2);
-        cli_putln(g_ltic.ns_per_volt == 0.0f ? "  (UNCALIBRATED)" : "");
+        cli_puts("  cal: LNV="); cli_putfloat(g_ltic_cal.ns_per_volt, 4);
+        cli_puts(" LZO=");       cli_putfloat(g_ltic_cal.zero_offset, 4);
+        cli_puts(" LRN=");       cli_putfloat(g_ltic_cal.range_ns, 2);
+        cli_putln(g_ltic_cal.ns_per_volt == 0.0f ? "  (UNCALIBRATED)" : "");
         cli_puts("  ACQ:  Kp="); cli_putfloat((float)g_ltic.acq.Kp, 4);
         cli_puts(" Ki=");        cli_putfloat((float)g_ltic.acq.Ki, 4);
         cli_puts(" Kd=");        cli_putfloat((float)g_ltic.acq.Kd, 4);
@@ -1776,8 +1776,8 @@ if (cli_ieq(verb, "AV")) {
         cli_puts(" LDT=");       cli_putfloat(g_ltic.dpll_lock_thresh, 12);
         cli_puts(" LIV=");       cli_putint(g_ltic.lock_interval_s);
         cli_putln("");
-        cli_puts("  LPOL=");     cli_putint(g_ltic.polarity);
-        cli_puts(g_ltic.polarity == 0 ? " (not set - loop holds)" : "");
+        cli_puts("  LPOL=");     cli_putint(g_ltic_cal.polarity);
+        cli_puts(g_ltic_cal.polarity == 0 ? " (not set - loop holds)" : "");
         cli_puts("  LCV=");      cli_putfloat(g_ltic.centre_v, 3);
         cli_putln(g_ltic.centre_v == 0.0f ? " (auto=range mid)" : "");
         /* THIS STATE BELONGS TO ALGORITHM 10 AND TO NOTHING ELSE. It is
