@@ -3350,8 +3350,8 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
        * Shows the latched TIC voltage, and — once LC has calibrated the
        * detector — the derived phase in ns. Phase is measured RELATIVE to the
        * calibrated zero_offset (the mid-point of the swept band), not from
-       * 0 V, and uses the MEASURED ns_per_volt from LC, mirroring the loop's
-       * own ltic_phase_error_ns(). The old code multiplied the raw voltage by
+       * 0 V, and uses the MEASURED ns_per_volt from LC, matching the common
+       * LTIC voltage-to-phase conversion. The old code multiplied raw voltage by
        * the compile-time LTIC_NS_PER_VOLT constant (default 0), so it showed
        * nothing once calibrated and would have been wrong (no zero_offset) if
        * the constant were set. */

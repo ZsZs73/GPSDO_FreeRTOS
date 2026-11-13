@@ -16,7 +16,7 @@
 #include "gpsdo_serial_tx.h"
 #include "gpsdo_state.h"
 #include "gpsdo_dac.h"
-#include "gpsdo_ubx_timtp.h"
+#include "gpsdo_timing.h"
 #include "gpsdo_flash_ring.h"
 #include "gpsdo_hw_cal.h"
 #include <string.h>
@@ -355,15 +355,6 @@ static bool algo_take_restart(void)
 
 #ifdef GPSDO_LTIC
 
-/* Convert the latest TIC voltage to a signed phase error.
- *   calibrated:   error_ns = (V - zero_offset) * ns_per_volt
- *   uncalibrated: error is measured against zero_offset if LC has at least set
- *                 it (mid of the swept range), else against a coarse mid-rail.
- * The key point learned on real hardware: the detector's working range may be
- * a narrow band well away from mid-ADC (e.g. 0..0.45 V), so we must NOT assume
- * 1.65 V is the centre — we use the calibrated zero_offset. Returns phase
- * error; *valid is false if the reading is railed (outside the detector
- * window), which the loop treats specially. */
 /* Damping-term frequency error, windowed per the FA command. Reads the average
  * the caller passes in (10/100/1000), falling back to the smooth default
  * (e_freq, i.e. avg100) whenever the requested window is not full yet. With the
@@ -384,69 +375,6 @@ static double damp_e_freq(const FreqSnapshot_t *s, double e_freq_default,
         case 100:
         default:   return e_freq_default;   /* identical to the historical path */
     }
-}
-
-/* Voltage paired with the phase returned below. Algorithm 13 uses it for
- * the low-side ramp tail without re-reading a value another task can update. */
-static float s_ltic_v_read;
-
-static double ltic_phase_error_ns(bool *valid, uint32_t ppscount)
-{
-    float v = g_ltic_voltage;
-    s_ltic_v_read = v;
-    *valid = (v > 0.02f && v < 3.28f);          /* not railed low/high */
-
-    /* SATURATION GUARD for the Kaashoek RC detector.
-     *
-     * LC stores zero_offset at the exponential operating-point anchor
-     * Vsat*(1 - 1/e) ~= 0.63212*Vsat, NOT at the midpoint of a linear
-     * voltage span.  range_ns/ns_per_volt therefore cannot be used to build
-     * symmetric voltage limits around zero_offset.
-     *
-     * Recover Vsat from the calibrated anchor and use the same physical
-     * 15%..85% detector band as the display path.  Outside this region the
-     * exponential is too compressed / close to the rails for a trustworthy
-     * phase measurement. */
-    if (*valid &&
-        g_ltic_cal.zero_offset > 0.001f &&
-        g_ltic_cal.ns_per_volt > 1.0f) {
-
-        double vsat = (double)g_ltic_cal.zero_offset / 0.63212;
-        double lo   = 0.15 * vsat;
-        double hi   = 0.85 * vsat;
-
-        if ((double)v < lo || (double)v > hi)
-            *valid = false;
-    }
-
-    /* Centre: use the calibrated zero_offset when we have one (LC sets it to
-     * the mid-point of the actual swept band). Fall back to it even when
-     * ns_per_volt is 0, since LC may set zero_offset/range without a trusted
-     * slope. Only if nothing is known do we use a coarse 0.22 V guess that
-     * matches the narrow low-band detectors seen in practice. */
-    double centre = (g_ltic_cal.zero_offset > 0.001f) ? (double)g_ltic_cal.zero_offset : 0.22;
-    double slope  = (g_ltic_cal.ns_per_volt != 0.0f)  ? (double)g_ltic_cal.ns_per_volt : 100.0;
-    double phase  = ((double)v - centre) * slope;
-
-    /* Sawtooth correction: the receiver's 1PPS lands on an internal clock
-     * edge, off true GPS time by a known qErr (UBX-TIM-TP). Subtracting it
-     * removes the receiver granularity sawtooth (LEA-6T: ~±10 ns) and leaves
-     * the OCXO's own phase error. Zero when SAW is off or no fresh qErr.
-     *
-     * Pairing by ppscount (v0.95 audit fix): the correction is taken ONLY if
-     * the latest TIM-TP genuinely describes THIS pulse — accounting for the
-     * mode bit (next-pulse vs this-pulse). If TIM-TP hasn't arrived yet for
-     * this PPS (vGpsTask lagging) or arrived for a different one, the call
-     * returns 0 and the sample is treated as uncorrected, rather than
-     * subtracting a stale qErr off by one PPS. */
-    phase -= (double)ubx_timtp_correction_for_pps(ppscount);
-    return phase;
-}
-
-/* Request a picDIV arm (non-blocking; control task sequences the pulse). */
-static void ltic_arm_picdiv(void)
-{
-    xEventGroupSetBits(xSysEvents, EVT_ARM_PICDIV);
 }
 
 /* ---- LTIC auto-tuning ----------------------------------------------------
@@ -811,7 +739,7 @@ uint16_t ltic_three_stage(uint16_t pwm, uint32_t ppscount)
      * LOCK→DPLL→ACQ bounce when it isn't. */
     if (prev_state == 0xFF && state != LTIC_ACQ) {
         bool boot_valid = false;
-        double boot_ph = ltic_phase_error_ns(&boot_valid, ppscount);
+        double boot_ph = timing_phase_error_ns(&boot_valid, ppscount);
         bool near_centre = boot_valid &&
                            fabs(boot_ph) <= (double)g_ltic.acq_threshold_ns;
         if (!near_centre) {
@@ -820,7 +748,7 @@ uint16_t ltic_three_stage(uint16_t pwm, uint32_t ppscount)
         }
     }
     if (state != prev_state) {
-        if (state == LTIC_ACQ) { ltic_autotune(); ltic_arm_picdiv();
+        if (state == LTIC_ACQ) { ltic_autotune(); timing_arm_picdiv();
                                  s_lt_post_arm = LTIC_POST_ARM_S;
                                  ltic_sample_reset(); }
         prev_state = state;
@@ -882,7 +810,7 @@ uint16_t ltic_three_stage(uint16_t pwm, uint32_t ppscount)
      * loop steering on a single sample's noise. See the block above. */
     {
         bool sv = false;
-        double sp = ltic_phase_error_ns(&sv, ppscount);
+        double sp = timing_phase_error_ns(&sv, ppscount);
         ltic_sample(sv, sp);
     }
 
@@ -931,7 +859,7 @@ uint16_t ltic_three_stage(uint16_t pwm, uint32_t ppscount)
     double e_freq_damp_lock = damp_e_freq(&s, e_freq, g_freq_damp_win_lock);
 
     bool ph_valid = false;
-    double phase_ns = ltic_phase_error_ns(&ph_valid, ppscount);
+    double phase_ns = timing_phase_error_ns(&ph_valid, ppscount);
 
     /* drift = change in phase per second. Reject wrap-induced spikes: if the
      * phase appears to jump more than half the detector range in one step, it
@@ -1037,7 +965,7 @@ uint16_t ltic_three_stage(uint16_t pwm, uint32_t ppscount)
              * clamped to the band instead of being thrown away with it.
              *
              * Two opposite failures, one term. Gating on ph_valid (the full
-             * band test in ltic_phase_error_ns) stopped the 20.08 shove, but
+             * band test in timing_phase_error_ns) stopped the 20.08 shove, but
              * it also stops the pull-in whenever the band recorded by LC is
              * narrower than the detector really is — and on this hardware it
              * is a fifth of it. Measured 25.08 21:xx, with the ACQ gain fixed:
@@ -1090,7 +1018,7 @@ uint16_t ltic_three_stage(uint16_t pwm, uint32_t ppscount)
          * back to ACQ, which will probe and set g_ltic_cal.polarity.
          *
          * SATURATION HANDLING: if the phase read is INVALID (detector
-         * saturated — see the guard in ltic_phase_error_ns), the
+         * saturated — see the guard in timing_phase_error_ns), the
          * voltage-derived phase is garbage, so we freeze the PHASE path
          * (proportional + integral) but KEEP the FREQUENCY path (TIM2 sees
          * the true offset regardless of detector saturation). That is how the
@@ -1389,7 +1317,7 @@ uint16_t ltic_three_stage(uint16_t pwm, uint32_t ppscount)
         } else if (railed_now && fabs(e_freq) <= 0.05) {
             if (acq_railed_cnt < 0xFFFFFFFFu) acq_railed_cnt++;
             if (acq_railed_cnt >= 5u) {
-                ltic_arm_picdiv();
+                timing_arm_picdiv();
                 acq_railed_cnt = 0;
                 acq_rearm_hold = 15u;
                 /* The third arm site in this function, and the one easiest to
@@ -1454,7 +1382,7 @@ uint16_t ltic_three_stage(uint16_t pwm, uint32_t ppscount)
         bool broken = !ph_valid || fabs(phase_ns) > (double)g_ltic.acq_threshold_ns * 3.0
                                || fabs(e_freq)   > 0.30;
         if (broken) {
-            if (++exit_cnt >= 3) { state = LTIC_ACQ; exit_cnt = 0; ltic_arm_picdiv();
+            if (++exit_cnt >= 3) { state = LTIC_ACQ; exit_cnt = 0; timing_arm_picdiv();
                                    s_lt_post_arm = LTIC_POST_ARM_S;
                                    ltic_sample_reset(); }
         } else if (exit_cnt > 0) exit_cnt--;
@@ -1562,7 +1490,7 @@ uint16_t ltic_lars_pi(uint16_t pwm, uint32_t ppscount)
                   : s.have10  ? (s.avg10  - (double)BASE_FREQ) : 0.0;
 
     bool   ph_valid = false;
-    double phase_ns = ltic_phase_error_ns(&ph_valid, ppscount);   /* 0 = on target       */
+    double phase_ns = timing_phase_error_ns(&ph_valid, ppscount);   /* 0 = on target       */
     bool   railed   = !ph_valid;
 
     /* START RE-REFERENCING, before any steering is computed. At boot or after
@@ -1580,7 +1508,7 @@ uint16_t ltic_lars_pi(uint16_t pwm, uint32_t ppscount)
         if (fabs(phase_ns) <= (double)g_ltic.acq_threshold_ns) {
             s_start_arm = false;                     /* centred: take over */
         } else if (s_rearm_holdoff == 0u && fabs(e_freq) <= 0.05) {
-            ltic_arm_picdiv();
+            timing_arm_picdiv();
             s_start_arm  = false;
             s_rearm_holdoff = 15u;
             set_trend("ARM ");
@@ -1763,7 +1691,7 @@ uint16_t ltic_lars_pi(uint16_t pwm, uint32_t ppscount)
             s_i_remain = 0.0f;
         }
     } else {
-        /* Lars' phase PI (292-293). ltic_phase_error_ns() already returns the
+        /* Lars' phase PI (292-293). timing_phase_error_ns() already returns the
          * phase relative to the calibrated band centre (zero_offset), so 0 IS
          * the target and we drive the filtered phase to zero directly. gain is
          * DAC bits per ns. NOTE: g_lars.tic_offset is stored and available but
@@ -1844,7 +1772,7 @@ uint16_t ltic_lars_pi(uint16_t pwm, uint32_t ppscount)
          * so a brief frequency zero-crossing during acquisition does not trigger
          * a needless re-arm */
         if (s_freqok_railed >= 5u) {
-            ltic_arm_picdiv();
+            timing_arm_picdiv();
             s_freqok_railed = 0;
             s_rearm_holdoff = 15u;   /* let the phase settle before trying again */
         }
@@ -2486,7 +2414,7 @@ uint16_t multi_level_accum(uint16_t pwm, uint32_t ppscount)
      * quoted the counter's resolution rather than the detector's. The detector is
      * 25x finer than the design this comes from. */
     bool    ph_valid = false;
-    double  ph       = ltic_phase_error_ns(&ph_valid, ppscount);
+    double  ph       = timing_phase_error_ns(&ph_valid, ppscount);
     bool    have_phase = (ph_valid && g_ltic_cal.ns_per_volt > 1.0f);
     int32_t phase_ns   = have_phase
                        ? (int32_t)(ph + (ph < 0 ? -0.5 : 0.5))
@@ -2544,7 +2472,7 @@ uint16_t multi_level_accum(uint16_t pwm, uint32_t ppscount)
         } else if (freq_close && (!have_phase || start_arm_a12)) {
             if (railed_cnt < 0xFFFFFFFFu) railed_cnt++;
             if (railed_cnt >= (!have_phase ? 5u : 2u)) {
-                ltic_arm_picdiv();
+                timing_arm_picdiv();
                 railed_cnt     = 0;
                 start_arm_a12  = false;
                 arm_holdoff    = 60u;   /* was 15: let the phase settle before another try */
@@ -2764,7 +2692,7 @@ uint16_t multi_level_accum(uint16_t pwm, uint32_t ppscount)
 
             if (s_mla_dw_still >= 3u && arm_holdoff == 0u) {
                 OUT_SERIAL.println("MLA: phase not answering corrections - re-arming picDIV");
-                ltic_arm_picdiv();
+                timing_arm_picdiv();
                 arm_holdoff     = 60u;
                 railed_cnt      = 0;
                 s_mla_post_arm  = 5u;
@@ -4306,7 +4234,7 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
     }
 
     bool   ph_valid = false;
-    double ph       = ltic_phase_error_ns(&ph_valid, ppscount);
+    double ph       = timing_phase_error_ns(&ph_valid, ppscount);
     bool   raw      = (ph_valid && g_ltic_cal.ns_per_volt > 1.0f);
 
     /* Build 66: Algo 13 can still use the monotonic low-side RC ramp below
@@ -4314,7 +4242,7 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
     bool tail = false;
     if (!raw && g_ltic_cal.ns_per_volt > 1.0f && g_ltic_cal.range_ns > 1.0f) {
         double span_v = (double)g_ltic_cal.range_ns / (double)g_ltic_cal.ns_per_volt;
-        double v = (double)s_ltic_v_read;
+        double v = (double)timing_last_ltic_voltage();
         if (v >= kf_tail_floor_v() &&
             v < (double)g_ltic_cal.zero_offset - 0.55 * span_v) {
             raw = true;
@@ -4374,7 +4302,7 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
      * HOW MANY, AND WHY THE COUNT IS FOUR AND NOT THREE (build 42). Three was
      * the number of rail readings VISIBLE in a capture, and the loop sees one
      * more than that, because the count starts at the REQUEST and the request
-     * is not the pin. ltic_arm_picdiv() only sets an event bit; the control
+     * is not the pin. timing_arm_picdiv() only sets an event bit; the control
      * task picks it up on its next wake and pulls the pin, holds it for
      * PICDIV_ARM_MS = 1001 ms - deliberately just PAST a second, so the release
      * lands after the edge rather than racing it - and the divider then syncs
@@ -5656,7 +5584,7 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
         if (want_arm) {
             if (s_kf_arms < 3u)
                 OUT_SERIAL.println("KAL: detector not following - re-arming picDIV");
-            ltic_arm_picdiv();
+            timing_arm_picdiv();
             s_kf_arm_wait = true;      /* catch where it lands */
             s_kf_ph_blank = 4u;        /* ...and not before it has landed */
             /* Back off once arming has plainly not helped: three tries is a
