@@ -8,8 +8,7 @@
  * AI:       Claude Opus 5 (Anthropic), GLM-5.3 Max (Z.ai), Qwen3.8-Max
  *
  *
- * Defines the PidParams_t structure and the global g_pid[10] array
- * holding runtime-tunable PID coefficients for algorithms 3-9.
+ * Algorithm 10 uses PidParams_t for its ACQ, DPLL and LOCK gain sets.
  *
  * Physical system: 16-bit PWM DAC, ~48.8 uV/LSB, dual RC filter
  * (tau ~ 200 ms). The OCXO gain is NOT a constant of this firmware: it is
@@ -34,29 +33,9 @@ typedef struct {
     double I_LIMIT;
 } PidParams_t;
 
-/* g_pid[3..7] hold the tunable coefficients for algorithms 3-7.
- * Indices 0-2, 8, 9 are unused placeholders.
- * Algorithms read these at runtime; CLI commands KP/KI/KD/IL modify them. */
-extern PidParams_t g_pid[10];
-
-/* Algo 8 (hybrid) blending parameters */
-extern double g_blend_crossover;   /* Hz — sigmoid centre, default 0.02       */
-extern double g_blend_scale;       /* Hz — sigmoid width,  default 0.01       */
-
-/* Algo 9 (NN) output scaling */
-extern double g_nn_max_step;       /* LSB — max PWM delta per step, default 200 */
-
-/* ---- calibration-derived coefficients and loop restart -------------------
- *
- * K is CT's measured slope, hertz per 16-bit LSB. algo_coeffs_from_k() writes
- * the coefficient set CT derives from it (PLL Kp = 0.40/K, FLL Kp = 0.35/K and
- * so on — see RUNTIME-TUNABLE PARAMETERS in gpsdo_algorithms.cpp).
- *
- * algo_request_restart() is what the dispatcher does on an algorithm change:
- * every loop clears its own state on its next call and no loop keeps a lock
- * verdict it did not earn. */
-void algo_coeffs_from_k(double k_hz_per_lsb);
+/* Reset state when switching among supported algorithms. */
 void algo_request_restart(void);
+
 
 /* ---- Algorithm 10: LTIC three-stage PLL (ACQ → DPLL → LOCK) ----------
  * Disciplines the OCXO from the hardware TIC phase voltage (PA1) instead of
@@ -127,10 +106,8 @@ extern float    g_lrn_damp;
  * from older flash can be clamped into range on load. */
 #define LRN_DAMP_LO     0.45f
 #define LRN_DAMP_HI     1.5f
-extern float    g_nn_tempco;             /* algo 9: learned oscillator tempco [LSB/degC] */
 extern float    g_ltic_acq_centre_gain;  /* algo 10: ACQ centring gain [LSB/V]  */
 extern float    g_ltic_acq_centre_cap;   /* algo 10: ACQ centring cap   [LSB]   */
-int16_t nn_thermal_holdover_step(void); /* algo 9: HO thermal steering */
 extern float    g_lrn_slope_ns_s;
 extern uint16_t g_lrn_osc_period;
 extern float    g_lrn_osc_amp_ns;
@@ -161,32 +138,6 @@ extern bool   g_vctl_fine_valid;  /* set only by an algorithm, only this cycle *
 /* 0 — Primitive stepped controller (original André Balsa) */
 uint16_t primitive_ctl_loop(uint16_t pwm, uint32_t ppscount);
 
-/* 1 — Forced drift: +1 LSB / 1000 s  (characterisation) */
-uint16_t forced_drift_Vctl(uint16_t pwm, uint32_t ppscount);
-
-/* 2 — Random walk: ±1 LSB / 5 s  (noise floor measurement) */
-uint16_t random_walk_Vctl(uint16_t pwm, uint32_t ppscount);
-
-/* 3 — FLL PID, manually tuned  Kp=80,  Ki=0.8,   Kd=200   */
-uint16_t fll_pid_manual(uint16_t pwm, uint32_t ppscount);
-
-/* 4 — PLL PI,  manually tuned  Kp=30,  Ki=0.003            */
-uint16_t pll_pi_manual(uint16_t pwm, uint32_t ppscount);
-
-/* 5 — PLL PID, manually tuned  Kp=40,  Ki=0.01,  Kd=800   */
-uint16_t pll_pid_manual(uint16_t pwm, uint32_t ppscount);
-
-/* 6 — FLL PID, GA-optimised    Kp=234, Ki=0.301, Kd=17082 + filtered D */
-uint16_t fll_pid_genetic(uint16_t pwm, uint32_t ppscount);
-
-/* 7 — PLL PID, GA-optimised    Kp=70,  Ki=0.181, Kd=2548  + filtered D */
-uint16_t pll_pid_genetic(uint16_t pwm, uint32_t ppscount);
-
-/* 8 — Hybrid FLL+PLL: sigmoid blend based on |error|, crossover at 20 mHz */
-uint16_t hybrid_fll_pll(uint16_t pwm, uint32_t ppscount);
-
-/* 9 — Neural network MLP (3→8→1, tanh), pre-trained weights embedded */
-uint16_t nn_mlp_ctl_loop(uint16_t pwm, uint32_t ppscount);
 /* The two loops that need the hardware phase detector. Only the FUNCTIONS are
  * guarded: everything below — the level count, the state and fit structs, the
  * globals and the accessors — is declared unconditionally, because the .cpp

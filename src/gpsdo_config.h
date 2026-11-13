@@ -201,7 +201,7 @@ extern "C" {
  * circuit PA1 is a floating analog input, ADC noise is read as a phase in
  * nanoseconds, and the loop disciplines the oscillator against nothing.
  * Enable this ONLY if the detector hardware is fitted; a counter-only board
- * leaves it commented out and uses algorithms 0-9. See doc/MANUAL_*.md 1.3. */
+ * leaves it commented out and can use the primitive counter loop (algorithm 0). */
 #define GPSDO_LTIC           /* Lars' TIC: read Vphase on PA1, discharge 1nF capacitor */
 /* GPSDO_EEPROM removed in v1.00: persistence is 100% flash ring
  * (settings_store + live_store, sector 7). See doc/FLASH_RING_BRINGUP_*. */

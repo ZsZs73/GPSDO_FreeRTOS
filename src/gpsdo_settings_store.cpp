@@ -42,20 +42,6 @@ extern bool  g_show_local_time;
  * Each is written from ONE place so that a group saved by two different
  * partials cannot drift apart across full and partial saves. */
 
-static void put_pid_group(SettingsBlock_t *s)
-{
-    for (int k = 3; k <= 9; k++) {
-        int i = k - 3;
-        s->pid_kp[i] = (float)g_pid[k].Kp;
-        s->pid_ki[i] = (float)g_pid[k].Ki;
-        s->pid_kd[i] = (float)g_pid[k].Kd;
-        s->pid_il[i] = (float)g_pid[k].I_LIMIT;
-    }
-    s->blend_cross = (float)g_blend_crossover;
-    s->blend_scale = (float)g_blend_scale;
-    s->nn_max_step = (float)g_nn_max_step;
-}
-
 /* The twelve numbers ltic_autotune() derives from K. Not the detector
  * calibration (LC's), not the thresholds, not the state. */
 static void put_ltic_gains(SettingsBlock_t *s)
@@ -92,16 +78,6 @@ static void snapshot_full(SettingsBlock_t *s)
     s->a12_thr_src   = g_mlacc_thr_src;
     s->a12_thr_tgt_s = g_mlacc_thr_tgt_s;
     for (int i = 0; i < 11; i++) s->a12_lim[i] = g_mlacc_lim[i];
-    for (int n = 3; n <= 9; n++) {
-        int i = n - 3;
-        s->pid_kp[i] = (float)g_pid[n].Kp;
-        s->pid_ki[i] = (float)g_pid[n].Ki;
-        s->pid_kd[i] = (float)g_pid[n].Kd;
-        s->pid_il[i] = (float)g_pid[n].I_LIMIT;
-    }
-    s->blend_cross = (float)g_blend_crossover;
-    s->blend_scale = (float)g_blend_scale;
-    s->nn_max_step = (float)g_nn_max_step;
     s->press_off   = g_pressure_offset;
     s->alt_off     = g_altitude_offset;
     s->svin_en     = g_svin_enabled ? 1u : 0u;
@@ -157,12 +133,9 @@ static void apply_full(const SettingsBlock_t *s)
 {
     /* PWM & algo (PWM applied later by the boot sequence after live_store) */
     if (s->pwm != 0) gCtrl.pwm_output = s->pwm;
-    /* 13 is the highest algorithm; the bound has to move with every addition or
-     * the setting saves correctly and is silently dropped on recall, which looks
-     * like the flash ring failing rather than a stale constant here. The 29.08
-     * build shipped with 13 in the dispatcher and 12 here, so LA 13 + ES ALGO
-     * came back as algo 0 after reset - exactly this trap. */
-    if (s->algo <= 13u) gCtrl.active_algo = s->algo;
+    /* Accept only algorithms implemented by this firmware. */
+    if (s->algo == 0u || (s->algo >= 10u && s->algo <= 13u))
+        gCtrl.active_algo = s->algo;
     /* 0 = unset/default; 1 = PWM, 2 = DITH. */
     if (s->dac_path >= 1u && s->dac_path <= 2u)
         g_dac_path = gpsdo_dac_path_resolve((uint8_t)(s->dac_path - 1u));
@@ -183,17 +156,6 @@ static void apply_full(const SettingsBlock_t *s)
     for (int i = 0; i < 11; i++)
         if (s->a12_lim[i] >= 1 && s->a12_lim[i] <= 500000) g_mlacc_lim[i] = s->a12_lim[i];
 
-    /* PID[3..9] */
-    for (int n = 3; n <= 9; n++) {
-        int i = n - 3;
-        if (is_finite_pos(s->pid_kp[i], 0.0f, 100000.0f)) g_pid[n].Kp = (double)s->pid_kp[i];
-        if (is_finite_pos(s->pid_ki[i], 0.0f, 100000.0f)) g_pid[n].Ki = (double)s->pid_ki[i];
-        if (is_finite_pos(s->pid_kd[i], 0.0f, 100000.0f)) g_pid[n].Kd = (double)s->pid_kd[i];
-        if (is_finite_pos(s->pid_il[i], 100.0f, 100000.0f)) g_pid[n].I_LIMIT = (double)s->pid_il[i];
-    }
-    if (is_finite_pos(s->blend_cross, 0.0f, 1.0f))   g_blend_crossover = (double)s->blend_cross;
-    if (is_finite_pos(s->blend_scale, 0.0f, 1.0f))   g_blend_scale     = (double)s->blend_scale;
-    if (is_finite_pos(s->nn_max_step, 1.0f, 10000.0f)) g_nn_max_step   = (double)s->nn_max_step;
     if (is_finite_pos(s->press_off, -5000.0f, 5000.0f)) g_pressure_offset = s->press_off;
     if (is_finite_pos(s->alt_off, -3000.0f, 3000.0f))   g_altitude_offset = s->alt_off;
 
@@ -337,9 +299,6 @@ bool settings_save_partial(settings_partial_t which)
         memcpy(s.tz_str, g_tz_str, sizeof(s.tz_str));
         s.tz_str[sizeof(s.tz_str) - 1] = '\0';
         break;
-    case SET_PID:
-        put_pid_group(&s);
-        break;
     case SET_LTIC:
         put_ltic_gains(&s);
         s.ltic_acq_th  = g_ltic.acq_threshold_ns;
@@ -369,7 +328,7 @@ bool settings_save_partial(settings_partial_t which)
         s.svin_en   = g_svin_enabled ? 1u : 0u;
         /* The backlight rides with the display flags: splash and brightness
          * are one description of what the panel does, and `BL` should no more
-         * rewrite the PID block than `SP` should. */
+         * rewrite unrelated loop settings than `SP` should. */
         s.bl_pct    = g_tft_bl_pct;
         break;
     case SET_ALGO:
@@ -380,8 +339,8 @@ bool settings_save_partial(settings_partial_t which)
         s.adc_vdiv_h = (uint16_t)(g_adc_vdiv * 100.0 + 0.5);
         break;
     case SET_ALGO12:
-        /* Saved on its own so tuning algorithm 12 does not rewrite the PID or
-         * LTIC blocks, exactly as ES LTIC keeps to its own. */
+        /* Saved on its own so tuning algorithm 12 does not rewrite the
+         * LTIC block or unrelated settings. */
         s.a12_gain      = g_mlacc_gain;
         s.a12_run_level = g_mlacc_run_level;
         s.a12_thr_src   = g_mlacc_thr_src;

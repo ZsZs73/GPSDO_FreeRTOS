@@ -17,8 +17,8 @@
  * block when the user changes one field, settings_save_partial() reads the
  * last saved block from the ring, updates only the requested group of fields
  * from the live runtime state, and writes a fresh slot. Untouched fields
- * keep their stored values — a deliberate `ES TZ` cannot clobber a hand-tuned
- * PID set the way the old full-state EEPROM write could.
+ * keep their stored values — a deliberate `ES TZ` cannot clobber unrelated
+ * loop settings the way the old full-state EEPROM write could.
  * ====================================================================== */
 #ifndef GPSDO_SETTINGS_STORE_H
 #define GPSDO_SETTINGS_STORE_H
@@ -26,10 +26,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-/* Fork development settings format.
- * Keep this value stable during development; payload size mismatch rejects
- * stale records after layout changes. Bump when release compatibility matters. */
-#define SETTINGS_VER  100u
+/* Settings payload layout version. Development builds do not migrate old layouts. */
+#define SETTINGS_VER  101u
 
 /* The flat on-flash block. Total size must stay <= FR_PAYLOAD (504 B).
  * Stored using the native STM32 struct layout; SETTINGS_VER and payload size
@@ -38,14 +36,6 @@ typedef struct {
     uint8_t  ver;            /* SETTINGS_VER — must match or recall rejects */
     uint16_t pwm;            /* gCtrl.pwm_output                           */
     uint8_t  algo;           /* gCtrl.active_algo                          */
-    /* PID params for algos 3-9 (7 algos × 4 floats) */
-    float    pid_kp[7];      /* g_pid[3..9].Kp                             */
-    float    pid_ki[7];
-    float    pid_kd[7];
-    float    pid_il[7];
-    float    blend_cross;    /* g_blend_crossover                          */
-    float    blend_scale;    /* g_blend_scale                              */
-    float    nn_max_step;    /* g_nn_max_step                              */
     float    press_off;      /* g_pressure_offset                          */
     float    alt_off;        /* g_altitude_offset                          */
     uint8_t  svin_en;        /* g_svin_enabled                             */
@@ -107,13 +97,12 @@ typedef struct {
 typedef enum {
     SET_ALL    = 0,   /* full save from runtime (plain ES)                */
     SET_TZ     = 1,   /* tz_mode, tz_manual_min, tz_str                   */
-    SET_PID    = 2,   /* pid_kp/ki/kd/il[3..9], blend, nn_max_step        */
-    SET_LTIC   = 3,   /* all ltic_* fields                                */
-    SET_FLAGS  = 4,   /* warmup_en, splash_en, saw_en, lrn_en, svin_en,   */
+    SET_LTIC   = 2,   /* all ltic_* fields                                */
+    SET_FLAGS  = 3,   /* warmup_en, splash_en, saw_en, lrn_en, svin_en,   */
                       /* bl_pct — the display group                        */
-    SET_ALGO   = 5,   /* pwm, algo, dac_path, AV scale                    */
-    SET_ALGO12 = 7,   /* algo-12 gain, run level, per-level limits         */
-    SET_PO     = 6,    /* press_off, alt_off                              */
+    SET_ALGO   = 4,   /* pwm, algo, dac_path, AV scale                    */
+    SET_PO     = 5,   /* press_off, alt_off                               */
+    SET_ALGO12 = 6,   /* algo-12 gain, run level, per-level limits         */
 } settings_partial_t;
 
 typedef enum {

@@ -245,8 +245,7 @@ void setup()
     OUT_SERIAL.println("https://github.com/jmnlabs/GPSDO_FreeRTOS");
     OUT_SERIAL.println("Inspired by GPSDO v0.06c by " ORIG_AUTHOR_NAME);
     OUT_SERIAL.println("https://github.com/AndrewBCN/STM32-GPSDO");
-    OUT_SERIAL.println("Algos 0-2 original design by Andre Balsa");
-    OUT_SERIAL.println("Algos 3-9 by J. M. Niewinski");
+    OUT_SERIAL.println("Algo 0 original design by Andre Balsa");
 #ifdef GPSDO_LTIC
     OUT_SERIAL.println("Algo 10 (LTIC 3-stage) inspired by Dan Wiering's measurements");
     OUT_SERIAL.println("Algo 11 (LTIC-Lars) after Lars Walenius' PI loop");

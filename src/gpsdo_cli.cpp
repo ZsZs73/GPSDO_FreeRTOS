@@ -12,7 +12,7 @@
  * Serial or Serial2 (Bluetooth), splits into verb + argument, dispatches.
  *
  * Commands cover: report mode (RH/RD/RP/RR), holdover (MH/MD),
- * algorithm selection (LA), PID tuning (KP/KI/KD/IL/BC/BS/NS),
+ * algorithm selection (LA), LTIC/Kalman tuning,
  * EEPROM (ES/ER/EE), time offset (TO), and diagnostics (SW/H).
  */
 
@@ -281,7 +281,7 @@ static void print_help(void)
     cli_putln("  H / ?       this help  (H TZ for timezone details)");
     cli_putln("  F           Flush frequency ring buffers");
     cli_putln("  C           start auto-Calibration (PWM centring)");
-    cli_putln("  CT          Calibrate + auto-Tune PID for all algos");
+    cli_putln("  CT          Calibrate PWM centre + plant gain");
     cli_putln("  T [baud]    GPS tunnel on USB (300s; opt. GPS UART baud for u-center)");
     cli_putln("  SP <n>      Set PWM DAC directly (1-65535)");
     cli_putln("  DAC [PWM|DITH]  output path (no arg = report + Vctl check)");
@@ -294,16 +294,8 @@ static void print_help(void)
     cli_putln("  RH / RD     Human readable / Tab Delimited reporting");
     cli_putln("  RP / RR     Report Pause / Report Resume");
     cli_putln("  MH / MD     Mode Holdover / Mode Disciplined");
-    cli_putln("  LA <0-13>   Loop Algorithm select");
-    cli_putln("              10=LTIC 3-stage, 11=LTIC-Lars, 12=multi-level accum");
-    cli_putln("  LP [n]      List PID Parameters (algo n or current)");
-    cli_putln("  KP n val    set Kp for algo n (3-7)");
-    cli_putln("  KI n val    set Ki for algo n (3-7)");
-    cli_putln("  KD n val    set Kd for algo n (3-7)");
-    cli_putln("  IL n val    set I_LIMIT for algo n (3-9)");
-    cli_putln("  BC [val]    algo 8 Blend Crossover (Hz)");
-    cli_putln("  BS [val]    algo 8 Blend Scale (Hz)");
-    cli_putln("  NS [val]    algo 9 NN max Step (LSB)");
+    cli_putln("  LA <n>      Loop Algorithm: 0, 10, 11, 12 or 13");
+    cli_putln("              10=LTIC 3-stage, 11=LTIC-Lars, 12=multi-level, 13=Kalman");
     cli_putln("  -- LTIC (algo 10) phase-discipline params --");
     cli_putln("  LC          LTIC self-Calibrate (ns/V, offset, range)");
     cli_putln("  LL          List all LTIC params + state");
@@ -332,7 +324,7 @@ static void print_help(void)
     cli_putln("  LRN 0|1|R     - self-learning drift/damping (R=reset, ES saves)");
     cli_putln("  LCV [V]     ACQ centring target (0=range mid)");
     cli_putln("  AP          Arm picDIV");
-    cli_putln("  ES [obj]    Save settings to flash ring (obj: TZ/PID/LTIC/FLAGS/ALGO12/ALGO/PO)");
+    cli_putln("  ES [obj]    Save settings to flash ring (obj: TZ/LTIC/FLAGS/ALGO12/ALGO/PO)");
     cli_putln("  ER          Recall settings (flash ring)");
     cli_putln("  EE          Erase settings (reset to defaults)");
     cli_putln("-- Algo 12 (multi-level accumulator) --");
@@ -398,7 +390,7 @@ static void print_help_tz(void)
     cli_putln("                   the EU DST rule. Europe only — elsewhere it");
     cli_putln("                   gives whole hours and no DST.");
     cli_putln("  LT 0|1           show UTC or local time");
-    cli_putln("  ES [obj]         save settings to flash ring (obj: TZ/PID/LTIC/FLAGS/ALGO12/ALGO/PO)");
+    cli_putln("  ES [obj]         save settings to flash ring (obj: TZ/LTIC/FLAGS/ALGO12/ALGO/PO)");
 }
 
 /* -----------------------------------------------------------------------
@@ -739,8 +731,7 @@ static void dispatch(char *line)
                 cli_putln("         time average, not as one step)");
             }
             dtostrf(lsb_per_hz, -1, 0, b1);
-            dtostrf((double)g_pid[7].Kp, -1, 0, b2);
-            snprintf(l, sizeof(l), "        plant %s LSB/Hz (from CT, Kp[7]=%s)", b1, b2);
+            snprintf(l, sizeof(l), "        plant %s LSB/Hz (from CT)", b1);
             cli_putln(l);
         } else {
             cli_putln("  step: run CT first - plant gain unknown, so the");
@@ -856,8 +847,8 @@ if (cli_ieq(verb, "AV")) {
     /* ---- CT: calibrate K + auto-tune all PID from measured gain ---- */
     if (cli_ieq(verb, "CT")) {
         xEventGroupSetBits(xSysEvents, EVT_NEED_TUNE);
-        cli_putln("CT: calibrate + auto-tune started (~3 min, 3 PWM points)");
-        cli_putln("Derives K, tunes PID (3-9) and LTIC (10 & 11); auto-saves the PID group.");
+        cli_putln("CT: plant calibration started (~3 min, 3 PWM points)");
+        cli_putln("Measures PWM centre and K (Hz/LSB); hardware calibration is auto-saved.");
         return;
     }
 
@@ -956,18 +947,10 @@ if (cli_ieq(verb, "AV")) {
 #ifdef GPSDO_PICDIV
         xEventGroupSetBits(xSysEvents, EVT_ARM_PICDIV);
         cli_putln("picDIV arm requested (1.0-1.2s output gap, then syncs to 1PPS)");
-        /* THE OLD NOTE NAMED LA 4/5/7, and it predates algorithms 10-13 by a
-         * long way. Those three steer on the COUNTER and have no phase detector
-         * at all, so they cannot hold the divider's phase where it is put -
-         * which is the one thing this note is about. The loops that can are the
-         * LTIC family, and they also re-arm by themselves when the detector
-         * says the divider has lost sync, so on 10-13 this command is a manual
-         * override rather than routine maintenance. Dan Wiering picked 7 for an
-         * overnight run and wondered why he was seeing arm events; algorithms
-         * 0-9 never arm at all, and this line is the likeliest reason he was
-         * there in the first place. */
-        cli_putln("Note: LA 10-13 hold the divider's phase and re-arm by");
-        cli_putln("themselves; on LA 0-9 nothing keeps it aligned afterwards.");
+        /* The phase-discipline loops re-arm automatically when detector
+         * state shows that divider synchronisation has been lost. */
+        cli_putln("Note: LA 10-13 hold divider phase and re-arm automatically.");
+        cli_putln("LA 0 does not actively hold divider phase after a manual arm.");
 #else
         cli_putln("picDIV support not compiled in (GPSDO_PICDIV)");
 #endif
@@ -1128,115 +1111,17 @@ if (cli_ieq(verb, "AV")) {
                           "(phase horizon, default 100 s).");
                 cli_putln("Holdover is automatic: no phase, no update, keeps "
                           "steering from the model.");
-            } else if (v >= 0 && v <= 9) {
+            } else if (v == 0) {
                 if (xSemaphoreTake(xCtrlMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
                     gCtrl.active_algo = (uint8_t)v;
                     xSemaphoreGive(xCtrlMutex);
                 }
                 cli_puts("Algorithm: "); cli_putint(v);
             } else {
-                cli_reject("LA: 0..13 (10=LTIC 3-stage, 11=LTIC-Lars, 12=multi-level, 13=Kalman)");
+                cli_reject("LA: supported algorithms are 0, 10, 11, 12 and 13");
             }
         }
         if (arg != NULL) cli_manual_save("ES ALGO");
-        return;
-    }
-
-    /* ---- LP [n] — List PID Parameters ---- */
-    if (cli_ieq(verb, "LP")) {
-        int n = (arg != NULL) ? atoi(arg) : (int)gCtrl.active_algo;
-        if (n < 0 || n > 9) { cli_putln("LP: algo 0..9"); return; }
-
-        /* Algo 8 (hybrid) reads its gains from g_pid[6] (FLL branch) and
-         * g_pid[7] (PLL branch), not from g_pid[8]; algo 9 (NN) uses fixed
-         * network weights, only NS/IL matter.  Show this so the listing
-         * isn't mistaken for "not tuned". */
-        if (n == 8) {
-            cli_putln("Algo 8 hybrid — uses algo 6 (FLL) + algo 7 (PLL) gains:");
-            cli_puts("  FLL[6] Kp="); cli_putfloat((float)g_pid[6].Kp, 1);
-            cli_puts(" Ki=");          cli_putfloat((float)g_pid[6].Ki, 4);
-            cli_puts(" Kd=");          cli_putfloat((float)g_pid[6].Kd, 0);
-            cli_putln("");
-            cli_puts("  PLL[7] Kp="); cli_putfloat((float)g_pid[7].Kp, 1);
-            cli_puts(" Ki=");          cli_putfloat((float)g_pid[7].Ki, 4);
-            cli_puts(" Kd=");          cli_putfloat((float)g_pid[7].Kd, 1);
-            cli_putln("");
-            cli_puts("  blend BC=");   cli_putfloat((float)g_blend_crossover, 4);
-            cli_puts(" BS=");          cli_putfloat((float)g_blend_scale, 4);
-            cli_puts("  IL=");         cli_putfloat((float)g_pid[8].I_LIMIT, 1);
-            return;
-        }
-        if (n == 9) {
-            cli_putln("Algo 9 NN — fixed network weights; only these apply:");
-            cli_puts("  NS="); cli_putfloat((float)g_nn_max_step, 1);
-            cli_puts("  IL="); cli_putfloat((float)g_pid[9].I_LIMIT, 1);
-            return;
-        }
-
-        char tmp[64];
-        snprintf(tmp, sizeof(tmp), "Algo %d  Kp=", n); cli_puts(tmp);
-        cli_putfloat((float)g_pid[n].Kp, 4);
-        cli_puts("  Ki="); cli_putfloat((float)g_pid[n].Ki, 6);
-        cli_puts("  Kd="); cli_putfloat((float)g_pid[n].Kd, 3);
-        cli_puts("  IL="); cli_putfloat((float)g_pid[n].I_LIMIT, 1);
-        return;
-    }
-
-    /* ---- KP/KI/KD/IL n val — set PID param for algo n ----
-     * arg format: "n val" (e.g. "3 100.5")
-     * Split arg into algo number and float value. */
-    if (cli_ieq(verb, "KP") || cli_ieq(verb, "KI") ||
-        cli_ieq(verb, "KD") || cli_ieq(verb, "IL"))
-    {
-        if (arg == NULL) {
-            cli_puts(verb); cli_putln(": need <algo> <value>");
-            return;
-        }
-        /* Split arg: first token = algo, rest = value */
-        int n = atoi(arg);
-        char *val_str = arg;
-        while (*val_str && *val_str != ' ') val_str++;
-        while (*val_str == ' ') val_str++;
-        if (*val_str == '\0') {
-            /* No value given — show current */
-            if (n < 0 || n > 9) { cli_puts(verb); cli_putln(": algo 0..9"); return; }
-            double cur = 0.0;
-            char vk = verb[1];
-            if (vk >= 'a' && vk <= 'z') vk -= 32;   /* to upper for the test */
-            if      (vk == 'P') cur = g_pid[n].Kp;
-            else if (vk == 'I') cur = g_pid[n].Ki;
-            else if (vk == 'D') cur = g_pid[n].Kd;
-            else                cur = g_pid[n].I_LIMIT;
-            char tmp[48]; snprintf(tmp, sizeof(tmp), "Algo %d %s=", n, verb);
-            cli_puts(tmp); cli_putfloat((float)cur, 6);
-            return;
-        }
-
-        double val = atof(val_str);
-        bool ok_range = true;
-        if (cli_ieq(verb, "IL")) {
-            /* I_LIMIT valid for algos 3-9, range 100..100000 */
-            if (n < 3 || n > 9 || val < 100.0 || val > 100000.0) ok_range = false;
-        } else {
-            /* KP/KI/KD valid for algos 3-7, range 0..100000 */
-            if (n < 3 || n > 7 || val < 0.0 || val > 100000.0) ok_range = false;
-        }
-        if (!ok_range) {
-            cli_puts(verb);
-            if (cli_ieq(verb, "IL")) cli_putln(": algo 3-9, val 100..100000");
-            else                         cli_putln(": algo 3-7, val 0..100000");
-            return;
-        }
-
-        char vk2 = verb[1];
-        if (vk2 >= 'a' && vk2 <= 'z') vk2 -= 32;   /* to upper for the test */
-        if      (vk2 == 'P') g_pid[n].Kp      = val;
-        else if (vk2 == 'I') g_pid[n].Ki      = val;
-        else if (vk2 == 'D') g_pid[n].Kd      = val;
-        else                 g_pid[n].I_LIMIT  = val;
-
-        char tmp[48]; snprintf(tmp, sizeof(tmp), "Algo %d %s=", n, verb);
-        cli_puts(tmp); cli_putfloat((float)val, 6);
         return;
     }
 
@@ -1804,57 +1689,6 @@ if (cli_ieq(verb, "AV")) {
         return;
     }
 
-    /* ---- BC [val] — algo 8 Blend Crossover ---- */
-    if (cli_ieq(verb, "BC")) {
-        if (arg == NULL) {
-            cli_puts("Blend crossover: "); cli_putfloat((float)g_blend_crossover, 4);
-        } else {
-            double v = atof(arg);
-            if (v > 0.0 && v < 1.0) {
-                g_blend_crossover = v;
-                cli_puts("Blend crossover: "); cli_putfloat((float)v, 4);
-            } else {
-                cli_reject("BC: value must be 0.0001..1.0");
-            }
-        }
-        if (arg != NULL) cli_manual_save("ES PID");
-        return;
-    }
-
-    /* ---- BS [val] — algo 8 Blend Scale ---- */
-    if (cli_ieq(verb, "BS")) {
-        if (arg == NULL) {
-            cli_puts("Blend scale: "); cli_putfloat((float)g_blend_scale, 4);
-        } else {
-            double v = atof(arg);
-            if (v > 0.0 && v < 1.0) {
-                g_blend_scale = v;
-                cli_puts("Blend scale: "); cli_putfloat((float)v, 4);
-            } else {
-                cli_reject("BS: value must be 0.0001..1.0");
-            }
-        }
-        if (arg != NULL) cli_manual_save("ES PID");
-        return;
-    }
-
-    /* ---- NS [val] — algo 9 NN max Step ---- */
-    if (cli_ieq(verb, "NS")) {
-        if (arg == NULL) {
-            cli_puts("NN max step: "); cli_putfloat((float)g_nn_max_step, 1);
-        } else {
-            double v = atof(arg);
-            if (v >= 1.0 && v <= 10000.0) {
-                g_nn_max_step = v;
-                cli_puts("NN max step: "); cli_putfloat((float)v, 1);
-            } else {
-                cli_reject("NS: value must be 1..10000");
-            }
-        }
-        if (arg != NULL) cli_manual_save("ES PID");
-        return;
-    }
-
     /* ---- LT [0|1] — show UTC or local time --------------------------------
      * The help has always documented this and g_show_local_time has always been
      * read by the display and report paths, but the handler itself was never
@@ -2035,10 +1869,6 @@ if (cli_ieq(verb, "AV")) {
         } else if (cli_ieq(arg, "TZ")) {
             cli_putln("Saving TZ...");
             settings_save_partial(SET_TZ);
-            cli_putln("Done.");
-        } else if (cli_ieq(arg, "PID")) {
-            cli_putln("Saving PID...");
-            settings_save_partial(SET_PID);
             cli_putln("Done.");
         } else if (cli_ieq(arg, "LTIC")) {
             cli_putln("Saving LTIC params...");

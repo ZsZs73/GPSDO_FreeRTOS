@@ -1538,15 +1538,17 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
      * can see it is active even before it has gathered enough to act on */
     if (g_lrn_enable) {
         /* algorithm number + short name, so the log says which loop is learning */
-        static const char *algo_name[] = {
-            "primitive", "forced-drift", "random-walk", "FLL-PID-man",
-            "PLL-PI-man", "PLL-PID-man", "FLL-PID-gen", "PLL-PID-gen",
-            "hybrid-FLL-PLL", "NN-MLP", "LTIC-3stage", "LTIC-Lars",
-            "multi-level", "kalman" };
+        const char *algo_name = "?";
+        switch (c->active_algo) {
+            case 0:  algo_name = "primitive";   break;
+            case 10: algo_name = "LTIC-3stage"; break;
+            case 11: algo_name = "LTIC-Lars";   break;
+            case 12: algo_name = "multi-level"; break;
+            case 13: algo_name = "kalman";      break;
+            default: break;
+        }
         p=sa(buf,p,"\r\nLearn: algo="); p=si(buf,p,c->active_algo);
-        p=sa(buf,p," (");
-        p=sa(buf,p,(c->active_algo <= 13) ? algo_name[c->active_algo] : "?");
-        p=sa(buf,p,")");
+        p=sa(buf,p," ("); p=sa(buf,p,algo_name); p=sa(buf,p,")");
 
         if (c->active_algo == 11) {
             /* Algo 11 (LTIC-Lars) runs its own PI loop and does NOT use the LRN
@@ -1607,18 +1609,6 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
             static const char *ltic_st[] = { "ACQ", "DPLL", "LOCK" };
             uint8_t st = g_ltic.state;
             p=sa(buf,p," state="); p=sa(buf,p,(st <= 2) ? ltic_st[st] : "?");
-        } else {
-            /* Algorithms 3-9 use the LRN self-learning feed-forward. */
-            p=sa(buf,p," drift="); p=sd(buf,p,(double)g_lrn_drift,1);
-            p=sa(buf,p,"LSB slope="); p=sd(buf,p,(double)g_lrn_slope_ns_s,3);
-            p=sa(buf,p,"ns/s damp="); p=sd(buf,p,(double)g_lrn_damp,3);
-            if (g_lrn_osc_period) { p=sa(buf,p," osc="); p=si(buf,p,g_lrn_osc_period);
-                                    p=sa(buf,p,"s/"); p=sd(buf,p,(double)g_lrn_osc_amp_ns,1); p=sa(buf,p,"ns"); }
-            else                  { p=sa(buf,p," (gathering)"); }
-            if (c->active_algo == 9) {   /* NN learned oscillator tempco */
-                p=sa(buf,p," tempco="); p=sd(buf,p,(double)g_nn_tempco,1);
-                p=sa(buf,p,"LSB/C");
-            }
         }
         /* qErr is reported beside Vphase below, using the value latched on
          * this LTIC read cycle rather than whatever TIM-TP frame is latest
@@ -2639,7 +2629,7 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
           locked = kf_locked();
 #endif
       } else {
-          /* algos 0-9: no live lock flag exists ("hit" is rare), so the
+          /* Algo 0 has no live lock flag, so the
            * long-window criterion stays, but it must be BACKED by the fast
            * 10 s average still sitting near 10 MHz — losing discipline now
            * kills the green in ~10 s, not minutes. */
@@ -2774,10 +2764,8 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
       s_tft.setTextDatum(TL_DATUM);
 
       /* ---- frequency, font 4 size 2, centred, colour-coded ----
-       * Lock detection is algorithm-independent: based on the actual
-       * deviation of the best available average from 10 MHz, since most
-       * algorithms never emit the "hit" trend string (algos 3-5 only on
-       * an exact 0.0 PID output, 6-9 never).  Thresholds:
+       * For algorithm 0, lock indication is based on the actual deviation
+       * of the best available frequency average from 10 MHz. Thresholds:
        *   10000-s window: |e| ≤ 1.0 mHz  (1e-10)
        *    1000-s window: |e| ≤ 10  mHz  (1e-9)                          */
       {

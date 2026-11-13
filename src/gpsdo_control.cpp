@@ -11,7 +11,7 @@
  * Handles the complete OCXO disciplining lifecycle:
  *   1. Warmup delay (configurable, default 300 s)
  *   2. Two-point linear interpolation calibration
- *   3. Periodic PWM DAC adjustment via the selected algorithm
+ *   3. Periodic PWM DAC adjustment via the selected supported algorithm
  *   4. ADC readings (Vctl, Vcc, Vdd) with 10-sample moving average
  *   5. picDIV arm sequencing
  *   6. Automatic holdover on GPS fix loss / recovery
@@ -421,8 +421,8 @@ static void ct_fail(void)
 /* ======================================================================
  * do_calibrate_tune (CT command)
  *
- * Extended calibration that BOTH centres the PWM and derives the PID
- * coefficients for all algorithms from the measured plant gain.
+ * Extended calibration that centres the PWM and measures the hardware
+ * plant gain used by the surviving control algorithms.
  *
  * Procedure (deterministic, ~3 × OCXO_CALIB_SECS, doubled on gentle boards):
  *   1. Drive PWM to three points (1.5 / 2.0 / 2.5 V), settle, measure f.
@@ -438,10 +438,7 @@ static void ct_fail(void)
  *      ~0.8 Hz of swing, never narrower than pass 1, and never closer
  *      than CT_RAIL_GUARD to either rail. Its K replaces pass 1's.
  *   3. Compute coefficients from K:
- *        PLL (4,5,7): Kp = 0.40/K on frequency; Kd=2.0, Ki=0.02 on phase
- *        FLL (3,6):   Kp = 0.35/K; Ki = Kp/300; Kd = Kp·73
- *        NN  (9):     nn_max_step = 0.05/K
- *   4. Write g_pid[], show before/after.  Caller (CT) decides on ES save.
+ *   3. Store the measured plant gain and centred PWM operating point.
  *
  * No iterative tuning, no forced oscillation — safe to run any time.
  * ====================================================================== */
@@ -571,31 +568,13 @@ static void do_calibrate_tune(void)
     OUT_SERIAL.print("CT: K=");       OUT_SERIAL.print(K * 1000.0, 4);
     OUT_SERIAL.print(" mHz/LSB  PWM(10MHz)="); OUT_SERIAL.println(new_pwm);
 
-    /* ---- derive coefficients from K ----
-     * Keep the derivation centralized in algo_coeffs_from_k(); the two locals
-     * below are only for the unchanged operator report. */
-    /* CT owns this hardware fact; legacy coefficients are derived from it below. */
+    /* CT owns the measured hardware plant gain. The surviving loops
+     * consume this calibration directly or derive their own tuning from it. */
     if (!hw_cal_set_k(K)) {
         OUT_SERIAL.println("CT: ERROR measured plant slope is invalid.");
         ct_fail();
         return;
     }
-    algo_coeffs_from_k(K);
-    double kp_pll = 0.40 / K;
-    double kp_fll = 0.35 / K;
-
-    /* Note: algo 8 (hybrid) is tuned implicitly — it reads g_pid[6] and
-     * g_pid[7], both updated above.  algo 9 (NN) uses fixed weights, so
-     * only g_nn_max_step matters.  g_pid[8]/[9] Kp/Ki/Kd are left as-is
-     * on purpose (unused by those algorithms). */
-
-    OUT_SERIAL.println("CT: new coefficients —");
-    OUT_SERIAL.print("  PLL(4,5,7) Kp="); OUT_SERIAL.print(kp_pll, 1);
-    OUT_SERIAL.println(" Kd=2.0 Ki=0.02");
-    OUT_SERIAL.print("  FLL(3,6)   Kp="); OUT_SERIAL.print(kp_fll, 1);
-    OUT_SERIAL.print(" Ki=");             OUT_SERIAL.print(kp_fll / 300.0, 4);
-    OUT_SERIAL.print(" Kd=");             OUT_SERIAL.println(kp_fll * 73.0, 0);
-    OUT_SERIAL.print("  NN max_step=");   OUT_SERIAL.println(g_nn_max_step, 0);
 
     /* Apply centred PWM */
     gpsdo_dac_write16(new_pwm);
@@ -627,16 +606,11 @@ static void do_calibrate_tune(void)
     const bool plant_saved = hw_cal_save();
     live_store_request_save();  /* CT's new operating PWM is live state. */
 
-    /* Temporary bridge: remove with algorithms 3-10. */
-    const bool legacy_pid_saved = settings_save_partial(SET_PID);
-
     health_reset();   /* calibration step is not a loop correction */
     if (plant_saved)
         OUT_SERIAL.println("CT: done - plant calibration saved.");
     else
         OUT_SERIAL.println("CT: done, but plant calibration save FAILED.");
-    if (!legacy_pid_saved)
-        OUT_SERIAL.println("CT: legacy PID save failed.");
 }
 
 #ifdef GPSDO_LTIC
@@ -1459,9 +1433,7 @@ void vControlTask(void *pvParameters)
          *     200 ms loop → actual LOW time 1.0–1.2 s, per spec.
          *
          * NOTE on long-term sync: the picDIV output is phase-coherent
-         * with the OCXO, not with GPS.  FLL algorithms (0,3,6) bound only
          * frequency — phase performs a random walk and the picDIV 1PPS
-         * slowly drifts from GPS 1PPS.  Use a PLL algorithm (4,5,7) to
          * bound phase, or re-arm (AP) when drift accumulates.
          * ---------------------------------------------------------------- */
 #ifdef GPSDO_PICDIV
@@ -1712,22 +1684,6 @@ void vControlTask(void *pvParameters)
                     if (xSemaphoreTake(xCtrlMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
                         gCtrl.pwm_output = new_pwm;
                         /* trendstr is updated inside adjustVctlPWM via extern */
-                        xSemaphoreGive(xCtrlMutex);
-                    }
-                }
-            } else if (holdover && algo == 9 && !g_calib_active) {
-                /* Thermally compensated holdover (algo 9): steer PWM from
-                 * the learned tempco. Runs on this 5 Hz path because with
-                 * the antenna gone there is no PPS to gate on; the function
-                 * itself rate-limits to ~1 Hz and no-ops until a tempco has
-                 * been learned. */
-                int16_t dp = nn_thermal_holdover_step();
-                if (dp != 0) {
-                    int32_t np = (int32_t)old_pwm + dp;
-                    if (np < 0) np = 0; if (np > 65535) np = 65535;
-                    gpsdo_dac_write16((uint16_t)np);
-                    if (xSemaphoreTake(xCtrlMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
-                        gCtrl.pwm_output = (uint16_t)np;
                         xSemaphoreGive(xCtrlMutex);
                     }
                 }

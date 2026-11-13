@@ -41,18 +41,7 @@
 /* True while the loop is disciplining normally: locked, and no calibration
  * sweeping the DAC underneath us. Anything else writing to the DAC is issuing a
  * command, not correcting an error, and must not enter the statistics.
- *
- * Algorithms 0-9 have no lock concept, so they are excluded entirely rather than
- * counted with a meaning nobody could interpret; CS says so instead of quietly
- * reporting a number about nothing.
- *
- * ALGORITHMS 12 AND 13 WERE EXCLUDED TOO, and that was a plain omission rather
- * than a decision. They fell through the `default:` below with 0-9, so on the
- * two newest loops — the two most likely to be running on a board whose owner
- * cares about this number — the statistics never counted a single correction,
- * and CS explained the blank by saying the board was "running an algorithm
- * below 10". Both of them can say whether they are locked; until now neither
- * was asked. See mlacc_locked() / kf_locked() in gpsdo_algorithms.h. */
+ * Algorithm 0 has no explicit lock state, so it is excluded. */
 bool health_loop_locked(void)
 {
     switch (gCtrl.active_algo) {
@@ -60,7 +49,7 @@ bool health_loop_locked(void)
         case 11: return g_lars_locked;
         case 12: return mlacc_locked();
         case 13: return kf_locked();
-        default: break;             /* algorithms 0-9: no lock state to gate on */
+        default: break;             /* algorithm 0: no lock state to gate on */
     }
     return false;
 }
