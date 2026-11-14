@@ -125,6 +125,23 @@ static void cli_manual_save(const char *escmd)
     }
 }
 
+/* Algorithm-specific tuning belongs to the loop that is currently running.
+ * Queries remain available for comparison, but changing a dormant algorithm
+ * is rejected so ES ALGO always has one unambiguous persistence target. */
+static bool cli_require_active_algo(const char *verb, uint8_t algo)
+{
+    if (gCtrl.active_algo == algo)
+        return true;
+
+    char msg[72];
+    snprintf(msg, sizeof(msg),
+             "%s: Algo %u is not active; use LA %u first.",
+             verb, (unsigned)algo, (unsigned)algo);
+    cli_reject(msg);
+    return false;
+}
+
+
 static void cli_putint(int v)
 {
     static char tmp[14];
@@ -1221,37 +1238,45 @@ if (cli_ieq(verb, "AV")) {
         if (arg == NULL) {
             if (g_lars.gain > 0.0f) { cli_puts("gain="); cli_putfloat(g_lars.gain, 3); }
             else cli_putln("gain=0 (auto from CT calibration)");
-        } else { float v = atof(arg);
+        } else {
+            if (!cli_require_active_algo(verb, 11u)) return;
+            float v = atof(arg);
             if (v >= 0.0f && v <= 10000.0f) {
                 g_lars.gain = v;
                 if (v > 0.0f) { cli_puts("gain="); cli_putfloat(v, 3); }
                 else cli_putln("gain=0 (auto from CT calibration)");
             } else cli_reject("LG: 0..10000 (0=auto from CT, else manual VCO gain)"); }
-        if (arg != NULL) cli_manual_save("ES LTIC");
+        if (arg != NULL) cli_manual_save("ES ALGO");
         return;
     }
     if (cli_ieq(verb, "LD")) {                 /* damping */
         if (arg == NULL) { cli_puts("damping="); cli_putfloat(g_lars.damping, 3); }
-        else { float v = atof(arg);
+        else {
+            if (!cli_require_active_algo(verb, 11u)) return;
+            float v = atof(arg);
             if (v > 0.0f && v <= 1000.0f) { g_lars.damping = v; cli_puts("damping="); cli_putfloat(v, 3); }
             else cli_reject("LD: 0..1000 (loop damping)"); }
-        if (arg != NULL) cli_manual_save("ES LTIC");
+        if (arg != NULL) cli_manual_save("ES ALGO");
         return;
     }
     if (cli_ieq(verb, "LTC")) {                /* time constant [s] */
         if (arg == NULL) { cli_puts("time_const_s="); cli_putint(g_lars.time_const_s); }
-        else { long v = atol(arg);
+        else {
+            if (!cli_require_active_algo(verb, 11u)) return;
+            long v = atol(arg);
             if (v >= 1 && v <= 600) { g_lars.time_const_s = (uint16_t)v; cli_puts("time_const_s="); cli_putint((int)v); }
             else cli_reject("LTC: 1..600 s (loop time constant)"); }
-        if (arg != NULL) cli_manual_save("ES LTIC");
+        if (arg != NULL) cli_manual_save("ES ALGO");
         return;
     }
     if (cli_ieq(verb, "LFD")) {                /* filter divisor */
         if (arg == NULL) { cli_puts("filter_div="); cli_putint(g_lars.filter_div); }
-        else { long v = atol(arg);
+        else {
+            if (!cli_require_active_algo(verb, 11u)) return;
+            long v = atol(arg);
             if (v >= 1 && v <= 100) { g_lars.filter_div = (uint8_t)v; cli_puts("filter_div="); cli_putint((int)v); }
             else cli_reject("LFD: 1..100 (pre-filter = time_const / this)"); }
-        if (arg != NULL) cli_manual_save("ES LTIC");
+        if (arg != NULL) cli_manual_save("ES ALGO");
         return;
     }
     if (cli_ieq(verb, "LTO")) {                /* TIC offset (phase target) [V] */
@@ -1264,12 +1289,13 @@ if (cli_ieq(verb, "AV")) {
             cli_puts("tic_offset="); cli_putfloat((float)adc_to_v(g_lars.tic_offset), 4);
             cli_puts(" V ("); cli_putint(g_lars.tic_offset); cli_puts(" counts)");
         } else {
+            if (!cli_require_active_algo(verb, 11u)) return;
             double v = atof(arg);
             if (v >= 0.0 && v <= ADC_FULL_SCALE_V) {
                 g_lars.tic_offset = v_to_adc(v);
                 cli_puts("tic_offset="); cli_putfloat((float)adc_to_v(g_lars.tic_offset), 4);
                 cli_puts(" V ("); cli_putint(g_lars.tic_offset); cli_puts(" counts)");
-                cli_manual_save("ES LTIC");
+                cli_manual_save("ES ALGO");
             } else if (v > ADC_FULL_SCALE_V && v <= 4095.0) {
                 /* Almost certainly an old ADC-count value, typed from notes or
                  * from a manual that predates the change. Say what it means in
@@ -1288,26 +1314,32 @@ if (cli_ieq(verb, "AV")) {
     }
     if (cli_ieq(verb, "LPL")) {                /* lock phase window [ns] */
         if (arg == NULL) { cli_puts("lock_ns_lim="); cli_putint(g_lars.lock_ns_lim); }
-        else { long v = atol(arg);
+        else {
+            if (!cli_require_active_algo(verb, 11u)) return;
+            long v = atol(arg);
             if (v >= 1 && v <= 10000) { g_lars.lock_ns_lim = (uint16_t)v; cli_puts("lock_ns_lim="); cli_putint((int)v); }
             else cli_reject("LPL: 1..10000 ns (lock phase window)"); }
-        if (arg != NULL) cli_manual_save("ES LTIC");
+        if (arg != NULL) cli_manual_save("ES ALGO");
         return;
     }
     if (cli_ieq(verb, "LPF")) {                /* lock factor */
         if (arg == NULL) { cli_puts("lock_factor="); cli_putint(g_lars.lock_factor); }
-        else { long v = atol(arg);
+        else {
+            if (!cli_require_active_algo(verb, 11u)) return;
+            long v = atol(arg);
             if (v >= 1 && v <= 100) { g_lars.lock_factor = (uint8_t)v; cli_puts("lock_factor="); cli_putint((int)v); }
             else cli_reject("LPF: 1..100 (lock hold = factor * time_const)"); }
-        if (arg != NULL) cli_manual_save("ES LTIC");
+        if (arg != NULL) cli_manual_save("ES ALGO");
         return;
     }
     if (cli_ieq(verb, "LTK")) {                /* temp coefficient */
         if (arg == NULL) { cli_puts("temp_coeff="); cli_putint(g_lars.temp_coeff); }
-        else { long v = atol(arg);
+        else {
+            if (!cli_require_active_algo(verb, 11u)) return;
+            long v = atol(arg);
             if (v >= -32000 && v <= 32000) { g_lars.temp_coeff = (int16_t)v; cli_puts("temp_coeff="); cli_putint((int)v); }
             else cli_reject("LTK: -32000..32000 (temp feed-forward, DAC/ADC step)"); }
-        if (arg != NULL) cli_manual_save("ES LTIC");
+        if (arg != NULL) cli_manual_save("ES ALGO");
         return;
     }
     if (cli_ieq(verb, "LTR")) {                /* temp reference [V] */
@@ -1315,12 +1347,13 @@ if (cli_ieq(verb, "AV")) {
             cli_puts("temp_ref="); cli_putfloat((float)adc_to_v(g_lars.temp_ref), 4);
             cli_puts(" V ("); cli_putint(g_lars.temp_ref); cli_puts(" counts)");
         } else {
+            if (!cli_require_active_algo(verb, 11u)) return;
             double v = atof(arg);
             if (v >= 0.0 && v <= ADC_FULL_SCALE_V) {
                 g_lars.temp_ref = v_to_adc(v);
                 cli_puts("temp_ref="); cli_putfloat((float)adc_to_v(g_lars.temp_ref), 4);
                 cli_puts(" V ("); cli_putint(g_lars.temp_ref); cli_puts(" counts)");
-                cli_manual_save("ES LTIC");
+                cli_manual_save("ES ALGO");
             } else if (v > ADC_FULL_SCALE_V && v <= 4095.0) {
                 char t[72], fs[16], fv[16];
                 cli_fmt_fixed(fs, sizeof(fs), ADC_FULL_SCALE_V, 3);
@@ -1891,6 +1924,7 @@ if (cli_ieq(verb, "AV")) {
                      g_mlacc_gain <= 0.0f ? " (auto from CT)" : " LSB/ns");
             cli_putln(t);
         } else {
+            if (!cli_require_active_algo(verb, 12u)) return;
             double v = atof(arg);
             if (v >= 0.0 && v <= 10000.0) {
                 g_mlacc_gain = (float)v;
@@ -1920,7 +1954,8 @@ if (cli_ieq(verb, "AV")) {
     }
     if (cli_ieq(verb, "MR")) {                 /* forced-correction level */
         if (arg == NULL) { cli_puts("m_run_level="); cli_putint(g_mlacc_run_level); }
-        else { long v = atol(arg);
+        else {
+            if (!cli_require_active_algo(verb, 12u)) return; long v = atol(arg);
             if (v >= 0 && v < MLACC_LEVELS) {
                 g_mlacc_run_level = (uint8_t)v;
                 cli_puts("m_run_level="); cli_putint((int)v);
@@ -1946,6 +1981,7 @@ if (cli_ieq(verb, "AV")) {
             }
             cli_putln(t);
         } else {
+            if (!cli_require_active_algo(verb, 13u)) return;
             double v = atof(arg);
             bool ok;
             if (isR)      { ok = (v >= 0.0 && v <= 1000.0); if (ok) g_kf_r_ns = (float)v; }
@@ -2005,6 +2041,7 @@ if (cli_ieq(verb, "AV")) {
                      g_kf_ctl_s == 0u ? " (auto = KT/3)" : "", (unsigned)k.ctl_s);
             cli_putln(t);
         } else {
+            if (!cli_require_active_algo(verb, 13u)) return;
             double v = atof(arg);
             if (!(v == 0.0 || (v >= 10.0 && v <= 10000.0))) {
                 cli_reject("KC: 10..10000 s, or 0 for auto (KT/3)");
@@ -2033,6 +2070,7 @@ if (cli_ieq(verb, "AV")) {
     if (cli_ieq(verb, "KF")) {
         char t[80];
         if (arg != NULL) {
+            if (!cli_require_active_algo(verb, 13u)) return;
             double v = atof(arg);
             if (!(v == 0.0 || (v >= 10.0 && v <= 250.0))) {
                 cli_reject("KF: 10..250 s, or 0 for off");
@@ -2211,6 +2249,7 @@ if (cli_ieq(verb, "MF")) {                 /* where the limits come from */
                      (s < 4u) ? NAMES[s] : "?");
             cli_putln(t);
         } else {
+            if (!cli_require_active_algo(verb, 12u)) return;
             long v = atol(arg);
             if (v >= 0 && v <= 3) {
                 g_mlacc_thr_src = (uint8_t)v;
@@ -2234,6 +2273,7 @@ if (cli_ieq(verb, "MF")) {                 /* where the limits come from */
                      (g_mlacc_thr_tgt_s == 0u) ? " (default)" : "");
             cli_putln(t);
         } else {
+            if (!cli_require_active_algo(verb, 12u)) return;
             long v = atol(arg);
             /* Below the top level's own period the target says nothing the
              * hierarchy can honour — level 10 is only tested every 2048 s, so
@@ -2276,6 +2316,7 @@ if (cli_ieq(verb, "MF")) {                 /* where the limits come from */
                      (unsigned)(1u << (n + 1)));
             cli_putln(t);
         } else {
+            if (!cli_require_active_algo(verb, 12u)) return;
             /* The value is nanoseconds - the unit humans (and Alan's e-mails)
              * speak. Stored as accumulator units = ns << (level+2): the level
              * holds 2^(level+1) samples of (2*phase + 1). Units stay the
