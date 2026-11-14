@@ -1253,7 +1253,7 @@ static void do_ltic_calibrate(void)
             OUT_SERIAL.print("LC: polarity ");
             OUT_SERIAL.print((int)g_ltic_cal.polarity);
             OUT_SERIAL.println(" detected.");
-            /* REC_HW_CAL owns detector calibration; SET_LTIC keeps LC-autotuned loop gains. */
+            /* Detector calibration and polarity belong only to REC_HW_CAL. */
             const bool hw_cal_saved =
                 hw_cal_set_ltic(g_ltic_cal.ns_per_volt,
                                 g_ltic_cal.zero_offset,
@@ -1261,15 +1261,10 @@ static void do_ltic_calibrate(void)
                                 g_ltic_cal.polarity) &&
                 hw_cal_save();
 
-            const bool ltic_settings_saved =
-                settings_save_partial(SET_LTIC);
-
-            if (hw_cal_saved && ltic_settings_saved)
+            if (hw_cal_saved)
                 OUT_SERIAL.println("LC: PASSED — detector calibration and polarity auto-saved to flash ring.");
-            else if (!hw_cal_saved)
-                OUT_SERIAL.println("LC: PASSED — detector calibrated, but REC_HW_CAL save FAILED.");
             else
-                OUT_SERIAL.println("LC: PASSED — hardware calibration saved, but LTIC loop-tuning save FAILED.");
+                OUT_SERIAL.println("LC: PASSED — detector calibrated, but REC_HW_CAL save FAILED.");
         } else {
             OUT_SERIAL.print("LC: WEAK result — ");
             if (!span_sane)     OUT_SERIAL.print("voltage span too small; ");

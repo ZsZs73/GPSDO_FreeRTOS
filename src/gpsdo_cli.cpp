@@ -367,7 +367,7 @@ static void print_help(void)
     cli_putln("  SW          Stack watermarks, heap, uptime source, MCU ppm");
 
     cli_putln("  -- Persistent settings --");
-    cli_putln("  ES [obj]    Save settings to flash ring (obj: TZ/LTIC/FLAGS/ALGO/PO)");
+    cli_putln("  ES [obj]    Save settings to flash ring (obj: TZ/FLAGS/ALGO/PO)");
     cli_putln("  ER          Recall settings");
     cli_putln("  EE          Erase settings (reset to defaults)");
 
@@ -422,7 +422,7 @@ static void print_help_tz(void)
     cli_putln("                   the EU DST rule. Europe only — elsewhere it");
     cli_putln("                   gives whole hours and no DST.");
     cli_putln("  LT 0|1           show UTC or local time");
-    cli_putln("  ES [obj]         save settings to flash ring (obj: TZ/LTIC/FLAGS/ALGO/PO)");
+    cli_putln("  ES [obj]         save settings to flash ring (obj: TZ/FLAGS/ALGO/PO)");
 }
 
 /* -----------------------------------------------------------------------
@@ -1229,7 +1229,8 @@ if (cli_ieq(verb, "AV")) {
             if (v == -1 || v == 0 || v == 1) { g_ltic_cal.polarity = (int8_t)v; cli_puts("polarity="); cli_putint(v); }
             else cli_reject("LPOL: -1, 0 (not set), or 1");
         }
-        if (arg != NULL) cli_manual_save("ES LTIC");
+        if (arg != NULL && !s_cli_rejected && !hw_cal_save())
+            cli_putln("LPOL: changed in RAM but hardware-calibration save failed");
         return;
     }
 
@@ -1791,25 +1792,6 @@ if (cli_ieq(verb, "AV")) {
         } else if (cli_ieq(arg, "TZ")) {
             cli_putln("Saving TZ...");
             settings_save_partial(SET_TZ);
-            cli_putln("Done.");
-        } else if (cli_ieq(arg, "LTIC")) {
-            cli_putln("Saving LTIC params...");
-            settings_save_partial(SET_LTIC);
-            /* The detector calibration lives in TWO places and the other one
-             * wins at boot: LC writes ns_per_volt / zero_offset / range_ns to
-             * the live-store slot (live_store_request_save at the end of
-             * do_ltic_calibrate), and setup() applies the settings block FIRST
-             * and the live slot AFTER it. So an LNV/LZO/LRN set by hand and
-             * saved here was silently overwritten by the last LC result on the
-             * next reset — measured 25.08: LNV was set to 1252, saved, and the
-             * board came back up on 2649.3914 with no complaint.
-             *
-             * Refreshing the live slot here makes the two agree, so it no
-             * longer matters which is applied last. Reordering the two loads
-             * would have been the other fix, but LC saves ONLY to the live
-             * slot, so making the settings block authoritative would have
-             * stopped an ordinary LC surviving a reboot. */
-            live_store_request_save();
             cli_putln("Done.");
         } else if (cli_ieq(arg, "FLAGS")) {
             cli_putln("Saving flags...");

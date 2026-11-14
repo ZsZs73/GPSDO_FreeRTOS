@@ -28,10 +28,19 @@ static bool s_have_ltic = false;
 static bool k_ok(double k) {
     return isfinite(k) && k >= HW_CAL_K_MIN_HZ_PER_LSB && k <= HW_CAL_K_MAX_HZ_PER_LSB;
 }
-static bool ltic_ok(float nsv, float zero, float range, int8_t pol) {
+static bool ltic_data_ok(float nsv, float zero, float range) {
     return isfinite(nsv) && nsv > 0.0f && nsv <= 1.0e6f &&
            isfinite(zero) && zero >= 0.0f && zero <= 3.3f &&
-           isfinite(range) && range > 0.0f && range <= 1.0e9f &&
+           isfinite(range) && range > 0.0f && range <= 1.0e9f;
+}
+
+static bool ltic_store_ok(float nsv, float zero, float range, int8_t pol) {
+    return ltic_data_ok(nsv, zero, range) &&
+           (pol == -1 || pol == 0 || pol == 1);
+}
+
+static bool ltic_ok(float nsv, float zero, float range, int8_t pol) {
+    return ltic_data_ok(nsv, zero, range) &&
            (pol == -1 || pol == 1);
 }
 
@@ -51,7 +60,7 @@ bool hw_cal_ltic_valid(void) {
                                   g_ltic_cal.range_ns, g_ltic_cal.polarity);
 }
 bool hw_cal_set_ltic(float nsv, float zero, float range, int8_t pol) {
-    if (!ltic_ok(nsv, zero, range, pol)) return false;
+    if (!ltic_store_ok(nsv, zero, range, pol)) return false;
     g_ltic_cal.ns_per_volt = nsv; g_ltic_cal.zero_offset = zero; g_ltic_cal.range_ns = range;
     g_ltic_cal.polarity = pol; s_have_ltic = true; return true;
 }
@@ -59,7 +68,11 @@ bool hw_cal_set_ltic(float nsv, float zero, float range, int8_t pol) {
 bool hw_cal_save(void) {
     hw_cal_record_t r; memset(&r, 0, sizeof(r)); r.ver = HW_CAL_REC_VER;
     if (hw_cal_k_valid()) { r.flags |= HW_CAL_HAVE_K; r.k_hz_per_lsb = (float)s_k; }
-    if (hw_cal_ltic_valid()) {
+    if (s_have_ltic &&
+        ltic_store_ok(g_ltic_cal.ns_per_volt,
+                      g_ltic_cal.zero_offset,
+                      g_ltic_cal.range_ns,
+                      g_ltic_cal.polarity)) {
         r.flags |= HW_CAL_HAVE_LTIC;
         r.ltic_ns_per_volt = g_ltic_cal.ns_per_volt; r.ltic_zero_offset = g_ltic_cal.zero_offset;
         r.ltic_range_ns = g_ltic_cal.range_ns; r.ltic_polarity = g_ltic_cal.polarity;

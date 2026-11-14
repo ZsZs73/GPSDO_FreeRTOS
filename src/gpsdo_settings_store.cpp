@@ -57,17 +57,6 @@ static void snapshot_full(SettingsBlock_t *s)
     s->press_off   = g_pressure_offset;
     s->alt_off     = g_altitude_offset;
     s->svin_en     = g_svin_enabled ? 1u : 0u;
-    /* LTIC-Lars (algo 11) */
-    s->lars_gain     = g_lars.gain;
-    s->lars_damping  = g_lars.damping;
-    s->lars_tc       = g_lars.time_const_s;
-    s->lars_fdiv     = g_lars.filter_div;
-    s->lars_tic_off  = g_lars.tic_offset;
-    s->lars_lock_lim = g_lars.lock_ns_lim;
-    s->lars_lock_fac = g_lars.lock_factor;
-    s->lars_tcoeff   = g_lars.temp_coeff;
-    s->lars_tref     = g_lars.temp_ref;
-    s->lars_flags    = g_lars.flags;
     s->lt_local      = g_show_local_time ? 1u : 0u;
     s->warmup_en = g_warmup_enable ? 1u : 0u;
     s->splash_en = g_splash_enable ? 1u : 0u;
@@ -110,21 +99,6 @@ static void apply_full(const SettingsBlock_t *s)
     if (is_finite_pos(s->alt_off, -3000.0f, 3000.0f))   g_altitude_offset = s->alt_off;
 
     g_svin_enabled = (s->svin_en != 0u);
-
-    /* LTIC loop/tuning params; detector calibration comes from REC_HW_CAL. */
-    /* LTIC-Lars (algo 11). Gain 0 is valid (auto); the remaining fields are
-     * range-checked like the LTIC block above. */
-    if (isfinite(s->lars_gain) && s->lars_gain >= 0.0f && s->lars_gain <= 10000.0f)
-        g_lars.gain = s->lars_gain;
-    if (is_finite_pos(s->lars_damping, 0.001f, 1000.0f)) g_lars.damping = s->lars_damping;
-    if (s->lars_tc >= 1u && s->lars_tc <= 600u)   g_lars.time_const_s = s->lars_tc;
-    if (s->lars_fdiv >= 1u && s->lars_fdiv <= 100u) g_lars.filter_div = s->lars_fdiv;
-    if (s->lars_tic_off <= 4095u)                 g_lars.tic_offset  = s->lars_tic_off;
-    if (s->lars_lock_lim >= 1u && s->lars_lock_lim <= 10000u) g_lars.lock_ns_lim = s->lars_lock_lim;
-    if (s->lars_lock_fac >= 1u && s->lars_lock_fac <= 100u)   g_lars.lock_factor = s->lars_lock_fac;
-    g_lars.temp_coeff = s->lars_tcoeff;           /* full int16 range valid */
-    if (s->lars_tref <= 4095u)                    g_lars.temp_ref = s->lars_tref;
-    g_lars.flags = s->lars_flags;
     g_show_local_time = (s->lt_local != 0u);
 
 /* enable flags */
@@ -222,19 +196,6 @@ bool settings_save_partial(settings_partial_t which)
         s.lt_local      = g_show_local_time ? 1u : 0u;
         memcpy(s.tz_str, g_tz_str, sizeof(s.tz_str));
         s.tz_str[sizeof(s.tz_str) - 1] = '\0';
-        break;
-    case SET_LTIC:
-        /* LTIC-Lars (algo 11) rides with the LTIC group: one ES LTIC saves both */
-        s.lars_gain     = g_lars.gain;
-        s.lars_damping  = g_lars.damping;
-        s.lars_tc       = g_lars.time_const_s;
-        s.lars_fdiv     = g_lars.filter_div;
-        s.lars_tic_off  = g_lars.tic_offset;
-        s.lars_lock_lim = g_lars.lock_ns_lim;
-        s.lars_lock_fac = g_lars.lock_factor;
-        s.lars_tcoeff   = g_lars.temp_coeff;
-        s.lars_tref     = g_lars.temp_ref;
-        s.lars_flags    = g_lars.flags;
         break;
     case SET_FLAGS:
         s.warmup_en = g_warmup_enable ? 1u : 0u;

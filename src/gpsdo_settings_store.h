@@ -27,8 +27,7 @@
 #include <stdbool.h>
 
 /* Settings payload layout version. Development builds do not migrate old layouts. */
-#define SETTINGS_VER  104u
-
+#define SETTINGS_VER  105u
 /* The flat on-flash block. Total size must stay <= FR_PAYLOAD (504 B).
  * Stored using the native STM32 struct layout; SETTINGS_VER and payload size
  * must both match exactly on recall. Individual values are range-checked. */
@@ -39,18 +38,6 @@ typedef struct {
     float    press_off;      /* g_pressure_offset                          */
     float    alt_off;        /* g_altitude_offset                          */
     uint8_t  svin_en;        /* g_svin_enabled                             */
-    /* LTIC loop/tuning params (hardware calibration lives in REC_HW_CAL) */
-    /* LTIC-Lars params (algo 11) */
-    float    lars_gain;      /* g_lars.gain (0 = auto from CT)             */
-    float    lars_damping;   /* g_lars.damping                            */
-    uint16_t lars_tc;        /* g_lars.time_const_s                       */
-    uint8_t  lars_fdiv;      /* g_lars.filter_div                         */
-    uint16_t lars_tic_off;   /* g_lars.tic_offset                         */
-    uint16_t lars_lock_lim;  /* g_lars.lock_ns_lim                        */
-    uint8_t  lars_lock_fac;  /* g_lars.lock_factor                        */
-    int16_t  lars_tcoeff;    /* g_lars.temp_coeff                         */
-    uint16_t lars_tref;      /* g_lars.temp_ref                           */
-    uint8_t  lars_flags;     /* g_lars.flags                              */
     uint8_t  lt_local;       /* g_show_local_time (LT): 1 = local, 0 = UTC */
     /* LRN enable is user configuration; learned values are owned by REC_LIVE. */
     /* enable flags */
@@ -74,7 +61,6 @@ typedef struct {
 typedef enum {
     SET_ALL    = 0,   /* full save from runtime (plain ES)                */
     SET_TZ     = 1,   /* tz_mode, tz_manual_min, tz_str                   */
-    SET_LTIC   = 2,   /* all ltic_* fields                                */
     SET_FLAGS  = 3,   /* warmup_en, splash_en, saw_en, svin_en,   */
                       /* bl_pct — the display group                        */
     SET_ALGO   = 4,   /* pwm, algo, dac_path, AV scale                    */
