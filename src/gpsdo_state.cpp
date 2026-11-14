@@ -9,8 +9,9 @@
  *
  *
  * Instantiates all global state structs and FreeRTOS synchronisation
- * primitives. Persistence (PWM, algorithm, TZ, PID, LTIC params, flags) is
- * handled by gpsdo_settings_store.cpp via the flash ring (sector 7, REC_SETTINGS).
+ * primitives. Persistence is split by ownership: common user settings,
+ * live PWM, hardware calibration, and per-algorithm configuration each
+ * have their own flash-ring record.
  * The persist_*() wrappers below are kept for the CLI (ES/ER/EE/CR commands)
  * so callers don't have to change — they delegate to the new flash-ring
  * backed settings_store API.

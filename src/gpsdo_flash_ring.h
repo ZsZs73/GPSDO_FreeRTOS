@@ -11,9 +11,9 @@
  * is erased once, the cached baseline is rebuilt and verified, then the new
  * triggering record is appended last.
  *
- *   REC_SETTINGS   user/global settings + boot algo + LRN enable
- *   REC_HW_CAL     CT K + LC detector calibration
- *   REC_LIVE       learned drift + learned damping + last PWM
+ *   REC_SETTINGS   common user settings + selected algorithm
+ *   REC_HW_CAL     plant K + LTIC detector calibration + AV scale
+ *   REC_LIVE       last operating PWM
  *   REC_AL11/12/13 per-algorithm configuration
  *
  * Slot layout (512 bytes, word-aligned, fmt_ver=2):
@@ -48,14 +48,12 @@
 /* Record type IDs — see gpsdo_flash_ring_core.h for the canonical definition. */
 #define REC_LIVE      0u
 #define REC_SETTINGS  1u
-/* Algorithm 13 (Kalman) parameters. Its own record rather than a field in the
- * settings block: that block has no padding left, and growing it would force a
- * SETTINGS_VER bump that throws away everyone's PID, LC and timezone for three
- * numbers. A new type costs nothing and an older build simply never reads it. */
+/* Algorithm 13 (Kalman) parameters live in their own persistence domain,
+ * keeping algorithm-private tuning out of the common settings record. */
 #define REC_AL13    2u
 #define REC_AL11    4u
 #define REC_AL12    5u
-/* Shared CT/OCXO plant calibration (K = Hz per 16-bit LSB). */
+/* Shared board calibration: plant K, LTIC detector data and AV scale. */
 #define REC_HW_CAL  3u
 
 /* Initialise: validate header, scan slots. Call once at boot before the

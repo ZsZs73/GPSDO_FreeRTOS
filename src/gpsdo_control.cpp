@@ -412,7 +412,7 @@ static bool ct_measure3(uint16_t pa, uint16_t pb, uint16_t pc,
 static void ct_fail(void)
 {
     gpsdo_dac_write16(gCtrl.pwm_output);
-    xEventGroupClearBits(xSysEvents, EVT_NEED_TUNE);
+    xEventGroupClearBits(xSysEvents, EVT_NEED_CT);
     g_calib_active = false;
     g_calib_kind   = CALIB_NONE;
     g_calib_remaining = 0;
@@ -593,15 +593,13 @@ static void do_calibrate_tune(void)
      * stale pre-calibration state. */
     algo_request_restart();
 
-    xEventGroupClearBits(xSysEvents, EVT_NEED_TUNE);
+    xEventGroupClearBits(xSysEvents, EVT_NEED_CT);
     g_calib_active = false;
     g_calib_kind   = CALIB_NONE;
     g_calib_remaining = 0;
-    /* Auto-save, like LC does. CT is a three-minute measurement of a hardware
-     * fact (K, the Hz-per-LSB slope) from which every PID set is derived; losing
-     * it to a power cut because nobody typed ES is a poor trade. Only the PID
-     * group is written, so live loop tuning the operator may be experimenting
-     * with elsewhere is left alone. */
+    /* Auto-save the hardware fact CT just measured. hw_cal_save() preserves
+     * the already-loaded LTIC and AV calibration in REC_HW_CAL, while the new
+     * centred PWM is saved independently as live operating state. */
     const bool plant_saved = hw_cal_save();
     live_store_request_save();  /* CT's new operating PWM is live state. */
 
@@ -723,7 +721,7 @@ static void do_ltic_calibrate(void)
          * attempts got this wrong:
          *
          *  - trusting cmd_off/lsb_per_hz: lsb_per_hz comes from the algo-7
-         *    PID and is a few percent off, so ns/V (∝ rate) drifted with it;
+         *    plant estimate and is a few percent off, so ns/V (∝ rate) drifted with it;
          *  - nulling a "baseline" read from avg100 before the ramp: avg100 is
          *    an average over the PREVIOUS 100 s, during which the discipline
          *    loop was still moving PWM. That baseline described history, not
@@ -1401,7 +1399,7 @@ void vControlTask(void *pvParameters)
         if (xEventGroupGetBits(xSysEvents) & EVT_NEED_CALIBRATION)
             do_calibration();
 
-        if (xEventGroupGetBits(xSysEvents) & EVT_NEED_TUNE)
+        if (xEventGroupGetBits(xSysEvents) & EVT_NEED_CT)
             do_calibrate_tune();
 
 #ifdef GPSDO_LTIC

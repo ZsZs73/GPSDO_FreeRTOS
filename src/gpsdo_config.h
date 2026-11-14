@@ -559,14 +559,13 @@ extern "C" {
 
 /* ── Default PWM (pre-calibration start point) ────────────────────────
  *
- * The OCXO type no longer needs to be selected: the CT (Calibrate & Tune)
- * command measures the actual plant gain K and derives both the 10 MHz PWM
- * and all PID coefficients for whatever oscillator is fitted.
+ * The OCXO type no longer needs to be selected: CT measures the actual plant
+ * gain K and finds the PWM code that centres the oscillator at 10 MHz.
  *
  * Before the first CT run, the loop starts from a universal mid-range
  * value. PWM DAC output is 0..3.3 V (STM32 Vcc); 32767 is the 16-bit
  * midpoint ≈ 1.65 V, a safe neutral start for any 0..4 V EFC oscillator.
- * Run CT once (then ES to save) to centre PWM and tune for your unit.
+ * CT auto-saves plant calibration and the resulting live PWM.
  * ──────────────────────────────────────────────────────────────────── */
 #define DEFAULT_PWM_OUTPUT  32767u   /* 16-bit midpoint ~1.65 V */
 
@@ -583,7 +582,7 @@ extern "C" {
  *
  * FreqRelayTask: small — only PpsEvent processing + ring buffer math,
  *                no FP, no snprintf, no I2C.              192 words = 768B
- * ControlTask:   medium — calibration loop, PID math (double),
+ * ControlTask:   medium — calibration and control-loop math (double),
  *                ADC reads, no large locals.               384 words = 1.5KB
  * GpsTask:       medium — TinyGPS++ state machine,
  *                NMEA buffer (256B internal to TinyGPS++). 384 words = 1.5KB

@@ -83,7 +83,7 @@ static void cli_putln(const char *s)
  *  - PREFERENCES (timezone, sensor offsets, boot flags, survey-in) are things
  *    you set once and expect to stick, and none of them touch the control
  *    loop. These auto-save, and the message names the group that was written.
- *  - LOOP TUNING (PID, LTIC, LTIC-Lars, damping windows) stays manual: while
+ *  - ALGORITHM TUNING (Algo 11/12/13) stays manual: while
  *    you are experimenting, "reboot to revert" is a feature, not a nuisance.
  *    The message names the exact command that would save it.
  *
@@ -881,9 +881,9 @@ if (cli_ieq(verb, "AV")) {
         return;
     }
 
-    /* ---- CT: calibrate K + auto-tune all PID from measured gain ---- */
+    /* ---- CT: centre PWM + measure plant K -------------------------- */
     if (cli_ieq(verb, "CT")) {
-        xEventGroupSetBits(xSysEvents, EVT_NEED_TUNE);
+        xEventGroupSetBits(xSysEvents, EVT_NEED_CT);
         cli_putln("CT: plant calibration started (~3 min, 3 PWM points)");
         cli_putln("Measures PWM centre and K (Hz/LSB); hardware calibration is auto-saved.");
         return;
@@ -1780,9 +1780,9 @@ if (cli_ieq(verb, "AV")) {
     }
 
     /* ---- Settings persistence (flash ring) ----
-     * ES without an argument saves EVERYTHING (backwards compatible). With
-     * an object name it saves only that group: a deliberate ES TZ cannot
-     * clobber a hand-tuned PID set the way the old full EEPROM write could. */
+     * Plain ES saves common settings and requests a live-PWM save.
+     * ES <object> updates one common-settings group; ES ALGO also saves the
+     * active algorithm's private record. */
     if (cli_ieq(verb, "ES")) {
         if (arg == NULL) {
             const bool settings_saved = settings_save();
@@ -1803,7 +1803,7 @@ if (cli_ieq(verb, "AV")) {
             settings_save_partial(SET_FLAGS);
             cli_putln("Done.");
         } else if (cli_ieq(arg, "ALGO")) {
-            cli_putln("Saving algo+PWM...");
+            cli_putln("Saving algorithm configuration...");
             gpsdo_algo_save_active(gCtrl.active_algo);
             cli_putln("Done.");
         } else if (cli_ieq(arg, "PO")) {
@@ -1811,7 +1811,7 @@ if (cli_ieq(verb, "AV")) {
             settings_save_partial(SET_PO);
             cli_putln("Done.");
         } else {
-            cli_putln("ES usage: ES | ES TZ|PID|LTIC|FLAGS|ALGO|PO");
+            cli_putln("ES usage: ES | ES TZ|FLAGS|ALGO|PO");
         }
         return;
     }
@@ -1841,7 +1841,7 @@ if (cli_ieq(verb, "AV")) {
 
         if (!h.counting) {
             cli_putln("Corrections: NOT COUNTING - loop not locked, calibrating,");
-            cli_putln("  or running an algorithm below 10 (no lock state to gate on).");
+            cli_putln("  or running algorithm 0 (no live lock state to gate on).");
         }
         snprintf(line, sizeof(line),
                  "Corrections: %lu counted, %lu skipped, peak %u LSB",

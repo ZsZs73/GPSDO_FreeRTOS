@@ -24,7 +24,7 @@
 /* Forward declaration — full definition in gpsdo_state.h */
 //struct FreqData_t;
 
-/* ---- Runtime-tunable PID parameters --------------------------------- */
+/* ---- Control algorithm state and tunable parameters ------------------ */
 /* Reset state when switching among supported algorithms. */
 void algo_request_restart(void);
 

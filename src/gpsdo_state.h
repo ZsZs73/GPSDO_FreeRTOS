@@ -194,7 +194,7 @@ void uptime_snapshot(Uptime_t *out);     /* format the counter, no locking     *
 #define EVT_OCXO_WARM         (1u << 2)
 #define EVT_ARM_PICDIV        (1u << 3)
 #define EVT_REPORT_TAB        (1u << 4)
-#define EVT_NEED_TUNE         (1u << 6)   /* CT: calibrate K + auto-tune PID */
+#define EVT_NEED_CT           (1u << 6)   /* CT: centre PWM + measure plant K */
 #define EVT_NEED_LTIC_CAL     (1u << 7)   /* LC: LTIC self-calibration       */
 
 /* ---- RTOS handles ------------------------------------------------------ */
@@ -239,7 +239,7 @@ extern bool   g_svin_enabled;         /* true = run survey-in on timing rx */
 /* Calibration kinds, for the status line (see g_calib_kind). */
 #define CALIB_NONE   0u
 #define CALIB_C      1u   /* C  — PWM/frequency calibration      */
-#define CALIB_CT     2u   /* CT — calibrate K + auto-tune PID    */
+#define CALIB_CT     2u   /* CT — centre PWM + measure plant K   */
 #define CALIB_LC     3u   /* LC — LTIC detector self-calibration */
 
 extern volatile bool     g_calib_active;     /* true while C/CT/LC running */

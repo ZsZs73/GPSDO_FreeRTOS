@@ -36,16 +36,6 @@
 #include <math.h>
 #include <Wire.h>
 
-/* ---- Damping-window sizes (FA / FAD / FAL) -----------------------------
- *
- * NOT under GPSDO_LTIC, although only the LTIC loops read them. They are part
- * of the persisted settings block and the CLI prints and sets them
- * unconditionally, so with the detector compiled out gpsdo_settings_store.cpp and
- * gpsdo_cli.cpp still reference them and the LINK fails:
- * from snapshot_full(), settings_recall(), settings_save_partial() and
- * dispatch(). Four bytes of RAM against a firmware that cannot be built
- * without a phase detector is not a trade worth making. */
-
 /* ---- LTIC globals (Lars TIC) ------------------------------------------ */
 #ifdef GPSDO_LTIC
 volatile bool g_ltic_must_read = false;
@@ -2793,7 +2783,7 @@ case 11: algo_name = "LTIC-Lars";   break;
                   snprintf(s, sizeof(s), "OCXO warmup %us",
                            (unsigned)g_warmup_remaining);
               else {
-                  const char *what = (g_calib_kind == CALIB_CT) ? "Tune"
+                  const char *what = (g_calib_kind == CALIB_CT) ? "CT"
                                    : (g_calib_kind == CALIB_LC) ? "LTIC cal"
                                                                 : "Calibrate";
                   snprintf(s, sizeof(s), "%s %us", what,

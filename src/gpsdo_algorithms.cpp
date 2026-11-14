@@ -877,15 +877,11 @@ static int32_t  s_mla_last_phase;
 
 /* ONE LOCK VERDICT, DECIDED WHERE THE ALGORITHM DECIDES IT.
  *
- * Algorithms 10 and 11 have published a live lock state for a long time
- * (g_lars_locked) and everything that needed to know asked them.
- * 12 and 13 published nothing, so every consumer invented its own test: the
- * display read the trend string, and the correction statistics in
- * gpsdo_health.cpp could not read anything at all and simply excluded both
- * algorithms through a `default:` — while CS told the user the reason was
- * "running an algorithm below 10", which for 12 and 13 is not true. Two of the
- * board's own quality numbers were therefore blank on the two newest loops,
- * with a false explanation printed underneath.
+ * Algorithm 11 publishes its live lock state as g_lars_locked.
+ * Algorithms 12 and 13 originally published nothing, so every consumer
+ * invented its own test: the display read the trend string, and correction
+ * statistics could not gate on either loop. Their explicit flags below provide
+ * the same single lock verdict for all phase-discipline algorithms.
  *
  * These two flags are that missing statement. They are set at the one place in
  * each algorithm where the loop actually knows, and read by anyone who asks. */
