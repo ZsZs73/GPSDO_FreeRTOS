@@ -54,11 +54,6 @@ static void snapshot_full(SettingsBlock_t *s)
 
     /* ADC divider scale ×100; zero is reserved as "unset" on recall. */
     s->adc_vdiv_h = (uint16_t)(g_adc_vdiv * 100.0 + 0.5);
-    s->a12_gain      = g_mlacc_gain;
-    s->a12_run_level = g_mlacc_run_level;
-    s->a12_thr_src   = g_mlacc_thr_src;
-    s->a12_thr_tgt_s = g_mlacc_thr_tgt_s;
-    for (int i = 0; i < 11; i++) s->a12_lim[i] = g_mlacc_lim[i];
     s->press_off   = g_pressure_offset;
     s->alt_off     = g_altitude_offset;
     s->svin_en     = g_svin_enabled ? 1u : 0u;
@@ -110,14 +105,6 @@ static void apply_full(const SettingsBlock_t *s)
     /* 0 = unset: leave the default ADC divider scale in force. */
     if (s->adc_vdiv_h >= 100u && s->adc_vdiv_h <= 1000u)
         g_adc_vdiv = (double)s->adc_vdiv_h / 100.0;
-    if (s->a12_gain >= 0.0f && s->a12_gain <= 10000.0f) g_mlacc_gain = s->a12_gain;
-    if (s->a12_run_level < 11u) g_mlacc_run_level = s->a12_run_level;
-    /* Source 0 selects the noise formula; target 0 selects its default. */
-    if (s->a12_thr_src <= 3u) g_mlacc_thr_src = s->a12_thr_src;
-    if (s->a12_thr_tgt_s == 0u || s->a12_thr_tgt_s >= (1u << MLACC_LEVELS))
-        g_mlacc_thr_tgt_s = s->a12_thr_tgt_s;
-    for (int i = 0; i < 11; i++)
-        if (s->a12_lim[i] >= 1 && s->a12_lim[i] <= 500000) g_mlacc_lim[i] = s->a12_lim[i];
 
     if (is_finite_pos(s->press_off, -5000.0f, 5000.0f)) g_pressure_offset = s->press_off;
     if (is_finite_pos(s->alt_off, -3000.0f, 3000.0f))   g_altitude_offset = s->alt_off;
@@ -266,16 +253,6 @@ bool settings_save_partial(settings_partial_t which)
 
         s.adc_vdiv_h = (uint16_t)(g_adc_vdiv * 100.0 + 0.5);
         break;
-    case SET_ALGO12:
-        /* Saved on its own so tuning algorithm 12 does not rewrite the
-         * LTIC block or unrelated settings. */
-        s.a12_gain      = g_mlacc_gain;
-        s.a12_run_level = g_mlacc_run_level;
-        s.a12_thr_src   = g_mlacc_thr_src;
-        s.a12_thr_tgt_s = g_mlacc_thr_tgt_s;
-        for (int i = 0; i < 11; i++) s.a12_lim[i] = g_mlacc_lim[i];
-        break;
-
     case SET_PO:
         s.press_off = g_pressure_offset;
         s.alt_off   = g_altitude_offset;

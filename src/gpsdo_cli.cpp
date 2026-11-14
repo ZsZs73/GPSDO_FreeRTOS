@@ -350,7 +350,7 @@ static void print_help(void)
     cli_putln("  SW          Stack watermarks, heap, uptime source, MCU ppm");
 
     cli_putln("  -- Persistent settings --");
-    cli_putln("  ES [obj]    Save settings to flash ring (obj: TZ/LTIC/FLAGS/ALGO12/ALGO/PO)");
+    cli_putln("  ES [obj]    Save settings to flash ring (obj: TZ/LTIC/FLAGS/ALGO/PO)");
     cli_putln("  ER          Recall settings");
     cli_putln("  EE          Erase settings (reset to defaults)");
 
@@ -405,7 +405,7 @@ static void print_help_tz(void)
     cli_putln("                   the EU DST rule. Europe only — elsewhere it");
     cli_putln("                   gives whole hours and no DST.");
     cli_putln("  LT 0|1           show UTC or local time");
-    cli_putln("  ES [obj]         save settings to flash ring (obj: TZ/LTIC/FLAGS/ALGO12/ALGO/PO)");
+    cli_putln("  ES [obj]         save settings to flash ring (obj: TZ/LTIC/FLAGS/ALGO/PO)");
 }
 
 /* -----------------------------------------------------------------------
@@ -1782,10 +1782,6 @@ if (cli_ieq(verb, "AV")) {
             cli_putln("Saving flags...");
             settings_save_partial(SET_FLAGS);
             cli_putln("Done.");
-        } else if (cli_ieq(arg, "ALGO12")) {
-            cli_putln("Saving algo-12 params...");
-            settings_save_partial(SET_ALGO12);
-            cli_putln("Done.");
         } else if (cli_ieq(arg, "ALGO")) {
             cli_putln("Saving algo+PWM...");
             gpsdo_algo_save_active(gCtrl.active_algo);
@@ -1795,7 +1791,7 @@ if (cli_ieq(verb, "AV")) {
             settings_save_partial(SET_PO);
             cli_putln("Done.");
         } else {
-            cli_putln("ES usage: ES | ES TZ|PID|LTIC|FLAGS|ALGO12|ALGO|PO");
+            cli_putln("ES usage: ES | ES TZ|PID|LTIC|FLAGS|ALGO|PO");
         }
         return;
     }
@@ -1917,7 +1913,7 @@ if (cli_ieq(verb, "AV")) {
                                   " a different quantity.");
                     }
                 }
-                cli_manual_save("ES ALGO12");
+                cli_manual_save("ES ALGO");
             } else cli_reject("MG: 0..10000 LSB/ns (0 = auto from CT)");
         }
         return;
@@ -1928,7 +1924,7 @@ if (cli_ieq(verb, "AV")) {
             if (v >= 0 && v < MLACC_LEVELS) {
                 g_mlacc_run_level = (uint8_t)v;
                 cli_puts("m_run_level="); cli_putint((int)v);
-                cli_manual_save("ES ALGO12");
+                cli_manual_save("ES ALGO");
             } else cli_reject("MR: 0..10 (level at which a correction is forced)"); }
         return;
     }
@@ -2220,7 +2216,7 @@ if (cli_ieq(verb, "MF")) {                 /* where the limits come from */
                 g_mlacc_thr_src = (uint8_t)v;
                 snprintf(t, sizeof(t), "m_thr_src=%ld (%s)", v, NAMES[v]);
                 cli_putln(t);
-                cli_manual_save("ES ALGO12");
+                cli_manual_save("ES ALGO");
             } else cli_reject("MF: 0=default (formula)  1=stored  2=sigma formula  3=measured");
         }
         return;
@@ -2252,7 +2248,7 @@ if (cli_ieq(verb, "MF")) {                 /* where the limits come from */
                          ((g_mlacc_thr_tgt_s > 0u) ? g_mlacc_thr_tgt_s
                                                    : MLACC_THR_TGT_DEFAULT));
                 cli_putln(t);
-                cli_manual_save("ES ALGO12");
+                cli_manual_save("ES ALGO");
             } else cli_reject("MFT: 0 (default 3600) or 2048..65535 s");
         }
         return;
@@ -2290,7 +2286,7 @@ if (cli_ieq(verb, "MF")) {                 /* where the limits come from */
                 g_mlacc_lim[n] = (int32_t)u;
                 snprintf(t, sizeof(t), "lim[%ld]=%ldns (%ld units)", n, v, u);
                 cli_putln(t);
-                cli_manual_save("ES ALGO12");
+                cli_manual_save("ES ALGO");
             } else {
                 snprintf(t, sizeof(t), "MLP: 1..%ld ns at level %ld",
                          (long)(500000L >> (n + 2)), n);

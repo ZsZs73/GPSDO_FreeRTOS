@@ -787,7 +787,7 @@ static mlacc_fit_t s_mla_fit;
  *
  * Runtime rather than const: only the 128 s value was ever derived from a
  * specification and Alan calls the rest arbitrary, so every board will want to
- * adjust them. Editable with MLP, listed by ML, saved with ES ALGO12. */
+ * adjust them. Editable with MLP, listed by ML, saved with ES ALGO. */
 int32_t g_mlacc_lim[MLACC_LEVELS] = {
     /* level  0,    2 s */    1850,
     /* level  1,    4 s */    3200,

@@ -27,7 +27,7 @@
 #include <stdbool.h>
 
 /* Settings payload layout version. Development builds do not migrate old layouts. */
-#define SETTINGS_VER  103u
+#define SETTINGS_VER  104u
 
 /* The flat on-flash block. Total size must stay <= FR_PAYLOAD (504 B).
  * Stored using the native STM32 struct layout; SETTINGS_VER and payload size
@@ -66,18 +66,6 @@ typedef struct {
     uint8_t  dac_path;       /* 0=unset 1=PWM 2=DITH (g_dac_path+1) */
     /* TFT backlight percentage (BL command). */
     uint8_t  bl_pct;         /* g_tft_bl_pct, 30..100; 0 = unset            */
-    /* Algorithm 12 (multi-level accumulator).
-     *
-     * These are here rather than compiled in because the limits are the one
-     * thing that has to change per oscillator: only the 128 s value was ever
-     * derived from a specification, and the rest were arbitrary even in the
-     * design this comes from. A user tuning against their own OCXO must be able
-     * to keep the result. */
-    float    a12_gain;       /* g_mlacc_gain, LSB per ns (0 = auto from CT) */
-    uint8_t  a12_run_level;  /* g_mlacc_run_level                          */
-    uint8_t  a12_thr_src;    /* g_mlacc_thr_src   (MF)                     */
-    uint16_t a12_thr_tgt_s;  /* g_mlacc_thr_tgt_s (MFT), 0 = default       */
-    int32_t  a12_lim[11];    /* g_mlacc_lim[], phase limits in ns          */
     /* ADC divider scale used for Vctl measurement. */
     uint16_t adc_vdiv_h;     /* g_adc_vdiv ×100 (AV), 0 = 1.00×             */
 } SettingsBlock_t;
@@ -91,7 +79,6 @@ typedef enum {
                       /* bl_pct — the display group                        */
     SET_ALGO   = 4,   /* pwm, algo, dac_path, AV scale                    */
     SET_PO     = 5,   /* press_off, alt_off                               */
-    SET_ALGO12 = 6,   /* algo-12 gain, run level, per-level limits         */
 } settings_partial_t;
 
 typedef enum {
