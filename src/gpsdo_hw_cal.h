@@ -36,6 +36,9 @@ bool   hw_cal_set_k(double k_hz_per_lsb);
 double hw_cal_k_hz_per_lsb(void);
 double hw_cal_lsb_per_hz(void);
 
+bool   hw_cal_adc_vdiv_valid(void);
+bool   hw_cal_set_adc_vdiv(double ratio);
+
 bool hw_cal_ltic_valid(void);
 bool hw_cal_set_ltic(float ns_per_volt, float zero_offset, float range_ns,
                      int8_t polarity);

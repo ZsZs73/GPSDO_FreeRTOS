@@ -47,13 +47,9 @@ static void snapshot_full(SettingsBlock_t *s)
 {
     memset(s, 0, sizeof(*s));
     s->ver = SETTINGS_VER;
-    s->pwm  = gCtrl.pwm_output;
     s->algo = gCtrl.active_algo;
     s->dac_path = (uint8_t)(g_dac_path + 1u);   /* +1 reserves 0 as unset */
     s->bl_pct   = g_tft_bl_pct;
-
-    /* ADC divider scale ×100; zero is reserved as "unset" on recall. */
-    s->adc_vdiv_h = (uint16_t)(g_adc_vdiv * 100.0 + 0.5);
     s->press_off   = g_pressure_offset;
     s->alt_off     = g_altitude_offset;
     s->svin_en     = g_svin_enabled ? 1u : 0u;
@@ -77,7 +73,6 @@ static bool is_finite_pos(float v, float lo, float hi)
 static void apply_full(const SettingsBlock_t *s)
 {
     /* PWM & algo (PWM applied later by the boot sequence after live_store) */
-    if (s->pwm != 0) gCtrl.pwm_output = s->pwm;
     /* Accept only algorithms implemented by this firmware. */
     if (s->algo == 0u || (s->algo >= 11u && s->algo <= 13u))
         gCtrl.active_algo = s->algo;
@@ -91,10 +86,6 @@ static void apply_full(const SettingsBlock_t *s)
      * also puts the value on the pin. 0 = unset, so leave the default. */
     if (s->bl_pct >= BL_PCT_MIN && s->bl_pct <= BL_PCT_MAX)
         backlight_set(s->bl_pct);
-    /* 0 = unset: leave the default ADC divider scale in force. */
-    if (s->adc_vdiv_h >= 100u && s->adc_vdiv_h <= 1000u)
-        g_adc_vdiv = (double)s->adc_vdiv_h / 100.0;
-
     if (is_finite_pos(s->press_off, -5000.0f, 5000.0f)) g_pressure_offset = s->press_off;
     if (is_finite_pos(s->alt_off, -3000.0f, 3000.0f))   g_altitude_offset = s->alt_off;
 
@@ -208,11 +199,8 @@ bool settings_save_partial(settings_partial_t which)
         s.bl_pct    = g_tft_bl_pct;
         break;
     case SET_ALGO:
-        s.pwm      = gCtrl.pwm_output;
         s.algo     = gCtrl.active_algo;
         s.dac_path = (uint8_t)(g_dac_path + 1u);
-
-        s.adc_vdiv_h = (uint16_t)(g_adc_vdiv * 100.0 + 0.5);
         break;
     case SET_PO:
         s.press_off = g_pressure_offset;

@@ -784,8 +784,7 @@ static void dispatch(char *line)
 /* ---- AV: ADC scale for Vctl measurements -----------------------------
  *
  * AV states the divide ratio between the measured node and the ADC pin,
- * 1.00 = direct. It is a board-level calibration value and is auto-saved
- * with the ALGO settings.
+ * 1.00 = direct. It is board calibration and is auto-saved in REC_HW_CAL.
  */
 if (cli_ieq(verb, "AV")) {
     char l[80], b1[16];
@@ -804,13 +803,19 @@ if (cli_ieq(verb, "AV")) {
         return;
     }
 
-    g_adc_vdiv = v;
+    if (!hw_cal_set_adc_vdiv(v)) {
+        cli_reject("AV: 1.00..10.00 (divide ratio at the ADC pin)");
+        return;
+    }
 
     dtostrf(v, -1, 2, b1);
     snprintf(l, sizeof(l), "AV: Vctl readings now scaled x%s", b1);
     cli_putln(l);
 
-    cli_autosaved(SET_ALGO, "AV: ADC divide ratio");
+    if (hw_cal_save())
+        cli_putln(" saved");
+    else
+        cli_putln("AV: changed in RAM but hardware-calibration save failed");
     return;
 }
 

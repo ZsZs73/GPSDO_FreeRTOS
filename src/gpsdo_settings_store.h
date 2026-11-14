@@ -27,19 +27,17 @@
 #include <stdbool.h>
 
 /* Settings payload layout version. Development builds do not migrate old layouts. */
-#define SETTINGS_VER  105u
+#define SETTINGS_VER  106u
 /* The flat on-flash block. Total size must stay <= FR_PAYLOAD (504 B).
  * Stored using the native STM32 struct layout; SETTINGS_VER and payload size
  * must both match exactly on recall. Individual values are range-checked. */
 typedef struct {
     uint8_t  ver;            /* SETTINGS_VER — must match or recall rejects */
-    uint16_t pwm;            /* gCtrl.pwm_output                           */
     uint8_t  algo;           /* gCtrl.active_algo                          */
     float    press_off;      /* g_pressure_offset                          */
     float    alt_off;        /* g_altitude_offset                          */
     uint8_t  svin_en;        /* g_svin_enabled                             */
     uint8_t  lt_local;       /* g_show_local_time (LT): 1 = local, 0 = UTC */
-    /* LRN enable is user configuration; learned values are owned by REC_LIVE. */
     /* enable flags */
     uint8_t  warmup_en;      /* g_warmup_enable                            */
     uint8_t  splash_en;      /* g_splash_enable                            */
@@ -53,8 +51,6 @@ typedef struct {
     uint8_t  dac_path;       /* 0=unset 1=PWM 2=DITH (g_dac_path+1) */
     /* TFT backlight percentage (BL command). */
     uint8_t  bl_pct;         /* g_tft_bl_pct, 30..100; 0 = unset            */
-    /* ADC divider scale used for Vctl measurement. */
-    uint16_t adc_vdiv_h;     /* g_adc_vdiv ×100 (AV), 0 = 1.00×             */
 } SettingsBlock_t;
 
 /* Which group of fields a partial save should update. Used by `ES <object>`. */
@@ -63,7 +59,7 @@ typedef enum {
     SET_TZ     = 1,   /* tz_mode, tz_manual_min, tz_str                   */
     SET_FLAGS  = 3,   /* warmup_en, splash_en, saw_en, svin_en,   */
                       /* bl_pct — the display group                        */
-    SET_ALGO   = 4,   /* pwm, algo, dac_path, AV scale                    */
+    SET_ALGO   = 4,   /* algo, dac_path                                   */
     SET_PO     = 5,   /* press_off, alt_off                               */
 } settings_partial_t;
 

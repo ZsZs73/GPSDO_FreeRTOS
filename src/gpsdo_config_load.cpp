@@ -344,8 +344,7 @@ void gpsdo_config_load(void)
     live_load_status_t live = live_store_begin_status();
     log_live_status(live);
 
-    /* REC_HW_CAL is authoritative. Load it after the temporary legacy
-     * calibration copies in REC_SETTINGS/REC_LIVE so they cannot overwrite it. */
+    /* Board calibration is independent of common settings and live PWM. */
     load_hardware_calibration();
 
     /* The settings record has now established the selected algorithm. */
