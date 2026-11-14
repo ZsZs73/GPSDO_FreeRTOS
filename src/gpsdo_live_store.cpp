@@ -117,6 +117,20 @@ void live_store_tick(uint32_t now_ms)
     /* Failed forced writes keep s_force_save set so the next tick retries. */
 }
 
+bool live_store_save_pwm_now(uint16_t pwm)
+{
+    uint8_t buf[LS_PAYLOAD];
+    ls_put_u16(buf, pwm);
+
+    if (!flash_ring_write(REC_LIVE, buf, LS_PAYLOAD))
+        return false;
+
+    s_last_pwm   = pwm;
+    s_have_last  = true;
+    s_force_save = false;
+    return true;
+}
+
 void live_store_request_save(void)
 {
     s_force_save = true;

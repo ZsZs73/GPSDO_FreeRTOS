@@ -251,17 +251,20 @@ bool gpsdo_algo_config_save(uint8_t algo)
     }
 }
 
-bool gpsdo_algo_save_active(uint8_t algo)
+bool gpsdo_algo_save_selection(uint8_t algo)
 {
     if (!settings_save_partial(SET_ALGO))
         return false;
 
-    /*
-     * REC_SETTINGS now contains the selected algorithm, regardless of whether
-     * a later private-record write succeeds.
-     */
     s_saved_algo = algo;
     s_saved_algo_valid = true;
+    return true;
+}
+
+bool gpsdo_algo_save_active(uint8_t algo)
+{
+    if (!gpsdo_algo_save_selection(algo))
+        return false;
 
     return gpsdo_algo_config_save(algo);
 }

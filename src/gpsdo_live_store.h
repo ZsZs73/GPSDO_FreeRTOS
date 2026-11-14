@@ -32,6 +32,11 @@ void live_store_tick(uint32_t now_ms);
 
 /* Request an immediate save on the next tick (used after a successful LC
  * runtime state). */
+/* Synchronously persist one explicit PWM value. Returns true only when
+ * REC_LIVE was written successfully. Used by operator-facing setters
+ * that must not print 'saved' before flash has actually accepted it. */
+bool live_store_save_pwm_now(uint16_t pwm);
+
 void live_store_request_save(void);
 
 #endif /* GPSDO_LIVE_STORE_H */

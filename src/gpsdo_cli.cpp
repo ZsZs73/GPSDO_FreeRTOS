@@ -112,22 +112,10 @@ static void cli_autosaved(settings_partial_t grp, const char *members)
     }
 }
 
-static void cli_manual_save(const char *escmd)
-{
-    if (s_cli_rejected) {
-        cli_putln("  [not saved — value out of range; accepted range shown above]");
-        return;
-    }
-    if (!gpsdo_algo_selection_is_saved(gCtrl.active_algo)) {
-        cli_puts("  [not saved — run '");
-        cli_puts(escmd);
-        cli_putln("' to keep it]");
-    }
-}
-
 /* Algorithm-specific tuning belongs to the loop that is currently running.
  * Queries remain available for comparison, but changing a dormant algorithm
- * is rejected so ES ALGO always has one unambiguous persistence target. */
+ * is rejected so an accepted setting always changes the loop the operator is
+ * actually observing. */
 static bool cli_require_active_algo(const char *verb, uint8_t algo)
 {
     if (gCtrl.active_algo == algo)
@@ -140,6 +128,32 @@ static bool cli_require_active_algo(const char *verb, uint8_t algo)
     cli_reject(msg);
     return false;
 }
+
+enum {
+    CLI_PERSIST_UNCHANGED = 0,
+    CLI_PERSIST_SAVED     = 1,
+    CLI_PERSIST_FAILED    = -1
+};
+
+/* One transaction rule for every persistent CLI setter:
+ * compare -> apply in RAM -> write its owning record -> roll back on failure.
+ * old_out is filled before anything changes so the caller can report exactly
+ * what happened. */
+static int cli_persist_change(void *dst, const void *new_value, size_t n,
+                              bool (*save_fn)(void), void *old_out)
+{
+    memcpy(old_out, dst, n);
+    if (memcmp(dst, new_value, n) == 0)
+        return CLI_PERSIST_UNCHANGED;
+
+    memcpy(dst, new_value, n);
+    if (save_fn())
+        return CLI_PERSIST_SAVED;
+
+    memcpy(dst, old_out, n);
+    return CLI_PERSIST_FAILED;
+}
+
 
 
 static void cli_putint(int v)
@@ -328,7 +342,7 @@ static void print_help(void)
     cli_putln("  LNV/LZO/LRN LTIC cal: ns/V, zero-offset V, range ns");
     cli_putln("  LPOL [-1/0/1] PWM->phase polarity (0=not set, loop holds)");
     cli_putln("  AP          Arm picDIV");
-    cli_putln("  SAW 0|1     TIM-TP qErr correction on/off (saved with ES)");
+    cli_putln("  SAW 0|1     TIM-TP qErr correction on/off (auto-saved)");
 
     cli_putln("  -- Algo 11: LTIC-Lars continuous PI --");
     cli_putln("  LG [val]    Gain: 0=auto from CT calibration, else manual");
@@ -357,8 +371,8 @@ static void print_help(void)
     cli_putln("  KL          List Kalman state and measured parameters");
 
     cli_putln("  -- Startup and display --");
-    cli_putln("  WU 0|1      OCXO warmup on boot (saved with ES)");
-    cli_putln("  SPL 0|1     Boot animation: 1=full show, 0=static (saved with ES)");
+    cli_putln("  WU 0|1      OCXO warmup on boot (auto-saved)");
+    cli_putln("  SPL 0|1     Boot animation: 1=full show, 0=static (auto-saved)");
 
     cli_putln("  -- Diagnostics --");
     cli_putln("  CS          Correction statistics over 100/1k/10k/100k corrections");
@@ -379,7 +393,7 @@ static void print_help(void)
 
     #ifdef GPSDO_GPS_TIMING
     cli_putln("  -- GPS timing receiver --");
-    cli_putln("  SV <0|1>    Survey-in / Time Mode on timing rx (saved by ES)");
+    cli_putln("  SV <0|1>    Survey-in / Time Mode on timing rx (auto-saved)");
     #endif
 
     cli_putln("  -- System --");
@@ -610,16 +624,34 @@ static void dispatch(char *line)
                 cli_reject(l);
                 return;
             }
-            g_dac_path = want;
-            /* Re-issue the code the loop last asked for, so the newly selected
-             * path is driving the same voltage the old one was rather than
-             * whatever it happened to be holding. */
-            gpsdo_dac_write24(gpsdo_dac_last24());
-            snprintf(l, sizeof(l), "DAC path = %s", gpsdo_dac_path_name(g_dac_path));
-            cli_putln(l);
-            cli_putln("  MOVE THE JUMPER TO MATCH. The firmware drives the path you");
-            cli_putln("  named; the board decides which signal reaches the filter.");
-            cli_manual_save("ES ALGO");
+            const uint8_t old_path = g_dac_path;
+            if (want == old_path) {
+                snprintf(l, sizeof(l), "DAC: %s - unchanged",
+                         gpsdo_dac_path_name(old_path));
+                cli_putln(l);
+            } else {
+                g_dac_path = want;
+
+                /* Re-issue the code the loop last asked for so the selected
+                 * driver starts from the same control voltage. */
+                gpsdo_dac_write24(gpsdo_dac_last24());
+
+                if (gpsdo_algo_save_selection(gCtrl.active_algo)) {
+                    snprintf(l, sizeof(l), "DAC: %s -> %s - saved",
+                             gpsdo_dac_path_name(old_path),
+                             gpsdo_dac_path_name(want));
+                    cli_putln(l);
+                } else {
+                    g_dac_path = old_path;
+                    gpsdo_dac_write24(gpsdo_dac_last24());
+                    snprintf(l, sizeof(l),
+                             "DAC: %s -> %s - SAVE FAILED; restored %s",
+                             gpsdo_dac_path_name(old_path),
+                             gpsdo_dac_path_name(want),
+                             gpsdo_dac_path_name(old_path));
+                    cli_putln(l);
+                }
+            }
             /* fall through to the report, so the answer includes the check */
         }
 
@@ -1044,43 +1076,84 @@ if (cli_ieq(verb, "AV")) {
     }
 
     /* ---- SP <n> ---- */
+    /* ---- SP <n> ---- */
     if (cli_ieq(verb, "SP")) {
+        uint16_t new_pwm;
         if (arg == NULL) {
-            cli_puts("No value. Default PWM: ");
-            cli_putint(DEFAULT_PWM_OUTPUT);
-            if (xSemaphoreTake(xCtrlMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-                gCtrl.pwm_output = DEFAULT_PWM_OUTPUT;
-                gpsdo_dac_write16(gCtrl.pwm_output);
+            /* Preserve the historical no-argument behaviour: restore the
+             * compiled default, but now make that change durable as well. */
+            new_pwm = DEFAULT_PWM_OUTPUT;
+        } else {
+            long v = atol(arg);
+            if (v < 1 || v > 65535) {
+                cli_reject("SP: value must be 1..65535");
+                return;
+            }
+            new_pwm = (uint16_t)v;
+        }
+
+        uint16_t old_pwm;
+        if (xSemaphoreTake(xCtrlMutex, portMAX_DELAY) != pdTRUE) {
+            cli_putln("SP: control state unavailable");
+            return;
+        }
+
+        old_pwm = gCtrl.pwm_output;
+        if (new_pwm == old_pwm) {
+            xSemaphoreGive(xCtrlMutex);
+            char msg[64];
+            snprintf(msg, sizeof(msg), "SP: %u - unchanged", (unsigned)old_pwm);
+            cli_putln(msg);
+            return;
+        }
+
+        gCtrl.pwm_output = new_pwm;
+        gpsdo_dac_write16(new_pwm);
+        xSemaphoreGive(xCtrlMutex);
+
+        char msg[96];
+        if (live_store_save_pwm_now(new_pwm)) {
+            snprintf(msg, sizeof(msg), "SP: %u -> %u - saved",
+                     (unsigned)old_pwm, (unsigned)new_pwm);
+            cli_putln(msg);
+        } else {
+            if (xSemaphoreTake(xCtrlMutex, portMAX_DELAY) == pdTRUE) {
+                gCtrl.pwm_output = old_pwm;
+                gpsdo_dac_write16(old_pwm);
                 xSemaphoreGive(xCtrlMutex);
             }
-        } else {
-            int32_t v = atoi(arg);
-            if (v >= 1 && v <= 65535) {
-                if (xSemaphoreTake(xCtrlMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-                    gCtrl.pwm_output = (uint16_t)v;
-                    gpsdo_dac_write16(gCtrl.pwm_output);
-                    xSemaphoreGive(xCtrlMutex);
-                }
-                cli_puts("PWM set: "); cli_putint((int)v);
-            } else {
-                cli_reject("SP: value must be 1..65535");
-            }
+            snprintf(msg, sizeof(msg),
+                     "SP: %u -> %u - SAVE FAILED; restored %u",
+                     (unsigned)old_pwm, (unsigned)new_pwm,
+                     (unsigned)old_pwm);
+            cli_putln(msg);
         }
-        if (arg != NULL) cli_manual_save("ES ALGO");
         return;
     }
 
     /* ---- LA <0-12> ---- */
     if (cli_ieq(verb, "LA")) {
+        const uint8_t old_algo = gCtrl.active_algo;
         if (arg == NULL) {
             cli_puts("Algorithm: "); cli_putint(gCtrl.active_algo);
         } else {
             int v = atoi(arg);
+
+            if ((v == 0 || v == 11 || v == 12 || v == 13) &&
+                (uint8_t)v == old_algo) {
+                char msg[48];
+                snprintf(msg, sizeof(msg), "LA: algorithm %u - unchanged",
+                         (unsigned)old_algo);
+                cli_putln(msg);
+                return;
+            }
             if (v == 11) {
 #ifdef GPSDO_LTIC
                 /* Algo 11 = LTIC-Lars continuous PI. Shares the LTIC detector
                  * calibration; gain auto-derives from CT unless set with LG. */
-                if (xSemaphoreTake(xCtrlMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+                /* Restore this algorithm's saved private tuning before activation. */
+                gpsdo_algo_config_load(11u);
+                if (xSemaphoreTake(xCtrlMutex, portMAX_DELAY) == pdTRUE) {
                     gCtrl.active_algo = 11;
                     xSemaphoreGive(xCtrlMutex);
                 }
@@ -1101,7 +1174,9 @@ if (cli_ieq(verb, "AV")) {
                            "(enable GPSDO_LTIC and run LC)");
                 return;
 #endif
-                if (xSemaphoreTake(xCtrlMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+                /* Restore this algorithm's saved private tuning before activation. */
+                gpsdo_algo_config_load(12u);
+                if (xSemaphoreTake(xCtrlMutex, portMAX_DELAY) == pdTRUE) {
                     gCtrl.active_algo = 12;
                     xSemaphoreGive(xCtrlMutex);
                 }
@@ -1122,7 +1197,7 @@ if (cli_ieq(verb, "AV")) {
                 return;
 #endif
                 gpsdo_algo_config_load(13u);
-                if (xSemaphoreTake(xCtrlMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+                if (xSemaphoreTake(xCtrlMutex, portMAX_DELAY) == pdTRUE) {
                     gCtrl.active_algo = 13;
                     xSemaphoreGive(xCtrlMutex);
                 }
@@ -1135,7 +1210,7 @@ if (cli_ieq(verb, "AV")) {
                 cli_putln("Holdover is automatic: no phase, no update, keeps "
                           "steering from the model.");
             } else if (v == 0) {
-                if (xSemaphoreTake(xCtrlMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+                if (xSemaphoreTake(xCtrlMutex, portMAX_DELAY) == pdTRUE) {
                     gCtrl.active_algo = (uint8_t)v;
                     xSemaphoreGive(xCtrlMutex);
                 }
@@ -1144,7 +1219,28 @@ if (cli_ieq(verb, "AV")) {
                 cli_reject("LA: supported algorithms are 0, 11, 12 and 13");
             }
         }
-        if (arg != NULL) cli_manual_save("ES ALGO");
+        if (arg != NULL && !s_cli_rejected && gCtrl.active_algo != old_algo) {
+            const uint8_t new_algo = gCtrl.active_algo;
+            char msg[80];
+
+            /* LA persists only the selection/common record. The algorithm's
+             * private record was merely loaded above; do not rewrite it for fun. */
+            if (gpsdo_algo_save_selection(new_algo)) {
+                snprintf(msg, sizeof(msg), "LA: %u -> %u - saved",
+                         (unsigned)old_algo, (unsigned)new_algo);
+                cli_putln(msg);
+            } else {
+                if (xSemaphoreTake(xCtrlMutex, portMAX_DELAY) == pdTRUE) {
+                    gCtrl.active_algo = old_algo;
+                    xSemaphoreGive(xCtrlMutex);
+                }
+                snprintf(msg, sizeof(msg),
+                         "LA: %u -> %u - SAVE FAILED; restored %u",
+                         (unsigned)old_algo, (unsigned)new_algo,
+                         (unsigned)old_algo);
+                cli_putln(msg);
+            }
+        }
         return;
     }
 
@@ -1241,75 +1337,161 @@ if (cli_ieq(verb, "AV")) {
 
     /* ---- LTIC-Lars (algo 11) parameters ---- */
     if (cli_ieq(verb, "LG")) {                 /* gain: 0=auto from CT, else manual */
+        char t[112], a[24], b[24];
         if (arg == NULL) {
-            if (g_lars.gain > 0.0f) { cli_puts("gain="); cli_putfloat(g_lars.gain, 3); }
-            else cli_putln("gain=0 (auto from CT calibration)");
+            cli_fmt_fixed(a, sizeof(a), (double)g_lars.gain, 3);
+            snprintf(t, sizeof(t), "gain=%s%s", a,
+                     g_lars.gain <= 0.0f ? " (auto from CT calibration)" : " LSB/ns");
+            cli_putln(t);
         } else {
             if (!cli_require_active_algo(verb, 11u)) return;
-            float v = atof(arg);
-            if (v >= 0.0f && v <= 10000.0f) {
-                g_lars.gain = v;
-                if (v > 0.0f) { cli_puts("gain="); cli_putfloat(v, 3); }
-                else cli_putln("gain=0 (auto from CT calibration)");
-            } else cli_reject("LG: 0..10000 (0=auto from CT, else manual VCO gain)"); }
-        if (arg != NULL) cli_manual_save("ES ALGO");
+            double v = atof(arg);
+            if (v < 0.0 || v > 10000.0) {
+                cli_reject("LG: 0..10000 (0=auto from CT, else manual VCO gain)");
+                return;
+            }
+
+            float oldv, newv = (float)v;
+            int r = cli_persist_change(&g_lars.gain, &newv, sizeof(newv),
+                                       algo11_store_save, &oldv);
+            cli_fmt_fixed(a, sizeof(a), (double)oldv, 3);
+            cli_fmt_fixed(b, sizeof(b), (double)newv, 3);
+            if (r == CLI_PERSIST_UNCHANGED)
+                snprintf(t, sizeof(t), "LG: %s%s - unchanged", a,
+                         oldv <= 0.0f ? " (auto from CT)" : " LSB/ns");
+            else if (r == CLI_PERSIST_SAVED)
+                snprintf(t, sizeof(t), "LG: %s -> %s LSB/ns - saved%s",
+                         a, b, newv <= 0.0f ? " (auto from CT)" : "");
+            else
+                snprintf(t, sizeof(t),
+                         "LG: %s -> %s LSB/ns - SAVE FAILED; restored %s",
+                         a, b, a);
+            cli_putln(t);
+        }
         return;
     }
     if (cli_ieq(verb, "LD")) {                 /* damping */
-        if (arg == NULL) { cli_puts("damping="); cli_putfloat(g_lars.damping, 3); }
-        else {
+        char t[96], a[24], b[24];
+        if (arg == NULL) {
+            cli_fmt_fixed(a, sizeof(a), (double)g_lars.damping, 3);
+            snprintf(t, sizeof(t), "damping=%s", a);
+            cli_putln(t);
+        } else {
             if (!cli_require_active_algo(verb, 11u)) return;
-            float v = atof(arg);
-            if (v > 0.0f && v <= 1000.0f) { g_lars.damping = v; cli_puts("damping="); cli_putfloat(v, 3); }
-            else cli_reject("LD: 0..1000 (loop damping)"); }
-        if (arg != NULL) cli_manual_save("ES ALGO");
+            double v = atof(arg);
+            if (!(v > 0.0 && v <= 1000.0)) {
+                cli_reject("LD: 0..1000 (loop damping)");
+                return;
+            }
+
+            float oldv, newv = (float)v;
+            int r = cli_persist_change(&g_lars.damping, &newv, sizeof(newv),
+                                       algo11_store_save, &oldv);
+            cli_fmt_fixed(a, sizeof(a), (double)oldv, 3);
+            cli_fmt_fixed(b, sizeof(b), (double)newv, 3);
+            if (r == CLI_PERSIST_UNCHANGED)
+                snprintf(t, sizeof(t), "LD: %s - unchanged", a);
+            else if (r == CLI_PERSIST_SAVED)
+                snprintf(t, sizeof(t), "LD: %s -> %s - saved", a, b);
+            else
+                snprintf(t, sizeof(t),
+                         "LD: %s -> %s - SAVE FAILED; restored %s", a, b, a);
+            cli_putln(t);
+        }
         return;
     }
     if (cli_ieq(verb, "LTC")) {                /* time constant [s] */
-        if (arg == NULL) { cli_puts("time_const_s="); cli_putint(g_lars.time_const_s); }
-        else {
+        char t[96];
+        if (arg == NULL) {
+            snprintf(t, sizeof(t), "time_const_s=%u", (unsigned)g_lars.time_const_s);
+            cli_putln(t);
+        } else {
             if (!cli_require_active_algo(verb, 11u)) return;
             long v = atol(arg);
-            if (v >= 1 && v <= 600) { g_lars.time_const_s = (uint16_t)v; cli_puts("time_const_s="); cli_putint((int)v); }
-            else cli_reject("LTC: 1..600 s (loop time constant)"); }
-        if (arg != NULL) cli_manual_save("ES ALGO");
+            if (v < 1 || v > 600) {
+                cli_reject("LTC: 1..600 s (loop time constant)");
+                return;
+            }
+
+            uint16_t oldv, newv = (uint16_t)v;
+            int r = cli_persist_change(&g_lars.time_const_s, &newv, sizeof(newv),
+                                       algo11_store_save, &oldv);
+            if (r == CLI_PERSIST_UNCHANGED)
+                snprintf(t, sizeof(t), "LTC: %u s - unchanged", (unsigned)oldv);
+            else if (r == CLI_PERSIST_SAVED)
+                snprintf(t, sizeof(t), "LTC: %u -> %u s - saved",
+                         (unsigned)oldv, (unsigned)newv);
+            else
+                snprintf(t, sizeof(t),
+                         "LTC: %u -> %u s - SAVE FAILED; restored %u",
+                         (unsigned)oldv, (unsigned)newv, (unsigned)oldv);
+            cli_putln(t);
+        }
         return;
     }
     if (cli_ieq(verb, "LFD")) {                /* filter divisor */
-        if (arg == NULL) { cli_puts("filter_div="); cli_putint(g_lars.filter_div); }
-        else {
+        char t[96];
+        if (arg == NULL) {
+            snprintf(t, sizeof(t), "filter_div=%u", (unsigned)g_lars.filter_div);
+            cli_putln(t);
+        } else {
             if (!cli_require_active_algo(verb, 11u)) return;
             long v = atol(arg);
-            if (v >= 1 && v <= 100) { g_lars.filter_div = (uint8_t)v; cli_puts("filter_div="); cli_putint((int)v); }
-            else cli_reject("LFD: 1..100 (pre-filter = time_const / this)"); }
-        if (arg != NULL) cli_manual_save("ES ALGO");
+            if (v < 1 || v > 100) {
+                cli_reject("LFD: 1..100 (pre-filter = time_const / this)");
+                return;
+            }
+
+            uint8_t oldv, newv = (uint8_t)v;
+            int r = cli_persist_change(&g_lars.filter_div, &newv, sizeof(newv),
+                                       algo11_store_save, &oldv);
+            if (r == CLI_PERSIST_UNCHANGED)
+                snprintf(t, sizeof(t), "LFD: %u - unchanged", (unsigned)oldv);
+            else if (r == CLI_PERSIST_SAVED)
+                snprintf(t, sizeof(t), "LFD: %u -> %u - saved",
+                         (unsigned)oldv, (unsigned)newv);
+            else
+                snprintf(t, sizeof(t),
+                         "LFD: %u -> %u - SAVE FAILED; restored %u",
+                         (unsigned)oldv, (unsigned)newv, (unsigned)oldv);
+            cli_putln(t);
+        }
         return;
     }
     if (cli_ieq(verb, "LTO")) {                /* TIC offset (phase target) [V] */
-        /* VOLTS at the face, ADC counts in the settings block — the same split
-         * MLP uses for nanoseconds. Storage format is untouched, so existing
-         * saves and SETTINGS_VER are unaffected; only what a human types and
-         * reads changes. Both are printed, because the stored number is what
-         * a flash dump will show. */
+        char t[128], a[24], b[24];
         if (arg == NULL) {
-            cli_puts("tic_offset="); cli_putfloat((float)adc_to_v(g_lars.tic_offset), 4);
-            cli_puts(" V ("); cli_putint(g_lars.tic_offset); cli_puts(" counts)");
+            cli_fmt_fixed(a, sizeof(a), adc_to_v(g_lars.tic_offset), 4);
+            snprintf(t, sizeof(t), "tic_offset=%s V (%u counts)",
+                     a, (unsigned)g_lars.tic_offset);
+            cli_putln(t);
         } else {
             if (!cli_require_active_algo(verb, 11u)) return;
             double v = atof(arg);
             if (v >= 0.0 && v <= ADC_FULL_SCALE_V) {
-                g_lars.tic_offset = v_to_adc(v);
-                cli_puts("tic_offset="); cli_putfloat((float)adc_to_v(g_lars.tic_offset), 4);
-                cli_puts(" V ("); cli_putint(g_lars.tic_offset); cli_puts(" counts)");
-                cli_manual_save("ES ALGO");
+                uint16_t oldv, newv = v_to_adc(v);
+                int r = cli_persist_change(&g_lars.tic_offset, &newv, sizeof(newv),
+                                           algo11_store_save, &oldv);
+                cli_fmt_fixed(a, sizeof(a), adc_to_v(oldv), 4);
+                cli_fmt_fixed(b, sizeof(b), adc_to_v(newv), 4);
+                if (r == CLI_PERSIST_UNCHANGED)
+                    snprintf(t, sizeof(t), "LTO: %s V (%u counts) - unchanged",
+                             a, (unsigned)oldv);
+                else if (r == CLI_PERSIST_SAVED)
+                    snprintf(t, sizeof(t),
+                             "LTO: %s -> %s V (%u -> %u counts) - saved",
+                             a, b, (unsigned)oldv, (unsigned)newv);
+                else
+                    snprintf(t, sizeof(t),
+                             "LTO: %s -> %s V - SAVE FAILED; restored %s V",
+                             a, b, a);
+                cli_putln(t);
             } else if (v > ADC_FULL_SCALE_V && v <= 4095.0) {
-                /* Almost certainly an old ADC-count value, typed from notes or
-                 * from a manual that predates the change. Say what it means in
-                 * the new unit rather than a bare "out of range". */
-                char t[72], fs[16], fv[16];
+                char fs[16], fv[16];
                 cli_fmt_fixed(fs, sizeof(fs), ADC_FULL_SCALE_V, 3);
                 cli_fmt_fixed(fv, sizeof(fv), adc_to_v((uint16_t)v), 4);
-                snprintf(t, sizeof(t), "LTO now takes VOLTS (0..%s). %ld counts = %s V — type that.",
+                snprintf(t, sizeof(t),
+                         "LTO now takes VOLTS (0..%s). %ld counts = %s V - type that.",
                          fs, (long)v, fv);
                 cli_reject(t);
             } else {
@@ -1319,52 +1501,126 @@ if (cli_ieq(verb, "AV")) {
         return;
     }
     if (cli_ieq(verb, "LPL")) {                /* lock phase window [ns] */
-        if (arg == NULL) { cli_puts("lock_ns_lim="); cli_putint(g_lars.lock_ns_lim); }
-        else {
+        char t[96];
+        if (arg == NULL) {
+            snprintf(t, sizeof(t), "lock_ns_lim=%u", (unsigned)g_lars.lock_ns_lim);
+            cli_putln(t);
+        } else {
             if (!cli_require_active_algo(verb, 11u)) return;
             long v = atol(arg);
-            if (v >= 1 && v <= 10000) { g_lars.lock_ns_lim = (uint16_t)v; cli_puts("lock_ns_lim="); cli_putint((int)v); }
-            else cli_reject("LPL: 1..10000 ns (lock phase window)"); }
-        if (arg != NULL) cli_manual_save("ES ALGO");
+            if (v < 1 || v > 10000) {
+                cli_reject("LPL: 1..10000 ns (lock phase window)");
+                return;
+            }
+
+            uint16_t oldv, newv = (uint16_t)v;
+            int r = cli_persist_change(&g_lars.lock_ns_lim, &newv, sizeof(newv),
+                                       algo11_store_save, &oldv);
+            if (r == CLI_PERSIST_UNCHANGED)
+                snprintf(t, sizeof(t), "LPL: %u ns - unchanged", (unsigned)oldv);
+            else if (r == CLI_PERSIST_SAVED)
+                snprintf(t, sizeof(t), "LPL: %u -> %u ns - saved",
+                         (unsigned)oldv, (unsigned)newv);
+            else
+                snprintf(t, sizeof(t),
+                         "LPL: %u -> %u ns - SAVE FAILED; restored %u",
+                         (unsigned)oldv, (unsigned)newv, (unsigned)oldv);
+            cli_putln(t);
+        }
         return;
     }
     if (cli_ieq(verb, "LPF")) {                /* lock factor */
-        if (arg == NULL) { cli_puts("lock_factor="); cli_putint(g_lars.lock_factor); }
-        else {
+        char t[96];
+        if (arg == NULL) {
+            snprintf(t, sizeof(t), "lock_factor=%u", (unsigned)g_lars.lock_factor);
+            cli_putln(t);
+        } else {
             if (!cli_require_active_algo(verb, 11u)) return;
             long v = atol(arg);
-            if (v >= 1 && v <= 100) { g_lars.lock_factor = (uint8_t)v; cli_puts("lock_factor="); cli_putint((int)v); }
-            else cli_reject("LPF: 1..100 (lock hold = factor * time_const)"); }
-        if (arg != NULL) cli_manual_save("ES ALGO");
+            if (v < 1 || v > 100) {
+                cli_reject("LPF: 1..100 (lock hold = factor * time_const)");
+                return;
+            }
+
+            uint8_t oldv, newv = (uint8_t)v;
+            int r = cli_persist_change(&g_lars.lock_factor, &newv, sizeof(newv),
+                                       algo11_store_save, &oldv);
+            if (r == CLI_PERSIST_UNCHANGED)
+                snprintf(t, sizeof(t), "LPF: %u - unchanged", (unsigned)oldv);
+            else if (r == CLI_PERSIST_SAVED)
+                snprintf(t, sizeof(t), "LPF: %u -> %u - saved",
+                         (unsigned)oldv, (unsigned)newv);
+            else
+                snprintf(t, sizeof(t),
+                         "LPF: %u -> %u - SAVE FAILED; restored %u",
+                         (unsigned)oldv, (unsigned)newv, (unsigned)oldv);
+            cli_putln(t);
+        }
         return;
     }
     if (cli_ieq(verb, "LTK")) {                /* temp coefficient */
-        if (arg == NULL) { cli_puts("temp_coeff="); cli_putint(g_lars.temp_coeff); }
-        else {
+        char t[104];
+        if (arg == NULL) {
+            snprintf(t, sizeof(t), "temp_coeff=%d", (int)g_lars.temp_coeff);
+            cli_putln(t);
+        } else {
             if (!cli_require_active_algo(verb, 11u)) return;
             long v = atol(arg);
-            if (v >= -32000 && v <= 32000) { g_lars.temp_coeff = (int16_t)v; cli_puts("temp_coeff="); cli_putint((int)v); }
-            else cli_reject("LTK: -32000..32000 (temp feed-forward, DAC/ADC step)"); }
-        if (arg != NULL) cli_manual_save("ES ALGO");
+            if (v < -32000 || v > 32000) {
+                cli_reject("LTK: -32000..32000 (temp feed-forward, DAC/ADC step)");
+                return;
+            }
+
+            int16_t oldv, newv = (int16_t)v;
+            int r = cli_persist_change(&g_lars.temp_coeff, &newv, sizeof(newv),
+                                       algo11_store_save, &oldv);
+            if (r == CLI_PERSIST_UNCHANGED)
+                snprintf(t, sizeof(t), "LTK: %d LSB/ADC step - unchanged", (int)oldv);
+            else if (r == CLI_PERSIST_SAVED)
+                snprintf(t, sizeof(t), "LTK: %d -> %d LSB/ADC step - saved",
+                         (int)oldv, (int)newv);
+            else
+                snprintf(t, sizeof(t),
+                         "LTK: %d -> %d LSB/ADC step - SAVE FAILED; restored %d",
+                         (int)oldv, (int)newv, (int)oldv);
+            cli_putln(t);
+        }
         return;
     }
     if (cli_ieq(verb, "LTR")) {                /* temp reference [V] */
-        if (arg == NULL) {                     /* volts at the face — see LTO */
-            cli_puts("temp_ref="); cli_putfloat((float)adc_to_v(g_lars.temp_ref), 4);
-            cli_puts(" V ("); cli_putint(g_lars.temp_ref); cli_puts(" counts)");
+        char t[128], a[24], b[24];
+        if (arg == NULL) {
+            cli_fmt_fixed(a, sizeof(a), adc_to_v(g_lars.temp_ref), 4);
+            snprintf(t, sizeof(t), "temp_ref=%s V (%u counts)",
+                     a, (unsigned)g_lars.temp_ref);
+            cli_putln(t);
         } else {
             if (!cli_require_active_algo(verb, 11u)) return;
             double v = atof(arg);
             if (v >= 0.0 && v <= ADC_FULL_SCALE_V) {
-                g_lars.temp_ref = v_to_adc(v);
-                cli_puts("temp_ref="); cli_putfloat((float)adc_to_v(g_lars.temp_ref), 4);
-                cli_puts(" V ("); cli_putint(g_lars.temp_ref); cli_puts(" counts)");
-                cli_manual_save("ES ALGO");
+                uint16_t oldv, newv = v_to_adc(v);
+                int r = cli_persist_change(&g_lars.temp_ref, &newv, sizeof(newv),
+                                           algo11_store_save, &oldv);
+                cli_fmt_fixed(a, sizeof(a), adc_to_v(oldv), 4);
+                cli_fmt_fixed(b, sizeof(b), adc_to_v(newv), 4);
+                if (r == CLI_PERSIST_UNCHANGED)
+                    snprintf(t, sizeof(t), "LTR: %s V (%u counts) - unchanged",
+                             a, (unsigned)oldv);
+                else if (r == CLI_PERSIST_SAVED)
+                    snprintf(t, sizeof(t),
+                             "LTR: %s -> %s V (%u -> %u counts) - saved",
+                             a, b, (unsigned)oldv, (unsigned)newv);
+                else
+                    snprintf(t, sizeof(t),
+                             "LTR: %s -> %s V - SAVE FAILED; restored %s V",
+                             a, b, a);
+                cli_putln(t);
             } else if (v > ADC_FULL_SCALE_V && v <= 4095.0) {
-                char t[72], fs[16], fv[16];
+                char fs[16], fv[16];
                 cli_fmt_fixed(fs, sizeof(fs), ADC_FULL_SCALE_V, 3);
                 cli_fmt_fixed(fv, sizeof(fv), adc_to_v((uint16_t)v), 4);
-                snprintf(t, sizeof(t), "LTR now takes VOLTS (0..%s). %ld counts = %s V — type that.",
+                snprintf(t, sizeof(t),
+                         "LTR now takes VOLTS (0..%s). %ld counts = %s V - type that.",
                          fs, (long)v, fv);
                 cli_reject(t);
             } else {
@@ -1726,7 +1982,7 @@ if (cli_ieq(verb, "AV")) {
                 cli_puts("Survey-in: ");
                 cli_putln(g_svin_enabled ? "ENABLED (next boot)" : "DISABLED (next boot)");
                 cli_autosaved(SET_FLAGS, "FLAGS: WU/SPL/SAW/SV/BL");
-                cli_putln("(ES to save; reboot to apply)");
+                cli_putln("(reboot to apply)");
             } else {
                 cli_putln("SV: use 0 (off) or 1 (on)");
             }
@@ -1904,50 +2160,79 @@ if (cli_ieq(verb, "AV")) {
     }
     /* ---- Algorithm 12: multi-level accumulator ------------------------- */
     if (cli_ieq(verb, "MG")) {                 /* gain, LSB per ns */
-        char t[40], fv[24];
+        char t[112], a[24], b[24], ct[24];
         if (arg == NULL) {
-            cli_fmt_fixed(fv, sizeof(fv), (double)g_mlacc_gain, 3);
-            snprintf(t, sizeof(t), "m_gain=%s%s", fv,
+            cli_fmt_fixed(a, sizeof(a), (double)g_mlacc_gain, 3);
+            snprintf(t, sizeof(t), "m_gain=%s%s", a,
                      g_mlacc_gain <= 0.0f ? " (auto from CT)" : " LSB/ns");
             cli_putln(t);
         } else {
             if (!cli_require_active_algo(verb, 12u)) return;
             double v = atof(arg);
-            if (v >= 0.0 && v <= 10000.0) {
-                g_mlacc_gain = (float)v;
-                cli_fmt_fixed(fv, sizeof(fv), v, 3);
-                snprintf(t, sizeof(t), "m_gain=%s", fv); cli_putln(t);
-                /* Check it against the gain CT measured, and say so here as
-                 * well as in the loop. MG and algorithm 11's LG are both
-                 * printed "LSB per ns" and are different quantities; copying LG
-                 * into MG cost a 2.3 hour limit cycle on 26.08 (2.130 against a
-                 * measured 31.3). Beyond a factor of four this is not tuning. */
-                {
-                    double der = hw_cal_lsb_per_hz() / 100.0;
-                    if (v > 0.0 && der > 0.0 && (v > 4.0 * der || v * 4.0 < der)) {
-                        cli_fmt_fixed(fv, sizeof(fv), der, 2);
-                        snprintf(t, sizeof(t), "  CT measured %s LSB/ns", fv);
-                        cli_putln(t);
-                        cli_putln("  that is far from what you typed - algo 12's"
-                                  " corrections scale with it.");
-                        cli_putln("  'MG 0' uses the measured one. Algo 11's LG is"
-                                  " a different quantity.");
-                    }
+            if (v < 0.0 || v > 10000.0) {
+                cli_reject("MG: 0..10000 LSB/ns (0 = auto from CT)");
+                return;
+            }
+
+            float oldv, newv = (float)v;
+            int r = cli_persist_change(&g_mlacc_gain, &newv, sizeof(newv),
+                                       algo12_store_save, &oldv);
+            cli_fmt_fixed(a, sizeof(a), (double)oldv, 3);
+            cli_fmt_fixed(b, sizeof(b), (double)newv, 3);
+
+            if (r == CLI_PERSIST_UNCHANGED) {
+                snprintf(t, sizeof(t), "MG: %s%s - unchanged", a,
+                         oldv <= 0.0f ? " (auto from CT)" : " LSB/ns");
+                cli_putln(t);
+            } else if (r == CLI_PERSIST_SAVED) {
+                snprintf(t, sizeof(t), "MG: %s -> %s LSB/ns - saved%s",
+                         a, b, newv <= 0.0f ? " (auto from CT)" : "");
+                cli_putln(t);
+
+                double der = hw_cal_lsb_per_hz() / 100.0;
+                if (v > 0.0 && der > 0.0 && (v > 4.0 * der || v * 4.0 < der)) {
+                    cli_fmt_fixed(ct, sizeof(ct), der, 2);
+                    snprintf(t, sizeof(t), "  CT measured %s LSB/ns", ct);
+                    cli_putln(t);
+                    cli_putln("  that is far from what you typed - algo 12's corrections scale with it.");
+                    cli_putln("  'MG 0' uses the measured one. Algo 11's LG is a different quantity.");
                 }
-                cli_manual_save("ES ALGO");
-            } else cli_reject("MG: 0..10000 LSB/ns (0 = auto from CT)");
+            } else {
+                snprintf(t, sizeof(t),
+                         "MG: %s -> %s LSB/ns - SAVE FAILED; restored %s",
+                         a, b, a);
+                cli_putln(t);
+            }
         }
         return;
     }
     if (cli_ieq(verb, "MR")) {                 /* forced-correction level */
-        if (arg == NULL) { cli_puts("m_run_level="); cli_putint(g_mlacc_run_level); }
-        else {
-            if (!cli_require_active_algo(verb, 12u)) return; long v = atol(arg);
-            if (v >= 0 && v < MLACC_LEVELS) {
-                g_mlacc_run_level = (uint8_t)v;
-                cli_puts("m_run_level="); cli_putint((int)v);
-                cli_manual_save("ES ALGO");
-            } else cli_reject("MR: 0..10 (level at which a correction is forced)"); }
+        char t[96];
+        if (arg == NULL) {
+            snprintf(t, sizeof(t), "m_run_level=%u", (unsigned)g_mlacc_run_level);
+            cli_putln(t);
+        } else {
+            if (!cli_require_active_algo(verb, 12u)) return;
+            long v = atol(arg);
+            if (v < 0 || v >= MLACC_LEVELS) {
+                cli_reject("MR: 0..10 (level at which a correction is forced)");
+                return;
+            }
+
+            uint8_t oldv, newv = (uint8_t)v;
+            int r = cli_persist_change(&g_mlacc_run_level, &newv, sizeof(newv),
+                                       algo12_store_save, &oldv);
+            if (r == CLI_PERSIST_UNCHANGED)
+                snprintf(t, sizeof(t), "MR: %u - unchanged", (unsigned)oldv);
+            else if (r == CLI_PERSIST_SAVED)
+                snprintf(t, sizeof(t), "MR: %u -> %u - saved",
+                         (unsigned)oldv, (unsigned)newv);
+            else
+                snprintf(t, sizeof(t),
+                         "MR: %u -> %u - SAVE FAILED; restored %u",
+                         (unsigned)oldv, (unsigned)newv, (unsigned)oldv);
+            cli_putln(t);
+        }
         return;
     }
     /* ---- Algorithm 13: Kalman ------------------------------------------ */
@@ -1971,29 +2256,83 @@ if (cli_ieq(verb, "AV")) {
             if (!cli_require_active_algo(verb, 13u)) return;
             double v = atof(arg);
             bool ok;
-            if (isR)      { ok = (v >= 0.0 && v <= 1000.0); if (ok) g_kf_r_ns = (float)v; }
-            else if (isQ) { ok = (v >= 0.0 && v <= 1.0);    if (ok) g_kf_q    = (float)v; }
-            else          { ok = (v >= 10.0 && v <= 10000.0);
-                            if (ok) g_kf_horizon_s = (uint16_t)v; }
+            if (isR)      ok = (v >= 0.0 && v <= 1000.0);
+            else if (isQ) ok = (v >= 0.0 && v <= 1.0);
+            else          ok = (v >= 10.0 && v <= 10000.0);
+
             if (!ok) {
                 cli_reject(isR ? "KR: 0..1000 ns (0 = measure it)"
                          : isQ ? "KQ: 0..1 (ns/s)^2 per s (0 = adapt it)"
                                : "KT: 10..10000 s");
-            } else {
-                kf_store_save();
-                if (isR) {
-                    cli_fmt_fixed(fv, sizeof(fv), (double)g_kf_r_ns, 3);
-                    snprintf(t, sizeof(t), "k_R=%s ns%s", fv,
-                             g_kf_r_ns <= 0.0f ? " (measured)" : "");
-                } else if (isQ) {
-                    cli_fmt_exp(fv, sizeof(fv), (double)g_kf_q, 3);
-                    snprintf(t, sizeof(t), "k_Q=%s%s", fv,
-                             g_kf_q <= 0.0f ? " (adapted)" : "");
+            } else if (isR) {
+                const float oldv = g_kf_r_ns;
+                const float newv = (float)v;
+                char a[24], b[24];
+                cli_fmt_fixed(a, sizeof(a), oldv, 3);
+                cli_fmt_fixed(b, sizeof(b), newv, 3);
+                if (oldv == newv) {
+                    snprintf(t, sizeof(t), "KR: %s ns%s - unchanged",
+                             a, oldv <= 0.0f ? " (measured)" : "");
+                    cli_putln(t);
                 } else {
-                    snprintf(t, sizeof(t), "k_T=%u s", (unsigned)g_kf_horizon_s);
+                    g_kf_r_ns = newv;
+                    if (kf_store_save()) {
+                        snprintf(t, sizeof(t), "KR: %s -> %s ns - saved%s",
+                                 a, b, newv <= 0.0f ? " (measured)" : "");
+                        cli_putln(t);
+                    } else {
+                        g_kf_r_ns = oldv;
+                        snprintf(t, sizeof(t),
+                                 "KR: %s -> %s ns - SAVE FAILED; restored %s",
+                                 a, b, a);
+                        cli_putln(t);
+                    }
                 }
-                cli_putln(t);
-                cli_putln("  saved");
+            } else if (isQ) {
+                const float oldv = g_kf_q;
+                const float newv = (float)v;
+                char a[24], b[24];
+                cli_fmt_exp(a, sizeof(a), oldv, 3);
+                cli_fmt_exp(b, sizeof(b), newv, 3);
+                if (oldv == newv) {
+                    snprintf(t, sizeof(t), "KQ: %s (ns/s)^2/s%s - unchanged",
+                             a, oldv <= 0.0f ? " (adapted)" : "");
+                    cli_putln(t);
+                } else {
+                    g_kf_q = newv;
+                    if (kf_store_save()) {
+                        snprintf(t, sizeof(t), "KQ: %s -> %s (ns/s)^2/s - saved%s",
+                                 a, b, newv <= 0.0f ? " (adapted)" : "");
+                        cli_putln(t);
+                    } else {
+                        g_kf_q = oldv;
+                        snprintf(t, sizeof(t),
+                                 "KQ: %s -> %s (ns/s)^2/s - SAVE FAILED; restored %s",
+                                 a, b, a);
+                        cli_putln(t);
+                    }
+                }
+            } else {
+                const uint16_t oldv = g_kf_horizon_s;
+                const uint16_t newv = (uint16_t)v;
+                if (oldv == newv) {
+                    snprintf(t, sizeof(t), "KT: %u s - unchanged",
+                             (unsigned)oldv);
+                    cli_putln(t);
+                } else {
+                    g_kf_horizon_s = newv;
+                    if (kf_store_save()) {
+                        snprintf(t, sizeof(t), "KT: %u -> %u s - saved",
+                                 (unsigned)oldv, (unsigned)newv);
+                        cli_putln(t);
+                    } else {
+                        g_kf_horizon_s = oldv;
+                        snprintf(t, sizeof(t),
+                                 "KT: %u -> %u s - SAVE FAILED; restored %u",
+                                 (unsigned)oldv, (unsigned)newv, (unsigned)oldv);
+                        cli_putln(t);
+                    }
+                }
                 /* Said here because the loop cannot say it any other way. The
                  * process noise Sg is seeded and capped at R/KT^3, so a long
                  * horizon forces the ESTIMATOR to be as slow as the CONTROLLER -
@@ -2020,7 +2359,7 @@ if (cli_ieq(verb, "AV")) {
         return;
     }
     if (cli_ieq(verb, "KC")) {
-        char t[80];
+        char t[120];
         if (arg == NULL) {
             kf_stats_t k; kf_get_stats(&k);
             snprintf(t, sizeof(t), "k_C=%u s%s   (in force: %u s)",
@@ -2033,14 +2372,34 @@ if (cli_ieq(verb, "AV")) {
             if (!(v == 0.0 || (v >= 10.0 && v <= 10000.0))) {
                 cli_reject("KC: 10..10000 s, or 0 for auto (KT/3)");
             } else {
-                g_kf_ctl_s = (uint16_t)v;
-                kf_store_save();
+                const uint16_t oldv = g_kf_ctl_s;
+                const uint16_t newv = (uint16_t)v;
+                if (oldv == newv) {
+                    kf_stats_t k; kf_get_stats(&k);
+                    snprintf(t, sizeof(t), "KC: %u s%s - unchanged (in force: %u s)",
+                             (unsigned)oldv,
+                             oldv == 0u ? " (auto = KT/3)" : "",
+                             (unsigned)k.ctl_s);
+                    cli_putln(t);
+                } else {
+                    g_kf_ctl_s = newv;
+                    if (kf_store_save()) {
+                        kf_stats_t k; kf_get_stats(&k);
+                        snprintf(t, sizeof(t),
+                                 "KC: %u -> %u s - saved%s (in force: %u s)",
+                                 (unsigned)oldv, (unsigned)newv,
+                                 newv == 0u ? " (auto = KT/3)" : "",
+                                 (unsigned)k.ctl_s);
+                        cli_putln(t);
+                    } else {
+                        g_kf_ctl_s = oldv;
+                        snprintf(t, sizeof(t),
+                                 "KC: %u -> %u s - SAVE FAILED; restored %u",
+                                 (unsigned)oldv, (unsigned)newv, (unsigned)oldv);
+                        cli_putln(t);
+                    }
+                }
                 kf_stats_t k; kf_get_stats(&k);
-                snprintf(t, sizeof(t), "k_C=%u s%s   (in force: %u s)",
-                         (unsigned)g_kf_ctl_s,
-                         g_kf_ctl_s == 0u ? " (auto = KT/3)" : "", (unsigned)k.ctl_s);
-                cli_putln(t);
-                cli_putln("  saved");
                 /* Both directions are worth naming, because this knob trades
                  * standing phase error against DAC motion and nothing else. */
                 if (k.ctl_s > 60u)
@@ -2055,7 +2414,7 @@ if (cli_ieq(verb, "AV")) {
     }
     /* KF (build 69): controller horizon used only while a disturbance lasts. */
     if (cli_ieq(verb, "KF")) {
-        char t[80];
+        char t[120];
         if (arg != NULL) {
             if (!cli_require_active_algo(verb, 13u)) return;
             double v = atof(arg);
@@ -2063,8 +2422,28 @@ if (cli_ieq(verb, "AV")) {
                 cli_reject("KF: 10..250 s, or 0 for off");
                 return;
             }
-            g_kf_fast_s = (uint16_t)v;
-            kf_store_save();
+            const uint16_t oldv = g_kf_fast_s;
+            const uint16_t newv = (uint16_t)v;
+            if (oldv == newv) {
+                snprintf(t, sizeof(t), "KF: %u s%s - unchanged",
+                         (unsigned)oldv, oldv == 0u ? " (off)" : "");
+                cli_putln(t);
+                return;
+            }
+            g_kf_fast_s = newv;
+            if (kf_store_save()) {
+                snprintf(t, sizeof(t), "KF: %u -> %u s - saved%s",
+                         (unsigned)oldv, (unsigned)newv,
+                         newv == 0u ? " (off)" : "");
+                cli_putln(t);
+            } else {
+                g_kf_fast_s = oldv;
+                snprintf(t, sizeof(t),
+                         "KF: %u -> %u s - SAVE FAILED; restored %u",
+                         (unsigned)oldv, (unsigned)newv, (unsigned)oldv);
+                cli_putln(t);
+                return;
+            }
         }
 
         kf_stats_t k; kf_get_stats(&k);
@@ -2079,7 +2458,6 @@ if (cli_ieq(verb, "AV")) {
                      k.dist ? ", disturbance" : "");
         }
         cli_putln(t);
-        if (arg != NULL) cli_putln("  saved");
         return;
     }
 
@@ -2219,17 +2597,12 @@ if (cli_ieq(verb, "AV")) {
         return;
     }
 
-if (cli_ieq(verb, "MF")) {                 /* where the limits come from */
-        /* Separate from MG on purpose. The gain is a property of the
-         * OSCILLATOR — LSB per ns, and a different OCXO has a different Vctl
-         * sensitivity — while the limits are a property of the PHASE NOISE the
-         * board sees, which belongs to the site and the receiver. They shared
-         * one `if` until now, so "measured gain with hand-set limits" — exactly
-         * what a noisy installation wants — could not be asked for. */
+    if (cli_ieq(verb, "MF")) {                 /* where the limits come from */
         static const char *const NAMES[4] = {
             "default: sigma formula", "stored table", "sigma formula", "measured"
         };
-        char t[72];
+        char t[128];
+
         if (arg == NULL) {
             uint8_t s = g_mlacc_thr_src;
             snprintf(t, sizeof(t), "m_thr_src=%u (%s)", (unsigned)s,
@@ -2238,89 +2611,123 @@ if (cli_ieq(verb, "MF")) {                 /* where the limits come from */
         } else {
             if (!cli_require_active_algo(verb, 12u)) return;
             long v = atol(arg);
-            if (v >= 0 && v <= 3) {
-                g_mlacc_thr_src = (uint8_t)v;
-                snprintf(t, sizeof(t), "m_thr_src=%ld (%s)", v, NAMES[v]);
-                cli_putln(t);
-                cli_manual_save("ES ALGO");
-            } else cli_reject("MF: 0=default (formula)  1=stored  2=sigma formula  3=measured");
+            if (v < 0 || v > 3) {
+                cli_reject("MF: 0=default (formula)  1=stored  2=sigma formula  3=measured");
+                return;
+            }
+
+            uint8_t oldv, newv = (uint8_t)v;
+            int r = cli_persist_change(&g_mlacc_thr_src, &newv, sizeof(newv),
+                                       algo12_store_save, &oldv);
+            if (r == CLI_PERSIST_UNCHANGED)
+                snprintf(t, sizeof(t), "MF: %u (%s) - unchanged",
+                         (unsigned)oldv, NAMES[oldv]);
+            else if (r == CLI_PERSIST_SAVED)
+                snprintf(t, sizeof(t), "MF: %u (%s) -> %u (%s) - saved",
+                         (unsigned)oldv, NAMES[oldv],
+                         (unsigned)newv, NAMES[newv]);
+            else
+                snprintf(t, sizeof(t),
+                         "MF: %u (%s) -> %u (%s) - SAVE FAILED; restored %u",
+                         (unsigned)oldv, NAMES[oldv],
+                         (unsigned)newv, NAMES[newv], (unsigned)oldv);
+            cli_putln(t);
         }
         return;
     }
     if (cli_ieq(verb, "MFT")) {                /* target s between noise fires */
-        /* The one number MF 3 leaves to the user, and it is a statement about
-         * what you want rather than a coefficient: how long between corrections
-         * that noise alone triggered. Every per-level multiplier follows from
-         * it, which is the job the hard-coded "8 sigma" was doing by hand. */
-        char t[72];
-        unsigned cur = (g_mlacc_thr_tgt_s > 0u) ? (unsigned)g_mlacc_thr_tgt_s
-                                                : (unsigned)MLACC_THR_TGT_DEFAULT;
+        char t[128];
         if (arg == NULL) {
+            unsigned cur = (g_mlacc_thr_tgt_s > 0u)
+                         ? (unsigned)g_mlacc_thr_tgt_s
+                         : (unsigned)MLACC_THR_TGT_DEFAULT;
             snprintf(t, sizeof(t), "m_thr_tgt=%us%s", cur,
-                     (g_mlacc_thr_tgt_s == 0u) ? " (default)" : "");
+                     g_mlacc_thr_tgt_s == 0u ? " (default)" : "");
             cli_putln(t);
         } else {
             if (!cli_require_active_algo(verb, 12u)) return;
             long v = atol(arg);
-            /* Below the top level's own period the target says nothing the
-             * hierarchy can honour — level 10 is only tested every 2048 s, so
-             * asking for less than that between noise fires is asking for
-             * something the loop has no opportunity to deliver. The upper bound
-             * is the storage: the field is a uint16_t carved out of the block's
-             * padding, and a range the CLI accepts but the flash ring cannot
-             * hold is worse than a smaller honest one. 65535 s is 18 hours. */
-            if (v == 0 || (v >= (long)(1u << MLACC_LEVELS) && v <= 65535)) {
-                g_mlacc_thr_tgt_s = (uint16_t)v;
-                snprintf(t, sizeof(t), "m_thr_tgt=%us", (unsigned)
-                         ((g_mlacc_thr_tgt_s > 0u) ? g_mlacc_thr_tgt_s
-                                                   : MLACC_THR_TGT_DEFAULT));
-                cli_putln(t);
-                cli_manual_save("ES ALGO");
-            } else cli_reject("MFT: 0 (default 3600) or 2048..65535 s");
+            if (!(v == 0 || (v >= (long)(1u << MLACC_LEVELS) && v <= 65535))) {
+                cli_reject("MFT: 0 (default 3600) or 2048..65535 s");
+                return;
+            }
+
+            uint16_t oldv, newv = (uint16_t)v;
+            int r = cli_persist_change(&g_mlacc_thr_tgt_s, &newv, sizeof(newv),
+                                       algo12_store_save, &oldv);
+            unsigned old_eff = oldv ? (unsigned)oldv : (unsigned)MLACC_THR_TGT_DEFAULT;
+            unsigned new_eff = newv ? (unsigned)newv : (unsigned)MLACC_THR_TGT_DEFAULT;
+
+            if (r == CLI_PERSIST_UNCHANGED)
+                snprintf(t, sizeof(t), "MFT: %u s%s - unchanged", old_eff,
+                         oldv == 0u ? " (default)" : "");
+            else if (r == CLI_PERSIST_SAVED)
+                snprintf(t, sizeof(t), "MFT: %u%s -> %u%s s - saved",
+                         old_eff, oldv == 0u ? " (default)" : "",
+                         new_eff, newv == 0u ? " (default)" : "");
+            else
+                snprintf(t, sizeof(t),
+                         "MFT: %u%s -> %u%s s - SAVE FAILED; restored %u",
+                         old_eff, oldv == 0u ? " (default)" : "",
+                         new_eff, newv == 0u ? " (default)" : "", old_eff);
+            cli_putln(t);
         }
         return;
     }
     if (cli_ieq(verb, "MLP")) {
-        /* MLP <level> [ns] — one row of the limit table. Eleven separate verbs
-         * would be worse than one that takes an index. */
-        if (arg == NULL) { cli_reject("MLP <level 0..10> [ns]  (ML lists them)"); return; }
+        if (arg == NULL) {
+            cli_reject("MLP <level 0..10> [ns]  (ML lists them)");
+            return;
+        }
+
         long n = atol(arg);
-        if (n < 0 || n >= MLACC_LEVELS) { cli_reject("MLP: level must be 0..10"); return; }
+        if (n < 0 || n >= MLACC_LEVELS) {
+            cli_reject("MLP: level must be 0..10");
+            return;
+        }
+
         const char *p2 = arg;
         while (*p2 && *p2 != ' ') p2++;
         while (*p2 == ' ') p2++;
-        char t[48];
+
+        char t[128];
         if (*p2 == '\0') {
-            /* Two numbers, because one is what you set and the other is what it
-             * means. The stored value is in accumulator units; the phase it
-             * corresponds to is that divided by 2^(level+2), since the level
-             * holds 2^(level+1) samples of (2*phase + 1). Printing only the
-             * former — and calling it "ns", as this did — invites tuning a
-             * number nobody can relate to the oscilloscope. */
             snprintf(t, sizeof(t), "lim[%ld]=%ldns (%ld units over %us)",
                      n, (long)(g_mlacc_lim[n] >> (n + 2)),
                      (long)g_mlacc_lim[n],
                      (unsigned)(1u << (n + 1)));
             cli_putln(t);
-        } else {
-            if (!cli_require_active_algo(verb, 12u)) return;
-            /* The value is nanoseconds - the unit humans (and Alan's e-mails)
-             * speak. Stored as accumulator units = ns << (level+2): the level
-             * holds 2^(level+1) samples of (2*phase + 1). Units stay the
-             * storage format (settings block unchanged), ns is the CLI face. */
-            long v = atol(p2);
-            long u = v << (n + 2);
-            if (v >= 1 && u <= 500000) {
-                g_mlacc_lim[n] = (int32_t)u;
-                snprintf(t, sizeof(t), "lim[%ld]=%ldns (%ld units)", n, v, u);
-                cli_putln(t);
-                cli_manual_save("ES ALGO");
-            } else {
-                snprintf(t, sizeof(t), "MLP: 1..%ld ns at level %ld",
-                         (long)(500000L >> (n + 2)), n);
-                cli_reject(t);
-            }
+            return;
         }
+
+        if (!cli_require_active_algo(verb, 12u)) return;
+        long v = atol(p2);
+        long vmax = 500000L >> (n + 2);
+        if (v < 1 || v > vmax) {
+            snprintf(t, sizeof(t), "MLP: 1..%ld ns at level %ld", vmax, n);
+            cli_reject(t);
+            return;
+        }
+
+        int32_t oldv;
+        int32_t newv = (int32_t)(v << (n + 2));
+        int r = cli_persist_change(&g_mlacc_lim[n], &newv, sizeof(newv),
+                                   algo12_store_save, &oldv);
+        long old_ns = (long)(oldv >> (n + 2));
+
+        if (r == CLI_PERSIST_UNCHANGED)
+            snprintf(t, sizeof(t),
+                     "MLP[%ld]: %ld ns (%ld units) - unchanged",
+                     n, old_ns, (long)oldv);
+        else if (r == CLI_PERSIST_SAVED)
+            snprintf(t, sizeof(t),
+                     "MLP[%ld]: %ld -> %ld ns (%ld -> %ld units) - saved",
+                     n, old_ns, v, (long)oldv, (long)newv);
+        else
+            snprintf(t, sizeof(t),
+                     "MLP[%ld]: %ld -> %ld ns - SAVE FAILED; restored %ld ns",
+                     n, old_ns, v, old_ns);
+        cli_putln(t);
         return;
     }
     if (cli_ieq(verb, "ML")) {
@@ -2442,9 +2849,29 @@ if (cli_ieq(verb, "MF")) {                 /* where the limits come from */
         } else {
             int v = atoi(arg);
             if (v == 0 || v == 1) {
-                g_qerr_enable = (v != 0);
-                cli_puts("sawtooth="); cli_putint(v); cli_putln("");
-                cli_manual_save("ES FLAGS");
+                const bool old_saw = g_qerr_enable;
+                const bool new_saw = (v != 0);
+                char msg[80];
+
+                if (new_saw == old_saw) {
+                    snprintf(msg, sizeof(msg), "SAW: %u - unchanged",
+                             old_saw ? 1u : 0u);
+                    cli_putln(msg);
+                } else {
+                    g_qerr_enable = new_saw;
+                    if (settings_save_partial(SET_FLAGS)) {
+                        snprintf(msg, sizeof(msg), "SAW: %u -> %u - saved",
+                                 old_saw ? 1u : 0u, new_saw ? 1u : 0u);
+                        cli_putln(msg);
+                    } else {
+                        g_qerr_enable = old_saw;
+                        snprintf(msg, sizeof(msg),
+                                 "SAW: %u -> %u - SAVE FAILED; restored %u",
+                                 old_saw ? 1u : 0u, new_saw ? 1u : 0u,
+                                 old_saw ? 1u : 0u);
+                        cli_putln(msg);
+                    }
+                }
             } else {
                 cli_reject("SAW: 0 (off) or 1 (on); no arg = status");
             }
