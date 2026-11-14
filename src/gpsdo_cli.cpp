@@ -30,6 +30,7 @@
 #include "gpsdo_hw_cal.h"
 #include <limits.h>
 #include "gpsdo_algorithms.h"
+#include "gpsdo_ltic.h"
 #include "gpsdo_flash_ring.h"
 #include "gpsdo_live_store.h"
 #include "gpsdo_settings_store.h"
@@ -289,70 +290,84 @@ static void print_help(void)
 #if defined(GPSDO_TFT_BL_PWM)
     cli_putln("  BL [%]      TFT backlight 30-100% (auto-saved; 100 = no switching)");
 #endif
-    cli_putln("  up1 / up10  increase PWM by 1 / 10");
-    cli_putln("  dp1 / dp10  decrease PWM by 1 / 10");
+    cli_putln("  -- Manual control --");
+    cli_putln("  up1 / up10  Increase PWM by 1 / 10");
+    cli_putln("  dp1 / dp10  Decrease PWM by 1 / 10");
+
+    cli_putln("  -- Reporting and operating mode --");
     cli_putln("  RH / RD     Human readable / Tab Delimited reporting");
     cli_putln("  RP / RR     Report Pause / Report Resume");
     cli_putln("  MH / MD     Mode Holdover / Mode Disciplined");
-    cli_putln("  LA <n>      Loop Algorithm: 0, 10, 11, 12 or 13");
-    cli_putln("              10=LTIC 3-stage, 11=LTIC-Lars, 12=multi-level, 13=Kalman");
-    cli_putln("  -- LTIC (algo 10) phase-discipline params --");
+
+    cli_putln("  -- Control algorithm --");
+    cli_putln("  LA <n>      Loop Algorithm: 0, 11, 12 or 13");
+    cli_putln("              11=LTIC-Lars, 12=multi-level, 13=Kalman");
+
+    cli_putln("  -- LTIC detector and timing --");
     cli_putln("  LC          LTIC self-Calibrate (ns/V, offset, range)");
-    cli_putln("  LL          List all LTIC params + state");
+    cli_putln("  LL          List LTIC detector calibration");
     cli_putln("  LRM [0|1]   LTIC read: 1=edge fit (default), 0=15-sample median");
     cli_putln("  LRD [R]     LTIC bend diagnostics; R resets statistics");
-    cli_putln("  LNV/LZO/LRN cal: ns/V, zero-offset V, range ns");
-    cli_putln("  AQP/I/D/L   ACQ PID Kp/Ki/Kd/I_LIMIT");
-    cli_putln("  DPP/I/D/L   DPLL PID Kp/Ki/Kd/I_LIMIT");
-    cli_putln("  LKP/I/D/L   LOCK PID Kp/Ki/Kd/I_LIMIT");
-    cli_putln("  LAT/LDT/LIV ACQ thr, DPLL->LOCK thr, LOCK interval s");
+    cli_putln("  LNV/LZO/LRN LTIC cal: ns/V, zero-offset V, range ns");
     cli_putln("  LPOL [-1/0/1] PWM->phase polarity (0=not set, loop holds)");
-    cli_putln("  FA/FAD/FAL n  LTIC damping avg window (10/100/1000; both/DPLL/LOCK)");
-    cli_putln("  -- LTIC-Lars (algo 11) continuous-PI params --");
+    cli_putln("  AP          Arm picDIV");
+    cli_putln("  SAW 0|1     TIM-TP qErr correction on/off (saved with ES)");
+
+    cli_putln("  -- Algo 11: LTIC-Lars continuous PI --");
     cli_putln("  LG [val]    Gain: 0=auto from CT calibration, else manual");
     cli_putln("  LD [val]    Damping");
-    cli_putln("  LTC [s]     Time Constant (loop, 1-600 s)");
-    cli_putln("  LFD [n]     Filter Divisor (pre-filter = LTC/this)");
-    cli_putln("  LTO [adc]   TIC Offset (phase target, ADC counts)");
-    cli_putln("  LPL [ns]    lock Phase Limit (window)");
-    cli_putln("  LPF [n]     lock Factor (hold = LPF*LTC seconds)");
+    cli_putln("  LTC [s]     Time constant (loop, 1-600 s)");
+    cli_putln("  LFD [n]     Filter divisor (pre-filter = LTC/this)");
+    cli_putln("  LTO [adc]   Stored TIC offset (currently not applied)");
+    cli_putln("  LPL [ns]    Lock phase limit");
+    cli_putln("  LPF [n]     Lock factor (hold = LPF*LTC seconds)");
     cli_putln("  LTK [val]   Temp coefficient (feed-forward; 0=off)");
-    cli_putln("  LTR [adc]   Temp Reference (ADC counts)");
+    cli_putln("  LTR [adc]   Temp reference (ADC counts)");
     cli_putln("     (credit: Lars Walenius' original PI GPSDO loop)");
-    cli_putln("  WU 0|1        - OCXO warmup on boot (saved with ES)");
-    cli_putln("  SPL 0|1       - boot animation: 1=full show, 0=static (saved with ES)");
-    cli_putln("  LRN 0|1|R     - self-learning drift/damping (R=reset, ES saves)");
-    cli_putln("  LCV [V]     ACQ centring target (0=range mid)");
-    cli_putln("  AP          Arm picDIV");
-    cli_putln("  ES [obj]    Save settings to flash ring (obj: TZ/LTIC/FLAGS/ALGO12/ALGO/PO)");
-    cli_putln("  ER          Recall settings (flash ring)");
-    cli_putln("  EE          Erase settings (reset to defaults)");
-    cli_putln("-- Algo 12 (multi-level accumulator) --");
-    cli_putln("  MG [v]      Gain LSB/ns (0 = auto from CT)");
+
+    cli_putln("  -- Algo 12: multi-level accumulator --");
+    cli_putln("  MG [v]      Gain LSB/ns (0=auto from CT)");
     cli_putln("  MR [n]      Force a correction at level n (0-10)");
     cli_putln("  MLP <n> [ns] Phase limit for level n");
-    cli_putln("  MF [0-3]    Limits: 0=default(formula) 1=stored 2=formula 3=measured");
-    cli_putln("  KR/KQ/KT    Algo 13 Kalman: noise R [ns], Q, ESTIMATOR horizon [s] (0=measure)");
-    cli_putln("  KC          Algo 13: CONTROLLER horizon [s] - phase nulling (0 = KT/3)");
-    cli_putln("  KF          Algo 13: fast disturbance horizon [s] (10..250, 0=off)");
-    cli_putln("  KL          List the Kalman state and what it has measured");
-    cli_putln("  MFT [s]     MF 3: target s between noise-driven corrections");
-    cli_putln("  ML          List all algo-12 parameters");
-    cli_putln("  CS           Correction statistics over 100/1k/10k/100k corrections");
+    cli_putln("  MF [0-3]    Limits: 0=default, 1=stored, 2=formula, 3=measured");
+    cli_putln("  MFT [s]     MF 3: target seconds between noise-driven corrections");
+    cli_putln("  ML          List all Algo 12 parameters");
+
+    cli_putln("  -- Algo 13: Kalman filter --");
+    cli_putln("  KR/KQ/KT    Noise R [ns], Q, estimator horizon [s] (0=measure)");
+    cli_putln("  KC          Controller horizon [s] for phase nulling (0=KT/3)");
+    cli_putln("  KF          Fast disturbance horizon [s] (10-250, 0=off)");
+    cli_putln("  KL          List Kalman state and measured parameters");
+
+    cli_putln("  -- Startup and display --");
+    cli_putln("  WU 0|1      OCXO warmup on boot (saved with ES)");
+    cli_putln("  SPL 0|1     Boot animation: 1=full show, 0=static (saved with ES)");
+
+    cli_putln("  -- Diagnostics --");
+    cli_putln("  CS          Correction statistics over 100/1k/10k/100k corrections");
     cli_putln("  EW          Flash wear stats (ring buffer erase cycles)");
-    cli_putln("  FR          Flash ring status (always on; wear: EW)");
-    cli_putln("  SAW 0|1     Sawtooth qErr correction on/off (algo 10; saved with ES)");
-    cli_putln("  ACG g [cap] ACQ centring drive: LSB/V and max step (algo 10)");
-    cli_putln("  RB          Reboot (warm, keep settings)");
-    cli_putln("  CR YES      Cold Restart (wipe settings, factory defaults)");
+    cli_putln("  FR          Flash ring status");
+    cli_putln("  SW          Stack watermarks, heap, uptime source, MCU ppm");
+
+    cli_putln("  -- Persistent settings --");
+    cli_putln("  ES [obj]    Save settings to flash ring (obj: TZ/LTIC/FLAGS/ALGO12/ALGO/PO)");
+    cli_putln("  ER          Recall settings");
+    cli_putln("  EE          Erase settings (reset to defaults)");
+
+    cli_putln("  -- Offsets and time --");
     cli_putln("  PO <f>      Pressure Offset [Pa, added to BMP280 raw]");
     cli_putln("  AO <f>      Altitude Offset [m, added to GPS altitude]");
     cli_putln("  TO <n|A>    Fixed UTC offset (h or h:mm) or Auto (EU only)");
     cli_putln("  TZ <zone>   Timezone with DST, e.g. TZ Adelaide  (H TZ)");
-#ifdef GPSDO_GPS_TIMING
+
+    #ifdef GPSDO_GPS_TIMING
+    cli_putln("  -- GPS timing receiver --");
     cli_putln("  SV <0|1>    Survey-in / Time Mode on timing rx (saved by ES)");
-#endif
-    cli_putln("  SW          Stack watermarks, heap, uptime source, MCU ppm");
+    #endif
+
+    cli_putln("  -- System --");
+    cli_putln("  RB          Reboot (warm, keep settings)");
+    cli_putln("  CR YES      Cold Restart (wipe settings, factory defaults)");
 }
 
 /* TZ takes two quite different arguments and the difference matters, so it
@@ -815,7 +830,7 @@ if (cli_ieq(verb, "AV")) {
                  (g_tft_bl_pct == BL_PCT_MAX)
                    ? " - full, and the stage stops switching" : "");
         cli_putln(l);
-        cli_autosaved(SET_FLAGS, "FLAGS: WU/SPL/SAW/LRN/SV/BL");
+        cli_autosaved(SET_FLAGS, "FLAGS: WU/SPL/SAW/SV/BL");
         return;
     }
 #endif /* GPSDO_TFT_BL_PWM */
@@ -949,7 +964,7 @@ if (cli_ieq(verb, "AV")) {
         cli_putln("picDIV arm requested (1.0-1.2s output gap, then syncs to 1PPS)");
         /* The phase-discipline loops re-arm automatically when detector
          * state shows that divider synchronisation has been lost. */
-        cli_putln("Note: LA 10-13 hold divider phase and re-arm automatically.");
+        cli_putln("Note: LA 11-13 hold divider phase and re-arm automatically.");
         cli_putln("LA 0 does not actively hold divider phase after a manual arm.");
 #else
         cli_putln("picDIV support not compiled in (GPSDO_PICDIV)");
@@ -1039,21 +1054,7 @@ if (cli_ieq(verb, "AV")) {
             cli_puts("Algorithm: "); cli_putint(gCtrl.active_algo);
         } else {
             int v = atoi(arg);
-            if (v == 10) {
-#ifdef GPSDO_LTIC
-                /* Algo 10 = LTIC three-stage PLL. Allowed even uncalibrated,
-                 * but warn — the loop then uses a nominal V-based phase. */
-                if (xSemaphoreTake(xCtrlMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-                    gCtrl.active_algo = 10;
-                    xSemaphoreGive(xCtrlMutex);
-                }
-                cli_putln("Algorithm: 10 (LTIC three-stage ACQ/DPLL/LOCK)");
-                cli_warn_ltic_cal();
-                cli_putln("picDIV will arm on ACQ entry. Watch trend: ACQ/DPLL/LOCK.");
-#else
-                cli_putln("LA 10 needs GPSDO_LTIC enabled at build time.");
-#endif
-            } else if (v == 11) {
+            if (v == 11) {
 #ifdef GPSDO_LTIC
                 /* Algo 11 = LTIC-Lars continuous PI. Shares the LTIC detector
                  * calibration; gain auto-derives from CT unless set with LG. */
@@ -1118,7 +1119,7 @@ if (cli_ieq(verb, "AV")) {
                 }
                 cli_puts("Algorithm: "); cli_putint(v);
             } else {
-                cli_reject("LA: supported algorithms are 0, 10, 11, 12 and 13");
+                cli_reject("LA: supported algorithms are 0, 11, 12 and 13");
             }
         }
         if (arg != NULL) cli_manual_save("ES ALGO");
@@ -1126,18 +1127,17 @@ if (cli_ieq(verb, "AV")) {
     }
 
     /* ====================================================================
-     * Algorithm 10 (LTIC) parameter commands. These set/show the persisted
-     * parameters the phase-discipline loop uses. A single helper handles the
-     * "show if no arg, else set with range check" pattern for the float
-     * fields.
+     * Shared LTIC detector calibration commands.
+     *
+     * These commands show or update persisted hardware-calibration values used
+     * by the common LTIC timing path. A small helper handles the repeated
+     * "show if no argument, otherwise set with range check" pattern.
      * ==================================================================== */
     {
         /* table-free dispatch: each verb maps to a float* and a range */
         float *fp = NULL; float lo = 0, hi = 0; const char *lbl = NULL;
         if      (cli_ieq(verb,"LNV")) { fp=&g_ltic_cal.ns_per_volt;     lo=0;     hi=1e6f;    lbl="ns_per_volt"; }
         else if (cli_ieq(verb,"LZO")) { fp=&g_ltic_cal.zero_offset;     lo=0;     hi=3.3f;    lbl="zero_offset[V]"; }
-        else if (cli_ieq(verb,"LAT")) { fp=&g_ltic.acq_threshold_ns;lo=0.001f;hi=1e9f;    lbl="acq_thresh_ns"; }
-        else if (cli_ieq(verb,"LDT")) { fp=&g_ltic.dpll_lock_thresh;lo=1e-13f;hi=1.0f;    lbl="dpll_lock_thr"; }
         if (fp) {
             if (arg == NULL) { cli_puts(lbl); cli_puts("="); cli_putfloat(*fp, 6); }
             else {
@@ -1148,86 +1148,29 @@ if (cli_ieq(verb, "AV")) {
             return;
         }
     }
-    {
-        /* ACQ/DPLL/LOCK PID: verbs AQP/AQI/AQD/AQL, DPP/DPI/DPD/DPL, LKP/LKI/LKD/LKL */
-        PidParams_t *pid = NULL; const char *which = NULL;
-        if      (cli_ieq(verb,"AQP")||cli_ieq(verb,"AQI")||cli_ieq(verb,"AQD")||cli_ieq(verb,"AQL")) { pid=&g_ltic.acq;  which="ACQ";  }
-        else if (cli_ieq(verb,"DPP")||cli_ieq(verb,"DPI")||cli_ieq(verb,"DPD")||cli_ieq(verb,"DPL")) { pid=&g_ltic.dpll; which="DPLL"; }
-        else if (cli_ieq(verb,"LKP")||cli_ieq(verb,"LKI")||cli_ieq(verb,"LKD")||cli_ieq(verb,"LKL")) { pid=&g_ltic.lock; which="LOCK"; }
-        if (pid) {
-            char k = verb[2]; if (k>='a'&&k<='z') k-=32;   /* P/I/D/L, case-insensitive */
-            double *tgt; const char *kn; double rlo, rhi;
-            if      (k=='P') { tgt=&pid->Kp;      kn="Kp"; rlo=0; rhi=100000.0; }
-            else if (k=='I') { tgt=&pid->Ki;      kn="Ki"; rlo=0; rhi=100000.0; }
-            else if (k=='D') { tgt=&pid->Kd;      kn="Kd"; rlo=0; rhi=100000.0; }
-            else             { tgt=&pid->I_LIMIT; kn="IL"; rlo=0; rhi=100000.0; }
-            /* AQI and AQD ARE NOT READ BY ANYTHING (TODO item 22). The ACQ
-             * branch of ltic_three_stage() uses pid->Kp and nothing else; the
-             * centring pull is g_ltic_acq_centre_gain, set by ACG, a separate
-             * global with its own units. acq.I_LIMIT IS live — it is the step
-             * limiter — so the inert pair is exactly Ki and Kd.
-             *
-             * They are still accepted and stored rather than refused: the
-             * tuner sends all four verbs as one group when Apply is pressed,
-             * and a rejection there would look like a fault in the tuner. But
-             * turning a knob that does nothing, in silence, is worse than
-             * either, so every read and every write says so. Removing the
-             * fields outright means touching the settings block, which is
-             * item 21's job and wants SETTINGS_VER. */
-            const bool inert = (pid == &g_ltic.acq) && (k == 'I' || k == 'D');
-            if (arg == NULL) { cli_puts(which); cli_puts(" "); cli_puts(kn); cli_puts("="); cli_putfloat((float)*tgt, 6); }
-            else {
-                double v = atof(arg);
-                if (v >= rlo && v <= rhi) { *tgt = v; cli_puts(which); cli_puts(" "); cli_puts(kn); cli_puts("="); cli_putfloat((float)v, 6); }
-                else { cli_puts(verb); cli_putln(": out of range"); }
-            }
-            if (inert) {
-                cli_putln("");
-                cli_putln("  note: ACQ reads only Kp. This value is stored and printed but");
-                cli_putln("        nothing uses it — the ACQ centring pull is 'ACG'.");
-            }
-            return;
-        }
-    }
-    /* ---- LIV [val] — LOCK update interval [s] ---- */
-    if (cli_ieq(verb, "LIV")) {
-        if (arg == NULL) { cli_puts("lock_interval_s="); cli_putint(g_ltic.lock_interval_s); }
-        else {
-            long v = atol(arg);
-            if (v >= 1 && v <= 600) { g_ltic.lock_interval_s = (uint16_t)v; cli_puts("lock_interval_s="); cli_putint((int)v); }
-            else cli_reject("LIV: 1..600 s (LOCK correction interval)");
-        }
-        if (arg != NULL) cli_manual_save("ES LTIC");
-        return;
-    }
     /* ---- LPOL [-1/0/1] — PWM→phase polarity (0=not set, loop holds) ---- */
     if (cli_ieq(verb, "LRN")) {
         if (arg == NULL) {
-            cli_puts("learn="); cli_puts(g_lrn_enable ? "1 (on)" : "0 (off)");
-            cli_puts("  drift="); cli_putfloat(g_lrn_drift, 1);
-            cli_puts(" LSB  damp="); cli_putfloat(g_lrn_damp, 3);
-            cli_puts("  slope="); cli_putfloat(g_lrn_slope_ns_s, 3);
-            cli_puts(" ns/s  osc="); cli_putint(g_lrn_osc_period);
-            cli_puts("s/"); cli_putfloat(g_lrn_osc_amp_ns, 1); cli_putln("ns");
-        } else if (arg[0] == 'R' || arg[0] == 'r') {
-            g_lrn_drift = 0.0f; g_lrn_damp = 1.0f;
-            cli_putln("LRN: learned drift/damping reset to theory");
-            cli_manual_save("ES FLAGS");
+            cli_puts("range_ns=");
+            cli_putfloat(g_ltic_cal.range_ns, 6);
+            cli_putln("");
         } else {
-            int v = atoi(arg);
-            if (arg[0] >= '0' && arg[0] <= '9' && v != 0 && v != 1) {
-                /* numeric but not a toggle: the detector range in ns
-                 * (the float table used to claim this verb first, which
-                 * made the 0|1|R form above unreachable). */
+            double v = atof(arg);
+            if (v > 0.0 && v <= 1.0e9) {
                 if (xSemaphoreTake(xCtrlMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
                     g_ltic_cal.range_ns = (float)v;
                     xSemaphoreGive(xCtrlMutex);
-                    cli_puts("range_ns="); cli_putfloat((float)v, 6); cli_putln("");
-                    cli_manual_save("ES LTIC");
-                } else cli_putln("LRN: busy");
-            } else if (v == 0 || v == 1) { g_lrn_enable = (v != 0); cli_puts("learn="); cli_putint(v); cli_putln("");
-                                    cli_manual_save("ES FLAGS"); }
-            else cli_reject("LRN: 0 (off), 1 (on), R (reset), or a number = detector range ns");
+                    cli_puts("range_ns=");
+                    cli_putfloat((float)v, 6);
+                    cli_putln("");
+                    if (!hw_cal_save())
+                        cli_putln("LRN: range changed in RAM but hardware-calibration save failed");
+                } else {
+                    cli_putln("LRN: busy");
+                }
+            } else {
+                cli_reject("LRN: detector range in ns, >0");
+            }
         }
         return;
     }
@@ -1237,7 +1180,7 @@ if (cli_ieq(verb, "AV")) {
         } else {
             int v = atoi(arg);
             if (v == 0 || v == 1) { g_warmup_enable = (v != 0); cli_puts("warmup="); cli_putint(v); cli_putln("");
-                                    cli_autosaved(SET_FLAGS, "FLAGS: WU/SPL/SAW/LRN/SV/BL"); }
+                                    cli_autosaved(SET_FLAGS, "FLAGS: WU/SPL/SAW/SV/BL"); }
             else cli_putln("WU: 0 (skip warmup) or 1 (warm up on boot)");
         }
         return;
@@ -1250,7 +1193,7 @@ if (cli_ieq(verb, "AV")) {
         } else {
             int v = atoi(arg);
             if (v == 0 || v == 1) { g_splash_enable = (v != 0); cli_puts("splash="); cli_putint(v); cli_putln("");
-                                    cli_autosaved(SET_FLAGS, "FLAGS: WU/SPL/SAW/LRN/SV/BL"); }
+                                    cli_autosaved(SET_FLAGS, "FLAGS: WU/SPL/SAW/SV/BL"); }
             else cli_putln("SPL: 0 (static title only) or 1 (boot animation)");
         }
         return;
@@ -1621,71 +1564,17 @@ if (cli_ieq(verb, "AV")) {
         return;
     }
 
-    /* ---- LCV [volts] — ACQ centring target (0=use range middle) ---- */
-    if (cli_ieq(verb, "LCV")) {
-        if (arg == NULL) { cli_puts("centre_v="); cli_putfloat(g_ltic.centre_v, 3); }
-        else {
-            double v = atof(arg);
-            if (v >= 0.0 && v <= 3.3) { g_ltic.centre_v = (float)v; cli_puts("centre_v="); cli_putfloat((float)v, 3); }
-            else cli_reject("LCV: 0..3.3 V (0=auto)");
-        }
-        if (arg != NULL) cli_manual_save("ES LTIC");
-        return;
-    }
-    /* ---- LL — list all LTIC parameters + current state ---- */
+    /* ---- LL — list shared LTIC detector calibration ---- */
     if (cli_ieq(verb, "LL")) {
-        cli_putln("LTIC (algo 10) parameters:");
+        cli_putln("LTIC detector:");
         cli_puts("  cal: LNV="); cli_putfloat(g_ltic_cal.ns_per_volt, 4);
         cli_puts(" LZO=");       cli_putfloat(g_ltic_cal.zero_offset, 4);
         cli_puts(" LRN=");       cli_putfloat(g_ltic_cal.range_ns, 2);
         cli_putln(g_ltic_cal.ns_per_volt == 0.0f ? "  (UNCALIBRATED)" : "");
-        cli_puts("  ACQ:  Kp="); cli_putfloat((float)g_ltic.acq.Kp, 4);
-        cli_puts(" Ki=");        cli_putfloat((float)g_ltic.acq.Ki, 4);
-        cli_puts(" Kd=");        cli_putfloat((float)g_ltic.acq.Kd, 4);
-        cli_puts(" IL=");        cli_putfloat((float)g_ltic.acq.I_LIMIT, 1);
-        cli_putln("");
-        /* Say it here too: LL is where someone reads the tuning before
-         * changing it, and two of these four numbers steer nothing. */
-        cli_putln("        (ACQ uses Kp and IL only; Ki/Kd are inert — see ACG)");
-        cli_puts("  DPLL: Kp="); cli_putfloat((float)g_ltic.dpll.Kp, 4);
-        cli_puts(" Ki=");        cli_putfloat((float)g_ltic.dpll.Ki, 4);
-        cli_puts(" Kd=");        cli_putfloat((float)g_ltic.dpll.Kd, 4);
-        cli_puts(" IL=");        cli_putfloat((float)g_ltic.dpll.I_LIMIT, 1);
-        cli_putln("");
-        cli_puts("  LOCK: Kp="); cli_putfloat((float)g_ltic.lock.Kp, 4);
-        cli_puts(" Ki=");        cli_putfloat((float)g_ltic.lock.Ki, 4);
-        cli_puts(" Kd=");        cli_putfloat((float)g_ltic.lock.Kd, 4);
-        cli_puts(" IL=");        cli_putfloat((float)g_ltic.lock.I_LIMIT, 1);
-        cli_putln("");
-        cli_puts("  LAT=");      cli_putfloat(g_ltic.acq_threshold_ns, 2);
-        cli_puts(" LDT=");       cli_putfloat(g_ltic.dpll_lock_thresh, 12);
-        cli_puts(" LIV=");       cli_putint(g_ltic.lock_interval_s);
-        cli_putln("");
         cli_puts("  LPOL=");     cli_putint(g_ltic_cal.polarity);
-        cli_puts(g_ltic_cal.polarity == 0 ? " (not set - loop holds)" : "");
-        cli_puts("  LCV=");      cli_putfloat(g_ltic.centre_v, 3);
-        cli_putln(g_ltic.centre_v == 0.0f ? " (auto=range mid)" : "");
-        /* THIS STATE BELONGS TO ALGORITHM 10 AND TO NOTHING ELSE. It is
-         * persisted, so under any other algorithm LL was reporting where the
-         * three-stage loop stopped the last time it ran — possibly in a
-         * previous session, since the value is recalled from flash. Printed
-         * without that qualification beside the live LTIC parameters, it read
-         * as the current state of whatever loop is running now.
-         *
-         * The ternary was the second half of the fault: every value that was
-         * neither ACQ nor DPLL printed as LOCK, so a byte that had never been
-         * written, or had been recalled from an older settings layout, claimed
-         * the most reassuring of the three states rather than the least. */
-        if (gCtrl.active_algo == 10) {
-            const char *sn = (g_ltic.state == LTIC_ACQ)  ? "ACQ"  :
-                             (g_ltic.state == LTIC_DPLL) ? "DPLL" :
-                             (g_ltic.state == LTIC_LOCK) ? "LOCK" : "?";
-            cli_puts("  state="); cli_puts(sn);
-            cli_putln("  (3-stage phase loop: ACQ->DPLL->LOCK)");
-        } else {
-            cli_puts("  state=- (algo ");  cli_putint(gCtrl.active_algo);
-            cli_putln(" running; the 3-stage state is algo 10's)");
-        }
+        cli_puts(" acquire_band=");
+        cli_putfloat(ltic_acquisition_threshold_ns(), 2);
+        cli_putln("ns");
         return;
     }
 
@@ -1797,7 +1686,7 @@ if (cli_ieq(verb, "AV")) {
                 g_svin_enabled = (v == 1);
                 cli_puts("Survey-in: ");
                 cli_putln(g_svin_enabled ? "ENABLED (next boot)" : "DISABLED (next boot)");
-                cli_autosaved(SET_FLAGS, "FLAGS: WU/SPL/SAW/LRN/SV/BL");
+                cli_autosaved(SET_FLAGS, "FLAGS: WU/SPL/SAW/SV/BL");
                 cli_putln("(ES to save; reboot to apply)");
             } else {
                 cli_putln("SV: use 0 (off) or 1 (on)");
@@ -1956,7 +1845,7 @@ if (cli_ieq(verb, "AV")) {
         }
 
         /* Windows are counted in corrections, not seconds, because the rate
-         * depends on the algorithm and on LIV. Print what they currently mean in
+         * depends on the active algorithm. Print what they currently mean in
          * wall-clock time so the reader does not have to work it out. */
         if (h.secs_per_corr > 0.0) {
             double w100k = 100000.0 * h.secs_per_corr / 3600.0;
@@ -2484,64 +2373,7 @@ if (cli_ieq(verb, "MF")) {                 /* where the limits come from */
         }
         return;
     }
-    /* ---- ACG <gain> [cap] — ACQ centring drive (algo 10) ---- */
-    if (cli_ieq(verb, "ACG")) {
-        if (arg == NULL) {
-            cli_puts("ACG gain="); cli_putfloat(g_ltic_acq_centre_gain, 0);
-            cli_puts(" LSB/V  cap="); cli_putfloat(g_ltic_acq_centre_cap, 0);
-            cli_putln(" LSB");
-        } else {
-            float g = (float)atof(arg);
-            char *sp = strchr(arg, ' ');
-            if (g >= 50.0f && g <= 20000.0f) {
-                g_ltic_acq_centre_gain = g;
-                if (sp != NULL) {
-                    float cp = (float)atof(sp + 1);
-                    if (cp >= 5.0f && cp <= 1000.0f) g_ltic_acq_centre_cap = cp;
-                    else { cli_reject("ACG: cap 5..1000 LSB"); return; }
-                }
-                cli_puts("ACG gain="); cli_putfloat(g_ltic_acq_centre_gain, 0);
-                cli_puts(" cap="); cli_putfloat(g_ltic_acq_centre_cap, 0);
-                cli_putln("  (higher = faster centring, risk of wrap)");
-            } else {
-                cli_reject("ACG: gain 50..20000 LSB/V [cap 5..1000 LSB]");
-            }
-        }
-        if (arg != NULL) cli_manual_save("ES LTIC");
-        return;
-    }
 
-    if (cli_ieq(verb, "FA") || cli_ieq(verb, "FAD") || cli_ieq(verb, "FAL")) {
-        /* Frequency-averaging window for the LTIC damping term, per state. A
-         * measured ~220 s limit cycle (Dan Wiering's Rb reference, algo 10)
-         * traces to the group delay of the long avg100 landing near quadrature;
-         * a shorter window is the candidate fix. Split by state so it can be
-         * tried in acquisition (FAD) or steady state (FAL) independently — the
-         * way to find which one the cycle lives in. FA sets both at once. 100 is
-         * the historical value in each and changes nothing. Only the LTIC
-         * frequency term is affected; escape detection, self-learning, the
-         * state machine and the phase PI all stay on avg100. */
-        bool set_dpll = cli_ieq(verb, "FA") || cli_ieq(verb, "FAD");
-        bool set_lock = cli_ieq(verb, "FA") || cli_ieq(verb, "FAL");
-        if (arg == NULL) {
-            cli_puts("FA windows: DPLL="); cli_putint((int)g_freq_damp_win_dpll);
-            cli_puts("s LOCK=");           cli_putint((int)g_freq_damp_win_lock);
-            cli_putln("s  (FA/FAD/FAL n; n=10/100/1000; 100=default)");
-        } else {
-            int v = atoi(arg);
-            if (v == 10 || v == 100 || v == 1000) {
-                if (set_dpll) g_freq_damp_win_dpll = (uint16_t)v;
-                if (set_lock) g_freq_damp_win_lock = (uint16_t)v;
-                cli_puts(set_dpll && set_lock ? "FA (both) = "
-                       : set_dpll             ? "FAD (DPLL) = " : "FAL (LOCK) = ");
-                cli_putint(v); cli_putln(" s");
-                cli_manual_save("ES LTIC");
-            } else {
-                cli_reject("FA: 10, 100 or 1000 (no arg = status)");
-            }
-        }
-        return;
-    }
     if (cli_ieq(verb, "SAW")) {
         /* sawtooth (qErr) correction on/off + status. Subtracts the receiver
          * quantization error (UBX-TIM-TP) from the TIC phase. */

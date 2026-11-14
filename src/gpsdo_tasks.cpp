@@ -42,12 +42,9 @@
  * of the persisted settings block and the CLI prints and sets them
  * unconditionally, so with the detector compiled out gpsdo_settings_store.cpp and
  * gpsdo_cli.cpp still reference them and the LINK fails:
- *   undefined reference to `g_freq_damp_win_dpll'
  * from snapshot_full(), settings_recall(), settings_save_partial() and
  * dispatch(). Four bytes of RAM against a firmware that cannot be built
  * without a phase detector is not a trade worth making. */
-uint16_t      g_freq_damp_win_dpll = 100; /* FAD: DPLL damping average window */
-uint16_t      g_freq_damp_win_lock = 100; /* FAL: LOCK damping average window */
 
 /* ---- LTIC globals (Lars TIC) ------------------------------------------ */
 #ifdef GPSDO_LTIC
@@ -1534,20 +1531,18 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
     p=sa(buf,p,"V");
     if (c->holdover_mode) p=sa(buf,p," [HOLDOVER]");
     else { p=sa(buf,p," "); p=sa(buf,p,c->trendstr); }
-    /* live self-learning telemetry: always shown when LRN is on, so the user
-     * can see it is active even before it has gathered enough to act on */
-    if (g_lrn_enable) {
+    /* Extra algorithm telemetry for the surviving LTIC-based loops. */
+    if (c->active_algo >= 11 && c->active_algo <= 13) {
         /* algorithm number + short name, so the log says which loop is learning */
         const char *algo_name = "?";
         switch (c->active_algo) {
             case 0:  algo_name = "primitive";   break;
-            case 10: algo_name = "LTIC-3stage"; break;
-            case 11: algo_name = "LTIC-Lars";   break;
+case 11: algo_name = "LTIC-Lars";   break;
             case 12: algo_name = "multi-level"; break;
             case 13: algo_name = "kalman";      break;
             default: break;
         }
-        p=sa(buf,p,"\r\nLearn: algo="); p=si(buf,p,c->active_algo);
+        p=sa(buf,p,"\r\nAlgo: "); p=si(buf,p,c->active_algo);
         p=sa(buf,p," ("); p=sa(buf,p,algo_name); p=sa(buf,p,")");
 
         if (c->active_algo == 11) {
@@ -1604,17 +1599,12 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
             if (k.holdover_s) { p=sa(buf,p," HOLD="); p=si(buf,p,(int)k.holdover_s);
                                 p=sa(buf,p,"s"); }
             p=sa(buf,p," locked="); p=sa(buf,p,kf_locked() ? "yes" : "no");
-        } else if (c->active_algo == 10) {
-            /* Algo 10 (LTIC three-stage) is a state machine, not an LRN loop. */
-            static const char *ltic_st[] = { "ACQ", "DPLL", "LOCK" };
-            uint8_t st = g_ltic.state;
-            p=sa(buf,p," state="); p=sa(buf,p,(st <= 2) ? ltic_st[st] : "?");
         }
         /* qErr is reported beside Vphase below, using the value latched on
          * this LTIC read cycle rather than whatever TIM-TP frame is latest
          * when the human report happens to be printed. */
     } else {
-        p=sa(buf,p,"\r\nLearn: off");
+        p=sa(buf,p,"\r\nAlgo: 0 (primitive)");
     }
     buf[p++]='\r'; buf[p++]='\n';
 
@@ -1792,7 +1782,7 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
  *                  UTC:12:32:45 Thu  │  Sat: 9 HDOP:0.90
  *                  11/06/2026        │  Lat: 52.123456
  *                  Up 000d 02:15:33  │  Lon: 23.123456
- *                  Algo:5  hit       │  Alt: 175m
+ *                  Algo:11 LOCK      │  Alt: 175m
  *                  PWM:44653 V:1.97  │  OX:12.05V 250mA
  *                (480 panel only: the Alt cell is split and its right half
  *                 carries qErr, so the fix data sits together; Vcc — the 5 V
@@ -2571,9 +2561,9 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
   static bool tft_loop_locked(const FreqSnap_t *f, const CtrlData_t *c)
   {
       bool locked = false;
-      if (c->active_algo == 10 || c->active_algo == 11 ||
-          c->active_algo == 12) {
-          /* All three loops publish an authoritative live state and use the
+      if (c->active_algo == 11 || c->active_algo == 12 ||
+          c->active_algo == 13) {
+          /* All three surviving LTIC-based loops publish an authoritative live state and use the
            * same trend vocabulary, so green comes ONLY from the trend — no
            * long-average fallback.
            *
@@ -3062,9 +3052,9 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
        * the cell is 148. */
       tft_val(9, TFT_COL_R, TFT_GRID_Y+3*TFT_ROW_H, TFT_S(70), TFT_COL_VALUE, s);
   #ifdef GPSDO_LTIC
-      /* Guarded like the row it came from: qErr only ever shows under algo 10,
-       * which is the LTIC algorithm, so without that hardware these two fields
-       * would repaint an empty slot once a second forever. */
+      /* LTIC timing telemetry is only meaningful when the detector hardware
+       * is present. qErr is the paired TIM-TP correction used by the surviving
+       * LTIC-based algorithms 11, 12 and 13. */
       {
           bool saw = g_qerr_enable;   /* what dph has had removed, whatever the algo */
           if (saw && g_qerr_valid) {
@@ -3087,31 +3077,30 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
       }
   #endif
 #else
-      /* qErr joins the Alt row, grouped with the fix data it belongs to — the
-       * receiver's own report on its 1PPS sits beside the position it came
-       * with, and the row below is then free for the two supply rails.
-       * This is the arrangement the 480 uses; the small panel now matches it.
+      /* qErr shares the Alt row with the fix data it belongs to: the receiver's
+       * report for its 1PPS sits beside the position from the same solution, leaving
+       * the row below free for the two supply rails. This also keeps the small-panel
+       * layout consistent with the 480 display.
        *
-       * The arithmetic, at the 8 px per character this font gives:
-       *     "Alt:175m"     8 ch = 64 px   168..232   (pad 64)
-       *     "qE:+12.3ns"  10 ch = 80 px   232..316   (pad 84, right-anchored)
-       * 64 + 84 = 148 = the width the field had as one cell, so the two
-       * background fills tile it exactly and neither erases the other's tail.
+       * At 8 px per character:
+       *     "Alt:175m"     8 ch = 64 px   168..232
+       *     "qE:+12.3ns"  10 ch = 80 px   232..316
        *
-       * TWO ABBREVIATIONS PAID FOR THE MOVE, both forced by 20 px:
-       *   - Alt gives up the space after its colon (as Vdd does below);
-       *   - the label is "qE:" not "qErr:".
-       * With "Alt: 175m" and "qErr:" the row wants 168 px and the cell is 148.
-       * Dropping only the spaces gets to 160, still 12 over — the label is the
-       * only remaining 16 px. The value keeps its sign and its decimal, which
-       * is the part that carries information. */
+       * The field is 148 px wide, so the two background fills tile it exactly without
+       * erasing each other's tail.
+       *
+       * The compact labels are required by the available width:
+       *   - Alt omits the space after ':';
+       *   - qErr is shortened to "qE:".
+       *
+       * The value keeps its sign and decimal precision, which carry the useful
+       * information. */
       snprintf(s,sizeof(s), g->pos_valid ? "Alt:%dm" : "Alt:---",
                (int)(g->alt + g_altitude_offset));
       tft_val(9, TFT_COL_R, TFT_GRID_Y+3*TFT_ROW_H, TFT_S(64), TFT_COL_VALUE, s);
   #ifdef GPSDO_LTIC
-      {   /* Guarded like the row it came from: qErr only ever shows under the
-           * LTIC algorithms, so without that hardware this would repaint an
-           * empty slot once a second forever. */
+      {   /* Guarded like the row it came from: qErr is shown only under the
+           * conditions where the corresponding timing data is valid. */
           bool saw = g_qerr_enable;   /* what dph has had removed, whatever the algo */
           if (saw && g_qerr_valid) {
               /* Fixed-width magnitude and an always-present sign, so the digits

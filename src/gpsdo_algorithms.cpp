@@ -17,6 +17,7 @@
 #include "gpsdo_state.h"
 #include "gpsdo_dac.h"
 #include "gpsdo_timing.h"
+#include "gpsdo_ltic.h"
 #include "gpsdo_flash_ring.h"
 #include "gpsdo_hw_cal.h"
 #include <string.h>
@@ -136,116 +137,14 @@ static double fine_base(uint16_t pwm)
  *
  * Persistence: learned drift term and damping factor are saved by ES and
  * recalled at boot; LRN 0 freezes learning, LRN R resets to theory. */
-bool     g_lrn_enable   = true;          /* LRN 0/1 (EEPROM byte 222)        */
-float    g_lrn_drift    = 0.0f;          /* learned feed-forward, PWM LSB     */
-float    g_lrn_damp     = 1.0f;          /* damping multiplier, 0.5..1.5      */
-
-#define LRN_TICK        30               /* seconds between learner updates    */
-#define LRN_DRIFT_MAX   400.0f           /* |feed-forward| clamp, LSB          */
-/* LRN_DAMP_LO / LRN_DAMP_HI live in gpsdo_algorithms.h (shared with
- * live_store for clamping restored values). The floor was raised 0.30 → 0.45
- * when a too-hard floor was found to starve the loop of correction authority
- * on a wide HC74 detector (phase ran 11→−425 ns in 51 s at damp 0.30 and
- * dropped LOCK→DPLL→ACQ). 0.45 still damps a limit cycle but keeps enough gain
- * to track a real OCXO drift. */
 
 /* Live telemetry (printed by the report task when learning is active). */
-float    g_lrn_slope_ns_s = 0.0f;        /* observed mean phase slope, ns/s    */
-uint16_t g_lrn_osc_period = 0;           /* observed limit-cycle period, s     */
-float    g_lrn_osc_amp_ns = 0.0f;        /* observed limit-cycle amplitude, ns */
 
 /* Feed one locked-loop phase sample (ns) to the learners. dt = seconds since
  * the previous call. Returns the drift feed-forward to add to PWM (already
  * damped and clamped). Safe to call every PPS; internally rate-limited. */
-static float lrn_update_ef(double e_freq, double phase_ns, double dt, bool locked)
-{
-    static double ef_win = 0.0;    static double win_t = 0.0;
-    static double last_cross_t = 0.0, run_t = 0.0;
-    static double last_ext = 0.0;  static int8_t  last_sign = 0;
-    static bool   armed = false;
-    static uint8_t ff_boot = 0;    /* fast feed-forward windows after (re)lock */
 
-    if (!g_lrn_enable || !locked) { armed = false; return g_lrn_drift; }
 
-    run_t += dt;
-    /* ---- (1) drift feed-forward: slow integral of the FREQUENCY error ----
-     * The feed-forward exists to cancel the OCXO's systematic drift so the
-     * main loop's integrator does not have to chase it. We accumulate e_freq
-     * over LRN_TICK windows and nudge the feed-forward to drive that mean
-     * toward zero. Because e_freq already reflects the feed-forward we are
-     * applying, this is inherently closed-loop: once the drift is absorbed
-     * the mean e_freq is ~0 and the feed-forward stops moving. A deadband
-     * (0.2 mHz) and a small per-tick step prevent wind-up and hunting. */
-    ef_win += e_freq; win_t += dt;
-    /* Feed-forward window and step: normally slow (30 s, 25 % of residual) to
-     * stay quiet in steady state. But right after lock the drift is unknown
-     * and the phase can run away before a 30 s window even closes — on air the
-     * phase reached −425 ns (past the ACQ threshold) in 51 s while the learner
-     * was still gathering its first window, so lock was lost before the
-     * feed-forward ever moved. BOOTSTRAP: for the first few windows after lock,
-     * use a short 8 s window and take a larger 60 % step, so the drift is
-     * absorbed within ~10–20 s; then relax to the slow, quiet regime. */
-    double tick = (ff_boot > 0) ? 8.0  : (double)LRN_TICK;
-    double gain = (ff_boot > 0) ? 0.60 : 0.25;
-    if (win_t >= tick) {
-        double mean_ef = ef_win / win_t;          /* Hz, residual after ff  */
-        g_lrn_slope_ns_s = (float)(mean_ef * 1.0e9 / (double)BASE_FREQ); /* ns/s */
-        if (fabs(mean_ef) > 2.0e-4) {             /* 0.2 mHz deadband       */
-            double lsbhz = (hw_cal_k_valid()) ? hw_cal_lsb_per_hz() : 3000.0;
-            /* u = -(…): positive e_freq (freq high) must LOWER pwm, so the
-             * feed-forward carries -e_freq. Move a fraction of the residual. */
-            double corr = -mean_ef * lsbhz;
-            g_lrn_drift += (float)(gain * corr);
-            if (g_lrn_drift >  LRN_DRIFT_MAX) g_lrn_drift =  LRN_DRIFT_MAX;
-            if (g_lrn_drift < -LRN_DRIFT_MAX) g_lrn_drift = -LRN_DRIFT_MAX;
-        }
-        if (ff_boot > 0) ff_boot--;
-        ef_win = 0.0; win_t = 0.0;
-    }
-
-    /* ---- (2) damping adaption from the phase limit cycle ----
-     * Amplitude threshold is SCALED to the detector range: a fixed 5 ns limit
-     * treats a wide-detector HC74 (~1650 ns span, ADC-noise floor ~50 ns) as a
-     * perpetual oscillator and floors damping at LRN_DAMP_LO forever — exactly
-     * what was seen on air (damp stuck at 0.5, drift hunting). Threshold =
-     * 3 % of the measured range (clamped 5..150 ns) is the ADC + qErr noise
-     * floor on a wide detector and a real oscillation on a narrow one. */
-    float amp_thr = (g_ltic_cal.range_ns > 1.0f) ? 0.03f * g_ltic_cal.range_ns : 5.0f;
-    if (amp_thr < 5.0f)   amp_thr = 5.0f;
-    if (amp_thr > 150.0f) amp_thr = 150.0f;
-    if (armed) {
-        int8_t sgn = (phase_ns > amp_thr * 0.2) ? 1 : (phase_ns < -amp_thr * 0.2) ? -1 : 0;
-        if (sgn != 0 && last_sign != 0 && sgn != last_sign) {
-            double period = run_t - last_cross_t;
-            if (period > 4.0) {
-                g_lrn_osc_period = (uint16_t)(2.0 * period);
-                g_lrn_osc_amp_ns = (float)fabs(last_ext);
-                float amp = fabs(last_ext);
-                if (amp > amp_thr) {
-                    /* overshoot grows → damp more. Step grows with how far
-                     * over the noise floor the cycle swings, but is capped so a
-                     * single noisy crossing cannot collapse damping. */
-                    float step = 0.01f + 0.0005f * (amp - amp_thr);
-                    if (step > 0.10f) step = 0.10f;
-                    g_lrn_damp -= step;
-                } else {
-                    /* cycle is inside the noise floor → relax damping back up
-                     * toward unity, gently, so a quiet loop isn't over-damped. */
-                    g_lrn_damp += 0.01f;
-                }
-                if (g_lrn_damp < LRN_DAMP_LO) g_lrn_damp = LRN_DAMP_LO;
-                if (g_lrn_damp > LRN_DAMP_HI) g_lrn_damp = LRN_DAMP_HI;
-                last_cross_t = run_t; last_ext = 0.0;
-            }
-        }
-        if (fabs(phase_ns) > fabs(last_ext)) last_ext = phase_ns;
-        if (sgn != 0) last_sign = sgn;
-    } else {
-        armed = true; last_cross_t = run_t; last_ext = 0.0; last_sign = 0;
-        ff_boot = 3;    /* three fast 8 s windows to absorb drift after lock */
-    }
-    return g_lrn_drift;
-}
 
 /* Write trendstr — caller already holds xCtrlMutex */
 static void set_trend(const char *s)
@@ -253,25 +152,6 @@ static void set_trend(const char *s)
     strncpy(gCtrl.trendstr, s, 4);
     gCtrl.trendstr[4] = '\0';
 }
-
-/* Algorithm 10 (LTIC three-stage PLL) defaults.
- * Hardware detector calibration is owned by gpsdo_hw_cal.*; this structure
- * contains only Algo10 controller/tuning state. */
-/* Algorithm 10 ACQ centring drive, tunable live with `ACG <gain> [cap]`. */
-float g_ltic_acq_centre_gain = 2500.0f;
-float g_ltic_acq_centre_cap  = 150.0f;
-
-LticParams_t g_ltic = {
-    /* acq   */ { 1.20, 0.02, 0.0, 8000.0 },   /* coarse, frequency-led  */
-    /* dpll  */ { 0.40, 0.02, 2.0, 5000.0 },   /* wide-band, fast settle */
-    /* lock  */ { 0.05, 0.001, 0.0, 2000.0 },  /* narrow-band, slow      */
-    /* acq_threshold_ns */ 100.0f,
-    /* dpll_lock_thresh */ 5.0e-10f,
-    /* lock_interval_s  */ 300u,
-    /* state   */ LTIC_ACQ,
-    /* submode */ 0u,
-    /* centre_v*/ 0.0f,       /* 0 = use detected range middle */
-};
 
 /* Algorithm 11 (LTIC-Lars) parameters. gain 0 = auto from CT calibration; a
  * non-zero gain set with LG overrides the auto value with a manual scale. */
@@ -295,54 +175,12 @@ float g_lars_phase_filt = 0.0f;
 bool  g_lars_locked     = false;
 bool  g_lars_gain_auto  = true;
 
-/* ======================================================================
- * ALGORITHM 10 — LTIC three-stage PLL (ACQ → DPLL → LOCK)
- *
- * Disciplines the OCXO using the hardware TIC phase voltage (PA1), which
- * resolves phase far finer than the TIM2 cycle counter. A hybrid design:
- * the COARSE stages lean on the TIM2 frequency error (robust, no wrap), and
- * the fine stages lean on the LTIC phase (high resolution). State machine:
- *
- *   ACQ   frequency-led pull-in (TIM2). Get the OCXO close to 10 MHz so the
- *         phase ramps slowly and the detector can be caught. picDIV is armed
- *         on entry. Exit when |phase| is inside acq_threshold_ns for a few
- *         cycles.
- *   DPLL  both terms: Kp·e_freq (TIM2, fast) + phase PI (LTIC). Centre the
- *         phase quickly. Exit to LOCK when |phase| is small AND drift is low.
- *   LOCK  phase-led (LTIC), slow updates every lock_interval_s, narrow band.
- *         Exit back to DPLL if |phase| exceeds a hysteresis band persistently.
- *
- * Phase is taken from g_ltic_voltage. If calibrated (ns_per_volt != 0) the
- * loop works in nanoseconds against zero_offset; if not, it falls back to a
- * volts-based error around mid-rail and a nominal scale (a warning is printed
- * once). State persists in g_ltic.state so a warm reboot (RB) resumes where it
- * left off instead of restarting cold from ACQ.
- *
- * This is our own design; it borrows the staged structure and the bumpless
- * idea from the time-nuts discussion but works in calibrated units with the
- * project's existing snapshot/clamp/trend helpers.
- * ====================================================================== */
 /* ---- ALGORITHM RESTART ----------------------------------------------------
  *
- * Every loop keeps private state across calls — integrators, filter memories,
- * hold-off counters, "have I warned about this yet" flags, the picDIV arming
- * bookkeeping. None of it was ever cleared when the operator changed algorithm,
- * so switching away and back resumed mid-flight with numbers from whenever the
- * loop last ran. Reported from the bench: 11 (locked) -> 12 sat at zero
- * corrections; algorithm 12 had been left with s_mla_returning set, and that
- * flag suppresses BOTH the limit path and the scheduled one, for the 300
- * algorithm-12 seconds its timeout needs to expire — which only tick while
- * algorithm 12 is the one running.
- *
- * That is the loud case. The quiet ones are worse: algorithm 10's `integ` is an
- * absolute PWM target, so re-entering it applies a control voltage chosen for
- * conditions an hour old, and `prev_state` still holding LOCK means the entry
- * transition never fires and the picDIV is never armed.
- *
- * The dispatcher notices the change and every loop clears its own state on the
- * next call. Each does it itself because only it knows what its statics mean —
- * a central reset would have to reach into three functions' locals and would
- * rot the first time one of them gained a variable. */
+ * The dispatcher notices an algorithm change and each stateful loop clears its
+ * own private state on the next call. The restart flag is shared by all
+ * surviving stateful algorithms.
+ */
 static bool s_algo_restart = false;
 
 /* True exactly once per restart, to the first loop that asks. */
@@ -355,1063 +193,10 @@ static bool algo_take_restart(void)
 
 #ifdef GPSDO_LTIC
 
-/* Damping-term frequency error, windowed per the FA command. Reads the average
- * the caller passes in (10/100/1000), falling back to the smooth default
- * (e_freq, i.e. avg100) whenever the requested window is not full yet. With the
- * default 100 it returns bit-for-bit e_freq: the whole point is that a window of
- * 100 changes nothing.
- *
- * Called once per state — DPLL and LOCK pass their own windows (FAD / FAL) — so
- * the frequency term can be damped differently in acquisition and steady state.
- * Escape detection, self-learning, the state machine and the phase PI all keep
- * the smooth avg100 via e_freq, where a noisier average would cost more than it
- * gains. */
-static double damp_e_freq(const FreqSnapshot_t *s, double e_freq_default,
-                          uint16_t win)
-{
-    switch (win) {
-        case 10:   return s->have10   ? (s->avg10   - (double)BASE_FREQ) : e_freq_default;
-        case 1000: return s->have1000 ? (s->avg1000 - (double)BASE_FREQ) : e_freq_default;
-        case 100:
-        default:   return e_freq_default;   /* identical to the historical path */
-    }
-}
-
-/* ---- LTIC auto-tuning ----------------------------------------------------
- * Derive every loop coefficient from the two MEASURED hardware constants:
- *   K   (Hz per PWM LSB, from CT — from the shared CT plant calibration)
- *   nsv (ns per volt) and range_ns (from LC)
- * so no per-board hand tuning (AQP/DPP/...) is ever required. Called after a
- * successful LC and on entry to algorithm 10. Design rules:
- *   freq loop : cancel ~50-60%% of Δf per step  → Kp = 0.5·(1/K)
- *   phase loop: pull phase to zero with τ≈20 s  → Kd = (1/K)/(100·20) LSB/ns
- *               integral 10× slower; LOCK 4× gentler than DPLL
- *   ACQ threshold: quarter of the measured detector range (clamped 20..200).
- */
-void ltic_autotune(void)
-{
-    double lsb_per_hz = (hw_cal_k_valid()) ? hw_cal_lsb_per_hz() : 3000.0;
-
-    /* RECOMPUTE ONLY WHEN THE INPUTS CHANGED.
-     *
-     * Every gain below is a pure function of lsb_per_hz (from CT) and range_ns
-     * (from LC), yet this ran on EVERY transition into ACQ and silently threw
-     * away anything the operator had typed. Hit twice in one evening on 25.08
-     * while testing the ACQ gain by hand: AQP is set, the loop drops to ACQ,
-     * autotune puts the old value straight back, and the next observation is
-     * of the tuning you thought you had replaced. Nothing in the log says so.
-     *
-     * The design intent — "no per-board hand tuning is ever required" — is
-     * served by running once per boot and again whenever CT or LC moves the
-     * measured constants. It is not served by overwriting a live experiment.
-     * A hand tune still does not survive a RESET; that is what ES LTIC is
-     * for, and the boot pass then lands on the same numbers anyway. */
-    static double s_at_lsbhz = -1.0;
-    static float  s_at_range = -1.0f;
-    if (lsb_per_hz == s_at_lsbhz && g_ltic_cal.range_ns == s_at_range) return;
-    s_at_lsbhz = lsb_per_hz;
-    s_at_range = g_ltic_cal.range_ns;
-
-    /* Phase gain for DPLL. The original τ=20 s (lsb_per_hz/2000) crawled: with
-     * a narrow detector (ns/V small, e.g. 34 on an LVC74 clocked at 10 MHz)
-     * an 18 ns error produced ~28 LSB per 2 s step, i.e. ~1 ns/s of phase
-     * pull — the DPLL→LOCK gate (|phase| ≤ 0.4×acq_threshold) took many
-     * minutes. /800 gives ~2.5× the pull and still leaves the loop well
-     * damped, because the phase term is integrated over a 2 s period. */
-    double kd_dpll = lsb_per_hz / 800.0;
-
-    /* ACQ GAIN IS BOUNDED BY THE AVERAGE IT ACTS ON, NOT BY THE PLANT.
-     *
-     * ACQ updates every 5 s (period below) but steers on `avg100` — a SLIDING
-     * 100 s boxcar of the frequency error. A correction therefore cannot show
-     * up in the measurement for up to 100 s, and the mean delay is 50 s, while
-     * the loop keeps acting twenty times inside that window. With 0.5 the loop
-     * removed half the REPORTED error every 5 s and so applied about ten times
-     * what was needed before the measurement could answer.
-     *
-     * That is not slow convergence, it is divergence, and it was measured:
-     * 25.08 21:06, a cold ACQ entry with the OCXO already within 0.02 Hz —
-     * PWM swung 31229..51512 (twenty thousand LSB), Vctl 1.38..2.15 V, the
-     * runaway guard fired twice and the run ended parked at +2.53 Hz. The
-     * simulator reproduces it from the shipped constants alone: PWM ±13319,
-     * ending at 2.79 Hz, and it diverges from a one-LSB start.
-     *
-     * The bound is  Kp * K < 2 * period / window  = 2*5/100 = 0.10, i.e.
-     * Kp < 0.10 * lsb_per_hz. Swept in simulation from a 0.02 Hz start:
-     * 0.50 diverges, 0.25 crawls, 0.10 is the edge (settles 334 s), 0.05
-     * settles in 167 s. 0.05 is a factor of two inside the boundary and
-     * scales with the board's own measured K, so it carries to any OCXO.
-     *
-     * This only ever bit a COLD ACQ: g_ltic.state is persisted, so a warm
-     * start resumes in DPLL or LOCK and never runs this path. */
-    g_ltic.acq.Kp  = 0.05 * lsb_per_hz;  /* LSB per Hz of e_freq            */
-    /* acq.Ki and acq.Kd are NOT READ ANYWHERE. The ACQ branch uses pid->Kp and
-     * nothing else; the centring pull is g_ltic_acq_centre_gain (the ACG
-     * command), a separate global. They are still set here, printed by LL,
-     * settable with AQI/AQD and persisted — four ways to be told a knob works
-     * when turning it changes nothing. Left in place for now because removing
-     * them touches the settings block; see TODO item 22. */
-    g_ltic.acq.Ki  = 0.02;               /* UNUSED — see note above          */
-    g_ltic.acq.Kd  = 0.0;                /* UNUSED — see note above          */
-    g_ltic.acq.I_LIMIT = 8000.0;
-
-    g_ltic.dpll.Kp = 0.5 * lsb_per_hz;   /* freq feed                       */
-    g_ltic.dpll.Kd = kd_dpll;            /* phase proportional, LSB per ns  */
-    g_ltic.dpll.Ki = kd_dpll / 6.0;      /* phase integral per 2 s step     */
-    g_ltic.dpll.I_LIMIT = 5000.0;
-
-    /* LOCK stays deliberately slow: it is the narrow-band state and its gains
-     * are referenced to the ORIGINAL conservative constant, not to the faster
-     * DPLL one, so speeding up acquisition does not raise the locked noise. */
-    double kd_lock = lsb_per_hz / 2000.0;
-    /* ZERO IS DELIBERATE, AND IT IS NOT THE SAME ZERO AS BEFORE v1.06.
-     *
-     * The LOCK branch still computes `pid->Kp * e_freq * 0.1`, and the comment
-     * beside it records a real failure: with no frequency term the only
-     * defence against OCXO drift was the slow drift feed-forward, which lagged
-     * about 60x too slow — the phase walked 11 to -425 ns in 51 s and lock
-     * dropped. Kp = 0 makes that whole expression identically zero, which
-     * reads like the fix was quietly deleted. It was not; it was REPLACED.
-     *
-     * The v1.06 LOCK rework gives the stage its own frequency measurement: the
-     * pair test's slope, converted to LSB and added straight to the integrator
-     * (slope_lsb), gated on the standard error of a difference of two means.
-     * That is the same job the 0.1*Kp term was doing, done from the detector
-     * instead of from TIM2 and with a measured significance threshold instead
-     * of a fixed gain — so it costs nothing when there is no resolvable drift.
-     *
-     * Measured 25.08 23:21, algo 10 with this Kp at zero, LNV corrected to
-     * 1252 and the new ACQ gain: LOCK pulled the phase in from -151 ns with a
-     * clean exponential, tau = 469 s, reaching -5 ns; the last 300 s held mean
-     * -5.4 ns at 3.7 ns RMS with PWM moving over seven LSB. LOCK is not blind
-     * to frequency without this term, and adding it back would inject avg100's
-     * 0.01 Hz quantisation — 1.25 LSB per update against a 2.3 LSB output
-     * noise — for no demonstrated gain. Left at zero on that evidence.
-     *
-     * LKP still sets it by hand if someone wants to experiment. */
-    g_ltic.lock.Kp = 0.0;                /* see above — replaced by slope_lsb */
-    g_ltic.lock.Kd = kd_lock / 4.0;
-    g_ltic.lock.Ki = kd_lock / 40.0;
-    g_ltic.lock.I_LIMIT = 2000.0;
-
-    if (g_ltic_cal.range_ns > 1.0f) {
-        float th = g_ltic_cal.range_ns / 4.0f;
-        if (th < 20.0f)  th = 20.0f;
-        if (th > 200.0f) th = 200.0f;
-        g_ltic.acq_threshold_ns = (uint16_t)th;
-    }
-    OUT_SERIAL.print("LTIC autotune: lsb/Hz=");   OUT_SERIAL.print(lsb_per_hz, 0);
-    OUT_SERIAL.print("  dpll Kd=");               OUT_SERIAL.print(g_ltic.dpll.Kd, 3);
-    OUT_SERIAL.print(" Ki=");                     OUT_SERIAL.print(g_ltic.dpll.Ki, 4);
-    OUT_SERIAL.print("  acq_thresh=");            OUT_SERIAL.print(g_ltic.acq_threshold_ns);
-    OUT_SERIAL.println(" ns");
-}
-
-/* ---- ALGORITHM 10: LTIC handling borrowed from algorithm 12 ---------------
- *
- * Two things algorithm 12 does with this detector that the three-stage loop did
- * not, and the 20.08 19:42 log shows what each one costs.
- *
- * IT LOOKED ONCE PER UPDATE. The phase was read inside the update-rate gate, so
- * in LOCK the loop steered on a SINGLE second's reading taken every
- * lock_interval_s — up to ten minutes apart. g_ltic_voltage is one median-
- * filtered ADC sample per second, so that one reading carries the full
- * per-sample noise plus the receiver's sawtooth. Algorithm 12 reads every
- * second and lets the hierarchy average; here the sampler below does the same
- * and hands LOCK a mean instead of a sample. Averaging the 300 s between two
- * default LOCK updates divides the noise on that figure by about seventeen.
- *
- * IT IGNORED SMALL ERRORS INSTEAD OF MEASURING THEM. LOCK had a deadband of
- * range_ns/40 with a soft knee: inside it the error was treated as zero and the
- * integrator held, outside it only (|phase| - deadband) was acted on. On this
- * board that is 1881/40 = 47 ns, and the loop parked at +76 ns for ninety
- * minutes — where it was acting on 38% of the error, which is exactly the
- * equilibrium a deadband plus a soft knee produces against a small drift. The
- * mean over that run was +76 ns with 77% of samples past 50 ns, while algorithm
- * 12 on the same board in the same hour held 5.5 ns about zero.
- *
- * The deadband's INTENT was right — do not chase the ADC noise floor — but a
- * threshold is the wrong instrument for it, because an error below the
- * threshold is invisible forever however long it persists. Algorithm 12 states
- * the intent differently: a small error is not ignored, it is AVERAGED until it
- * can be measured, and then acted on in full. That is the significance gate
- * below, and it cannot leave a standing offset: the noise on a mean of n
- * samples falls as sqrt(n), so any constant bias becomes significant given
- * enough seconds, and the loop then removes ALL of it rather than a fraction.
- * -------------------------------------------------------------------------- */
-
-/* Sigma multiplier on the MEAN. Three, not the eight algorithm 12 uses on its
- * test statistic: that eight compensates for a hierarchy which tests level 0 a
- * thousand times more often than level 10, and there is no hierarchy here — one
- * test per LOCK update. Three sigma on a mean fires on noise about once in 370
- * updates, which at the default cadence is a spurious correction every day. */
-#define LTIC_LOCK_SIGMA_K   3.0
-
-/* Seconds to ignore the detector after a picDIV re-arm. The divider lands the
- * phase at a quantised offset — about +/-3 us on this build — and that jump is
- * not a phase error the loop should answer. Algorithm 12 has skipped it since
- * v1.05 (s_mla_post_arm); the three-stage loop armed at three separate places
- * and skipped nothing, so every re-arm fed the landing straight into the PI. */
-#define LTIC_POST_ARM_S     5u
-
-/* How far the phase may travel between LOCK updates, in units of its own
- * measured 1-sigma. Swept in simulation against the drift measured on this
- * hardware; with the step cap and the pair estimator below, phase RMS at
- * lock_interval_s = 300 came out 90 ns at eight sigma, 50 at four and 34 at
- * two, and a board with no resolvable drift keeps its full interval at any of
- * them because the bound is a division by a slope that reads zero. Two is not
- * a tight loop pretending to be a slow one: at 2 sigma the individual PWM steps
- * MEASURE about 10 LSB, against 17 at eight sigma, because the loop that looks
- * more often has less to undo each time. */
-#define LTIC_LOCK_ROOM_K    2.0
-
-/* TWO ADJACENT HALF-WINDOWS, not one mean. This is the correction to a first
- * attempt that averaged the whole interval and acted on the mean, and it is
- * worth recording why that failed, because the reason is not obvious and the
- * hardware found it in one run.
- *
- * A mean over H seconds is the phase as it was H/2 seconds ago. Feeding that to
- * an integrator adds H/2 of transport delay — and this loop already updates only
- * every lock_interval_s. Measured on 21.08: with a real drift of 0.547 ns/s and
- * LIV=300, the mean handed the integrator 82 ns of stale error every update, the
- * loop chased its own lag, and the phase swept +/-500 ns where the old deadband
- * had parked it at a steady +76. Removing the deadband was right; replacing it
- * with a laggy estimate was not.
- *
- * Algorithm 12 does not have this problem, and re-reading Alan's construction
- * shows why: its test is (a+b) + 2*(b-a), which is NOT an average. The (a+b)
- * term is the phase over the pair and the 2*(b-a) term is twice the change
- * between the halves — together they EXTRAPOLATE the phase to the end of the
- * window. The averaging and the lag cancel by design. Keeping two halves gives
- * that, and it gives the slope as a measurement in its own right, which is the
- * other half of what algorithm 12 applies: cancel the frequency error AND move
- * the phase, never one without the other.
- *
- * a is the older half, b the newer; each covers `half` seconds, so the centres
- * are `half` apart and the slope is simply (mean_b - mean_a) / half. */
-static double   s_lt_a_sum, s_lt_b_sum;
-static uint32_t s_lt_a_n,   s_lt_b_n;
-static double   s_lt_ms;           /* mean square of first differences           */
-static int32_t  s_lt_prev;         /* previous phase, for the difference         */
-static bool     s_lt_prev_valid;   /* was the previous second contiguous?        */
-static uint32_t s_lt_post_arm;     /* seconds left to ignore after an arm        */
-/* Window GEOMETRY, measured rather than assumed. The first version took the
- * separation of the two window centres to be lock_interval_s. It is not: the
- * cadence bound below SHORTENS the update interval whenever the loop resolves
- * drift, so on a board asking for 300 s and running at 73 the slope came out
- * four times too small and the extrapolation reached four times too far. Record
- * where the last roll happened and derive both lengths from that. */
-static uint32_t s_lt_roll_pps;     /* ppscount at the last roll (0 = none yet)   */
-static uint32_t s_lt_a_len;        /* seconds the older window actually spans    */
-
-static void ltic_sample_reset(void)
-{
-    s_lt_a_sum = s_lt_b_sum = 0.0; s_lt_a_n = s_lt_b_n = 0;
-    s_lt_roll_pps = 0u;            s_lt_a_len = 0u;
-}
-
-/* Called EVERY second, before the update-rate gate. Keeps the running mean and
- * the noise estimate that the LOCK significance test needs.
- *
- * The noise comes from FIRST DIFFERENCES, for the reason recorded at length in
- * the algorithm 12 estimator: a mean-square of the phase itself counts a
- * standing offset as noise, which is precisely the quantity this gate exists to
- * detect, and a phase RAMP sweeps the estimate upward with it until nothing can
- * cross. Differencing removes both exactly. The outlier gate is ABSOLUTE rather
- * than a multiple of the estimate it feeds, because a gate read from its own
- * output is a one-way ratchet. */
-static void ltic_sample(bool valid, double phase_ns)
-{
-    if (s_lt_post_arm > 0u) { s_lt_post_arm--; s_lt_prev_valid = false; return; }
-    if (!valid) { s_lt_prev_valid = false; return; }
-
-    int32_t p = (int32_t)phase_ns;
-    if (s_lt_prev_valid) {
-        double dp = (double)(p - s_lt_prev);
-        if (dp < 0.0) dp = -dp;
-        if (dp < 300.0) s_lt_ms += 0.002 * (0.5 * dp * dp - s_lt_ms);
-    }
-    s_lt_prev = p;
-    s_lt_prev_valid = true;
-
-    s_lt_b_sum += phase_ns;
-    s_lt_b_n++;
-}
-
-/* Close the current window and make it the older one. Called from the LOCK
- * update tick, NOT from the sampler.
- *
- * The first version rolled inside the sampler when the newer half reached
- * lock_interval_s/2 samples — which lands on exactly the same second as the
- * update tick, every time, because one is half the other. So the loop always
- * looked immediately after a roll, found the newer window empty, and did
- * nothing at all: PWM moved zero counts in a six-hour simulation. Rolling where
- * the pair is consumed removes the coincidence by construction rather than by
- * choosing a phase offset that happens to avoid it. */
-static void ltic_roll_window(uint32_t pps, uint32_t blen)
-{
-    s_lt_a_sum = s_lt_b_sum; s_lt_a_n = s_lt_b_n;
-    s_lt_b_sum = 0.0;        s_lt_b_n = 0;
-    s_lt_a_len = blen;       s_lt_roll_pps = pps;
-}
-
-/* 1-sigma per-sample phase noise, floored where this detector plus the
- * sawtooth stop resolving. Same floor and same reasoning as algorithm 12. */
-static double ltic_sample_sigma(void)
-{
-    double s = sqrt(s_lt_ms);
-    return (s < 5.0) ? 5.0 : s;
-}
-
-
-uint16_t ltic_three_stage(uint16_t pwm, uint32_t ppscount)
-{
-    static uint32_t warn_ms = 0;
-    static uint16_t start_pwm = 0;
-    static bool     start_set = false;
-    static bool     runaway_warned = false;
-    static double   prev_abs_ef = 0.0;
-    static uint8_t  no_improve  = 0;
-    static uint32_t acq_railed_cnt = 0;
-    static uint32_t acq_rearm_hold = 0;
-
-
-    /* ---- persistent loop memory ---- */
-    static double   integ        = 0.0;     /* integral term (PWM units)     */
-    static double   last_phase   = 0.0;     /* for drift estimate            */
-    static uint32_t stable_cnt   = 0;       /* consecutive in-band cycles    */
-    static uint32_t exit_cnt     = 0;       /* consecutive out-of-band (LOCK)*/
-    static uint32_t last_lock_pps= 0;       /* LOCK cadence timer            */
-    static uint32_t last_pps     = 0xFFFFFFFF;
-    static bool     warned_uncal = false;
-    static bool     seeded       = false;
-    static uint8_t  prev_state   = 0xFF;
-
-    /* A fresh entry into this algorithm starts from a defined state.
-     * integ is an ABSOLUTE PWM target here, so carrying it across a switch
-     * would apply a control voltage chosen for conditions that may be hours
-     * old; and prev_state still holding LOCK means the entry transition never
-     * fires, so autotune never runs and the picDIV is never armed. */
-    if (algo_take_restart()) {
-        integ = 0.0; last_phase = 0.0; stable_cnt = 0; exit_cnt = 0;
-        last_lock_pps = 0; last_pps = 0xFFFFFFFFu;
-        warned_uncal = false; seeded = false;
-        prev_state = 0xFF;                  /* force the entry transition */
-        warn_ms = 0;
-        start_pwm = 0; start_set = false; runaway_warned = false;
-        prev_abs_ef = 0.0; no_improve = 0;
-        acq_railed_cnt = 0; acq_rearm_hold = 0;
-        ltic_sample_reset();
-        s_lt_post_arm = LTIC_POST_ARM_S;    /* whatever the divider is doing, wait */
-    }
-
-
-    /* Seed integral from the incoming PWM once, so the first correction is
-     * bumpless (no jump from a cold integrator). */
-    if (!seeded) { integ = (double)pwm; seeded = true; }
-
-    /* Flush detector on PPS-counter reset */
-    if (ppscount < last_pps) { stable_cnt = 0; exit_cnt = 0; }
-    last_pps = ppscount;
-
-    /* One-time uncalibrated warning */
-    if (g_ltic_cal.ns_per_volt == 0.0f && !warned_uncal) {
-        OUT_SERIAL.println("LTIC: running UNCALIBRATED (run LC). Using nominal V-based phase.");
-        warned_uncal = true;
-    }
-
-    /* Resume state from EEPROM-backed g_ltic.state on first run / state change.
-     * On entering ACQ, arm the picDIV. */
-    uint8_t state = g_ltic.state;
-    if (state > LTIC_LOCK) state = LTIC_ACQ;
-    /* BOOT SANITY: a persisted LOCK/DPLL is only trustworthy if the present
-     * phase is both VALID and already CLOSE to zero_offset. After a power cycle
-     * the OCXO has thermally drifted and the picDIV edge can be anywhere, so
-     * the detector may start railed OR merely far off centre. Seen on air: a
-     * warm boot resumed LOCK with Vphase ≈2.09 V while zero_offset was 1.85 V
-     * (~300 mV ≈ hundreds of ns off) — technically "on the ramp" so the old
-     * valid-only check passed, but far too coarse for LOCK; DPLL then dropped
-     * it to ACQ a minute later and the full ~6 min pull-in ran anyway. On the
-     * FIRST call of this boot (prev_state == 0xFF), demote a persisted
-     * LOCK/DPLL to ACQ unless the phase is valid AND within the ACQ window of
-     * zero_offset — i.e. genuinely where a lock belongs. This costs nothing on
-     * a clean warm boot (already centred → stays LOCK) and skips the wasted
-     * LOCK→DPLL→ACQ bounce when it isn't. */
-    if (prev_state == 0xFF && state != LTIC_ACQ) {
-        bool boot_valid = false;
-        double boot_ph = timing_phase_error_ns(&boot_valid, ppscount);
-        bool near_centre = boot_valid &&
-                           fabs(boot_ph) <= (double)g_ltic.acq_threshold_ns;
-        if (!near_centre) {
-            state = LTIC_ACQ;
-            g_ltic.state = LTIC_ACQ;
-        }
-    }
-    if (state != prev_state) {
-        if (state == LTIC_ACQ) { ltic_autotune(); timing_arm_picdiv();
-                                 s_lt_post_arm = LTIC_POST_ARM_S;
-                                 ltic_sample_reset(); }
-        prev_state = state;
-    }
-
-    /* Update period depends on state. DPLL corrects every 2 s (not 10): on a
-     * narrow detector the phase sweeps its whole range in ~10-15 s of residual
-     * drift, so a 10 s interval let it wander between corrections and the lock
-     * never closed. LOCK uses lock_interval_s but capped so it can still track
-     * a narrow detector; if that is set very large (legacy) we clamp to 5 s. */
-    uint32_t lock_iv = g_ltic.lock_interval_s;
-    /* Clamp to the nearest bound rather than snapping to a default: an
-     * out-of-range value used to jump to 5 s, so asking for a SLOWER loop
-     * silently gave you the fastest one. The field is uint16 and 600 fits. */
-    if (lock_iv < 1u)        lock_iv = 1u;
-    else if (lock_iv > 600u) lock_iv = 600u;
-    uint32_t period = (state == LTIC_LOCK) ? lock_iv
-                    : (state == LTIC_DPLL) ? 2u : 5u;
-
-    /* LOCK cadence bounded by the drift the loop has just MEASURED.
-     *
-     * lock_interval_s is what the operator asked for, and at a slow cadence this
-     * stage carries about two intervals of delay — one to fill the window, one
-     * until the next update — around an integrator. Simulated against the drift
-     * measured on 21.08 (0.547 ns/s) the phase path is stable to roughly 120 s
-     * and rails beyond 180; at 1.5 ns/s the boundary drops to about 60. The old
-     * deadband survived a 300 s cadence only because it acted on a fraction of
-     * the error and therefore had little gain to be unstable with — it bought
-     * margin with a permanent offset.
-     *
-     * Rather than pick a number, bound the movement: never let the phase travel
-     * more than a few sigma of its own noise between updates, using the slope
-     * this stage already measures. Eight sigma is the same significance language
-     * the rest of this file speaks, and it lands where the simulation says it
-     * should — 73 s at the drift measured here, 27 s at 1.5 ns/s — while a quiet
-     * board with no resolvable drift keeps the full interval it was given.
-     *
-     * This only ever SHORTENS the interval. Asking for a slow loop on a board
-     * that is drifting is asking for something the detector band cannot deliver,
-     * and quietly obliging would put the phase on a rail. */
-    if (state == LTIC_LOCK && s_lt_a_n > 0u && s_lt_b_n > 0u) {
-        uint32_t bl = (s_lt_roll_pps != 0u) ? (ppscount - s_lt_roll_pps) : lock_iv;
-        double sp  = 0.5 * ((double)s_lt_a_len + (double)bl);
-        if (sp < 1.0) sp = (double)lock_iv;
-        double sl  = fabs((s_lt_b_sum / (double)s_lt_b_n)
-                        - (s_lt_a_sum / (double)s_lt_a_n)) / sp;
-        double room = LTIC_LOCK_ROOM_K * ltic_sample_sigma();
-        if (sl > 1e-6) {
-            uint32_t lim = (uint32_t)(room / sl);
-            if (lim < 5u) lim = 5u;               /* the sampler needs a window */
-            if (lim < period) period = lim;
-        }
-    }
-
-    /* SAMPLE EVERY SECOND, act at the stage's own rate. This runs BEFORE the
-     * gate below on purpose: the detector produces one reading a second whether
-     * or not the loop is ready to use it, and throwing 299 of every 300 away —
-     * which is what reading inside the gate amounted to in LOCK — leaves the
-     * loop steering on a single sample's noise. See the block above. */
-    {
-        bool sv = false;
-        double sp = timing_phase_error_ns(&sv, ppscount);
-        ltic_sample(sv, sp);
-    }
-
-    /* A shrinking cadence can put two ticks a second apart, which would present
-     * the pair test with a one-sample window. The significance tests would
-     * mostly refuse it anyway - the standard error of a single sample is the
-     * whole sigma - but a slope divided by a one-second span is a large number
-     * to leave to a statistical veto. Five seconds is the same floor the bound
-     * above uses. */
-    if (state == LTIC_LOCK && s_lt_roll_pps != 0u &&
-        (ppscount - s_lt_roll_pps) < 5u) return pwm;
-
-    /* ELAPSED TIME, not ppscount % period, once the period can change.
-     *
-     * The modulo gate is correct only for a constant period, and the cadence
-     * bound above makes it anything but: with lock_interval_s = 300 and a bound
-     * of ~110 s the tick fired on multiples of whatever `period` happened to be
-     * that second, which in a 6 h simulation gave intervals from 7 s to 551 s
-     * and a MEDIAN of 300 - the bound computed the right number every second
-     * and almost never got to use it. ACQ and DPLL keep the modulo form; their
-     * periods are fixed and the phase alignment to the PPS count is free. */
-    if (state == LTIC_LOCK) {
-        if (last_lock_pps != 0u && (ppscount - last_lock_pps) < period)
-            return pwm;
-        last_lock_pps = ppscount;
-    } else {
-        last_lock_pps = 0u;
-        if ((ppscount % period) != 0u) return pwm;
-    }
-
-    /* ---- read both sensors ---- */
-    FreqSnapshot_t s;
-    take_freq_snapshot(&s);
-    /* e_freq from avg100 (0.01 Hz), not avg10 (0.1 Hz). avg10's coarse
-     * quantisation, times Kp (~1550 LSB/Hz), produced ±150 LSB PWM jumps — a
-     * ~10 s limit cycle in ACQ that stopped the phase settling under the lock
-     * threshold (GML-5.2 analysis). avg100 is 10× finer and settles cleanly.
-     * Fall back to avg10 only until the first 100 s window has filled. */
-    double e_freq = s.have100 ? (s.avg100 - (double)BASE_FREQ)
-                  : s.have10  ? (s.avg10  - (double)BASE_FREQ) : 0.0;
-
-    /* Damping-term windows, per state (FAD / FAL). With both at the default 100
-     * these are bit-for-bit e_freq, so behaviour is unchanged unless the operator
-     * shortens a window to chase a limit cycle. */
-    double e_freq_damp_dpll = damp_e_freq(&s, e_freq, g_freq_damp_win_dpll);
-    double e_freq_damp_lock = damp_e_freq(&s, e_freq, g_freq_damp_win_lock);
-
-    bool ph_valid = false;
-    double phase_ns = timing_phase_error_ns(&ph_valid, ppscount);
-
-    /* drift = change in phase per second. Reject wrap-induced spikes: if the
-     * phase appears to jump more than half the detector range in one step, it
-     * wrapped rather than really moved that far, so we skip the drift update
-     * this cycle (a false huge slope would otherwise wreck the ACQ drive and
-     * the slope-gated transitions). */
-    double drift = 0.0;
-    double half_range = (g_ltic_cal.range_ns > 1.0f) ? (double)g_ltic_cal.range_ns * 0.5 : 150.0;
-    double dphase = phase_ns - last_phase;
-    if (fabs(dphase) < half_range) {
-        drift = dphase / (double)period;
-    }   /* else: wrap — leave drift at 0 for this cycle */
-    last_phase = phase_ns;
-
-    /* ---- pick the active PID set for this state ---- */
-    PidParams_t *pid = (state == LTIC_ACQ)  ? &g_ltic.acq
-                     : (state == LTIC_DPLL) ? &g_ltic.dpll
-                     :                        &g_ltic.lock;
-
-    /* ---- compute correction ----
-     * ACQ : drive the phase toward the CENTRE of the detector range (not a rail
-     *       and not zero_offset, which can sit near the floor). The PWM→phase
-     *       sign is board-dependent and set once by the user via LPOL (a
-     *       single-cycle auto-probe proved unreliable on a narrow, drifting
-     *       detector — the phase's own drift swamped the probe and the sign
-     *       came out wrong), so ACQ holds until g_ltic_cal.polarity is set.
-     * DPLL: frequency Kp + phase PI (same polarity).
-     * LOCK: phase-led PI, frequency term dropped (TIM2 quantisation noise). */
-
-    /* Centre target: explicit centre_v if set, else the middle of the detected
-     * range (range_ns/ns_per_volt gives the span in volts), else a safe 0.16 V
-     * that keeps us off both rails on a narrow low-band detector. */
-    double centre_v;
-    if (g_ltic.centre_v > 0.001f) {
-        centre_v = (double)g_ltic.centre_v;          /* explicit LCV override  */
-    } else if (g_ltic_cal.zero_offset > 0.001f) {
-        /* zero_offset IS the middle of the observed band since v0.66/v0.74 —
-         * the old "+ span/2" here dated from when it was the band's floor and
-         * made ACQ park the phase half a range away from the point the
-         * ACQ→DPLL threshold is measured against (a permanent stalemate:
-         * loop holds at its "centre", threshold never satisfied). One point
-         * of truth now: the pull target equals the threshold's zero. */
-        centre_v = (double)g_ltic_cal.zero_offset;
-    } else {
-        centre_v = 0.16;
-    }
-
-    double u = 0.0;
-    if (state == LTIC_ACQ) {
-        float vraw = g_ltic_voltage;
-        double err_v = (double)vraw - centre_v;    /* how far from centre, in volts */
-
-        /* --- polarity handling ---
-         * A single-cycle probe cannot separate the PWM effect from the phase's
-         * own drift on a narrow, drifting detector (the drift dominates dV and
-         * the sign comes out wrong), so we do NOT auto-probe. If polarity is
-         * unset, hold and ask the user to set it once with LPOL (then ES). This
-         * is reliable; the probe was not. */
-        int8_t pol = g_ltic_cal.polarity;
-        /* warn_ms: hoisted to the top of this function so the restart block can
-         * clear it; the storage and the initialiser are unchanged. */
-
-        if (pol == 0) {
-            u = 0.0;                         /* hold — do not guess the sign */
-            uint32_t now = millis();
-            if (now - warn_ms > 10000u) {    /* remind every 10 s */
-                OUT_SERIAL.println("LTIC ACQ: polarity unset — run 'LPOL -1' (or +1) then 'ES'. Holding.");
-                warn_ms = now;
-            }
-        } else {
-            /* Two-part ACQ drive:
-             *  drift_term  — dominant: nulls the phase slope (frequency offset)
-             *                so the phase stops sweeping/wrapping.
-             *  centre_term — once the drift is small, actively walk the phase
-             *                to mid-range. A weak pull is not enough: to move
-             *                the phase from a parked position we must inject a
-             *                deliberate, bounded frequency offset (PWM step)
-             *                proportional to how far off-centre we are, then the
-             *                drift term arrests it again near the middle. */
-            /* ACQ drives the TIM2-measured frequency error to zero — NOT the
-             * voltage-derived drift. The stepped detector read goes flat at a
-             * band edge (seen on air: phase parked at 0.336 V while a real
-             * −0.3 Hz offset persisted), which blinds a V-derived slope; TIM2
-             * sees the offset regardless. Gains come from ltic_autotune()
-             * (Kp = LSB per Hz, derived from measured K).
-             * SIGN: K is positive on every board (+PWM → +f), so the frequency
-             * path takes NO board polarity; pol applies only to the PHASE
-             * (Vphase) path below. Routing e_freq through pol=-1 was inverting
-             * a correct frequency correction. */
-            double freq_term   = pid->Kp * e_freq;          /* no pol here */
-            double centre_term = 0.0;
-            /* The centring term steers on the RAW voltage, and near a rail
-             * that voltage no longer tracks phase — err_v becomes a number
-             * about the rail, not about the oscillator. The drift gate does
-             * not catch it: a railed reading is flat, so drift is ~0 and the
-             * test passes with enthusiasm. Measured 20.08 19:42, three seconds
-             * after a switch into algorithm 10: Vphase 3.187 V against a band
-             * of 0.818..2.865 V, err_v +1.35 V, the term saturating its own
-             * cap and pushing for as long as the detector stayed out of band —
-             * 690 LSB of PWM swept before it settled.
-             *
-             * THE GATE IS "NOT RAILED", NOT "IN BAND" — and the magnitude is
-             * clamped to the band instead of being thrown away with it.
-             *
-             * Two opposite failures, one term. Gating on ph_valid (the full
-             * band test in timing_phase_error_ns) stopped the 20.08 shove, but
-             * it also stops the pull-in whenever the band recorded by LC is
-             * narrower than the detector really is — and on this hardware it
-             * is a fifth of it. Measured 25.08 21:xx, with the ACQ gain fixed:
-             * after the picDIV arm the phase parked at -1320 ns, i.e. 1.583 V
-             * against a recorded band of 1.729..2.433 V. Outside the band, so
-             * ph_valid false, so no centring; frequency already on target, so
-             * no frequency term either. u = 0, PWM frozen, phase parked, and
-             * ACQ->DPLL needs |phase| <= 200 ns — a permanent stall with every
-             * guard quiet, because nothing was wrong except that the loop had
-             * switched itself off.
-             *
-             * What is actually true outside the band is that the MAGNITUDE of
-             * (V - centre) is meaningless, not its SIGN: the ramp is monotonic
-             * up to the rails, so the reading still says which way home is.
-             * That is all ACQ needs — it is a bounded proportional nudge, it
-             * integrates nothing. So steer whenever the reading is off the
-             * rails, and clamp the error to the band edge. In band, nothing
-             * changes. Out of band, the pull is the band-edge pull rather than
-             * the 1.35 V shove that swept 690 LSB on 20.08. Railed, hold as
-             * before and let the frequency path bring it back.
-             *
-             * DPLL and LOCK keep the strict band test: they integrate the
-             * phase, and integrating a phantom is what the gate exists for. */
-            bool v_usable = (vraw > 0.02f && vraw < 3.28f);
-            if (g_ltic_cal.range_ns > 1.0f && g_ltic_cal.ns_per_volt > 1.0f) {
-                double half = 0.55 * (double)g_ltic_cal.range_ns
-                                   / (double)g_ltic_cal.ns_per_volt;
-                if (err_v >  half) err_v =  half;
-                if (err_v < -half) err_v = -half;
-            }
-            if (v_usable && fabs(drift) < 4.0) {              /* settled enough to steer */
-                /* err_v>0 → phase above centre → drive it down. The step must
-                 * be small enough that the phase CRAWLS toward centre without
-                 * shooting through a sensitive detector window and wrapping to
-                 * the far rail (the old 6000×/±400 LSB pairing was tuned for a
-                 * less sensitive HC74). Tunable live with ACG. */
-                centre_term = (double)g_ltic_acq_centre_gain * err_v;
-                double cap = (double)g_ltic_acq_centre_cap;
-                if (centre_term >  cap) centre_term =  cap;
-                if (centre_term < -cap) centre_term = -cap;
-            }
-            u = -freq_term - (double)pol * centre_term;
-            if (u >  1500.0) u =  1500.0;
-            if (u < -1500.0) u = -1500.0;
-        }
-    } else {
-        /* DPLL / LOCK: phase PI in ns. Apply the SAME board polarity as ACQ.
-         * If polarity is still unknown (0), do NOT guess a sign and risk
-         * running the phase onto a rail — hold PWM and let the machine drop
-         * back to ACQ, which will probe and set g_ltic_cal.polarity.
-         *
-         * SATURATION HANDLING: if the phase read is INVALID (detector
-         * saturated — see the guard in timing_phase_error_ns), the
-         * voltage-derived phase is garbage, so we freeze the PHASE path
-         * (proportional + integral) but KEEP the FREQUENCY path (TIM2 sees
-         * the true offset regardless of detector saturation). That is how the
-         * loop recovers: TIM2 pulls the OCXO back into the detector window,
-         * phase becomes valid again, and the PI resumes. Without this, a
-         * saturated read fed a false 1000 ns phase to the integrator and
-         * drove the ~370 s limit cycle (saturate → slam → overshoot →
-         * re-saturate). */
-        int8_t pol = g_ltic_cal.polarity;
-        if (pol == 0) {
-            u = 0.0;                    /* hold; polarity not established yet */
-        } else if (!ph_valid) {
-            /* frequency-only recovery: TIM2 pull, no phase integral wind-up */
-            double freq_term = (state == LTIC_DPLL) ? (pid->Kp * e_freq_damp_dpll)
-                           : (state == LTIC_LOCK)  ? (pid->Kp * e_freq_damp_lock * 0.3) : 0.0;
-            u = -freq_term;
-        } else {
-            /* LOCK gentleness (deadband + soft knee): inside the deadband the
-             * phase error is treated as zero (ADC noise floor — do not chase
-             * it) and the integrator holds; outside, the error ramps from
-             * zero (soft knee). Sized from the same measured constants as
-             * autotune. Computed FIRST — both the integrator and the phase
-             * term below use p_eff. */
-            double p_eff = phase_ns;
-            double slope_lsb = 0.0;          /* frequency correction, LOCK only */
-            if (state == LTIC_LOCK) {
-                /* THE PAIR, EXTRAPOLATED — and both of algorithm 12's terms.
-                 *
-                 * This replaces two things that were each wrong on their own.
-                 * First a deadband of range_ns/40 with a soft knee, which left a
-                 * permanent offset by construction: 47 ns invisible on this
-                 * board, and the loop parked at +76 ns for ninety minutes.
-                 * Then a plain mean over the interval, which removed the offset
-                 * (mean fell to +3 ns) and destabilised the loop, because a mean
-                 * over H seconds is the phase as it was H/2 ago and this loop
-                 * updates only every H — 150 s of added delay around an
-                 * integrator. Measured: phase swept +/-500 ns and the detector
-                 * reached both rails.
-                 *
-                 * What was missing both times is that algorithm 12 applies TWO
-                 * terms and neither works alone — its own comment says so. The
-                 * pair gives both:
-                 *
-                 *   phase  = (mean_a + mean_b)/2, projected forward by half*slope
-                 *            to the present, which is what (a+b) + 2*(b-a)
-                 *            encodes and why that expression is not an average.
-                 *   slope  = (mean_b - mean_a)/half, in ns/s: a measurement of
-                 *            the frequency error, which on this board LOCK has
-                 *            no other way to see at all — Kp is 0 here, so the
-                 *            TIM2 frequency term is identically zero.
-                 *
-                 * Each is gated on its own measured significance: the phase on
-                 * the standard error of the pair mean, the slope on the standard
-                 * error of a DIFFERENCE of two means, which is sqrt(2) larger. No
-                 * threshold is assumed; sigma comes from the first differences
-                 * above, the same estimator algorithm 12 uses. */
-                /* The ROLL is unconditional once there is a newer window, and
-                 * the pair test runs only when there is also an older one. The
-                 * first version rolled INSIDE the test, so after the reset at
-                 * DPLL->LOCK the older window was empty, the test never ran, so
-                 * the roll never happened and the older window stayed empty:
-                 * LOCK would have entered and then done nothing for as long as
-                 * it held. It survived simulation because the simulator seeded
-                 * the first window by hand - a difference between model and
-                 * firmware that the model existed to rule out. */
-                p_eff = 0.0;
-                if (s_lt_b_n > 0u) {
-                    /* Centre separation is HALF THE SUM of the two window
-                     * lengths, and each length is read off the clock. Both are
-                     * lock_interval_s only when the cadence bound is inactive. */
-                    uint32_t blen = (s_lt_roll_pps != 0u)
-                                  ? (ppscount - s_lt_roll_pps) : period;
-                    if (blen < 1u) blen = 1u;
-                    if (s_lt_a_n > 0u) {
-                        double span = 0.5 * ((double)s_lt_a_len + (double)blen);
-                        if (span < 1.0) span = (double)blen;
-                        double ma   = s_lt_a_sum / (double)s_lt_a_n;
-                        double mb   = s_lt_b_sum / (double)s_lt_b_n;
-                        double sg   = ltic_sample_sigma();
-                        double slope = (mb - ma) / span;                 /* ns per second */
-                        double sem_slope = sg * sqrt(1.0/(double)s_lt_a_n
-                                                   + 1.0/(double)s_lt_b_n) / span;
-
-                        /* The phase NOW: the newest window's mean carried forward
-                         * half a window, because a mean is the value at the centre
-                         * of what it averaged. This is the lag that sank the first
-                         * attempt, and knowing the slope is what removes it. */
-                        double mean = mb;
-                        if (fabs(slope) > LTIC_LOCK_SIGMA_K * sem_slope) {
-                            double lsb_per_ns = (hw_cal_k_valid())
-                                              ? hw_cal_lsb_per_hz()/ 100.0 : 25.0;
-                            /* Damped 0.5 — Alan's k. One pair is a single
-                             * measurement; half strength converges in two
-                             * corrections where full strength stakes it all on one.
-                             * Into the INTEGRATOR, because integ is the absolute PWM
-                             * target here (u = integ - pwm): a standing frequency
-                             * error means integ is simply wrong, and this says by
-                             * how much. Adding it to the step instead would fight
-                             * the LOCK rate cap, whose job is to stop the OUTPUT
-                             * jumping and which should keep doing exactly that. */
-                            slope_lsb = -(double)pol * slope * lsb_per_ns * 0.5;
-                            mean += slope * 0.5 * (double)blen;
-                        }
-                        double sem = sg / sqrt((double)s_lt_b_n);
-                        if (fabs(mean) > LTIC_LOCK_SIGMA_K * sem) p_eff = mean;
-                    }
-                    /* consumed: this window becomes the older one */
-                    ltic_roll_window(ppscount, blen);
-                }
-            }
-            if (!(state == LTIC_LOCK && p_eff == 0.0))     /* not yet measurable: hold integ */
-                integ += -(double)pol * (pid->Ki * p_eff);
-            integ += slope_lsb;              /* measured frequency error, LOCK only */
-            if (integ > 65300.0) integ = 65300.0;
-            if (integ < 200.0)   integ = 200.0;
-            /* Frequency path: NO pol (K positive on every board); autotuned
-             * Kp is already LSB-per-Hz. Phase path keeps pol.
-             *
-             * LOCK's frequency path: 0.1×Kp, and autotune sets that Kp to ZERO
-             * on purpose — see the note at g_ltic.lock.Kp in ltic_autotune().
-             * This term was added when LOCK had no frequency measurement at
-             * all and the drift feed-forward lagged ~60× too slow (the phase
-             * walked 11→−425 ns in 51 s and lock dropped). The v1.06 rework
-             * replaced it with the pair test's own slope, gated on measured
-             * significance, and the 25.08 23:21 run confirms LOCK pulls in
-             * without this term (τ = 469 s, settling at 3.7 ns RMS). The
-             * expression stays so LKP remains a live knob for experiments.
-             * Original analysis: GML-5.2. */
-            double freq_term  = (state == LTIC_DPLL) ? (pid->Kp * e_freq_damp_dpll)
-                              : (state == LTIC_LOCK) ? (pid->Kp * e_freq_damp_lock * 0.1)
-                              : 0.0;
-            double phase_term = (double)pol * pid->Kd * p_eff;
-            u = integ - (double)pwm - freq_term - phase_term;
-            /* self-learning: damp the correction, add drift feed-forward when
-             * locked. Driven by e_freq (closed-loop); phase_ns feeds the
-             * limit-cycle/damping observer. */
-            {
-                bool  lk = (state == LTIC_LOCK);
-                float ff = lrn_update_ef(e_freq, phase_ns, (double)period, lk);
-                u *= (double)g_lrn_damp;
-                u += (double)ff;
-            }
-            if (state == LTIC_LOCK) {
-                /* hard cap per step: ≈4 mHz regardless of unit (from measured K) */
-                double lsbhz = (hw_cal_k_valid()) ? hw_cal_lsb_per_hz() : 3000.0;
-                double cap = lsbhz * 0.004;
-                if (cap < 3.0) cap = 3.0;
-                /* ...but never below what the loop has just MEASURED it needs.
-                 * The 4 mHz cap is per UPDATE, not per second, so at a 300 s
-                 * cadence it granted the loop a thirtieth of the authority it
-                 * had at 30 s while the drift to be cancelled was unchanged.
-                 * The integrator then sat against the cap for update after
-                 * update and overshot when it finally caught up: simulated
-                 * phase RMS 174 ns at lock_interval_s = 300, against 34 with
-                 * this floor in place. Four times the frequency step the slope
-                 * test just computed leaves room for the phase term as well,
-                 * and on a board with no resolvable slope slope_lsb is zero and
-                 * the cap is exactly what it always was. */
-                double need = 4.0 * fabs(slope_lsb);
-                if (cap < need) cap = need;
-                if (u >  cap) u =  cap;
-                if (u < -cap) u = -cap;
-            }
-        }
-    }
-
-    /* slew-rate limit from I_LIMIT (reuse field as max step here) */
-    double max_step = pid->I_LIMIT > 0 ? pid->I_LIMIT : 5000.0;
-    if (u >  max_step) u =  max_step;
-    if (u < -max_step) u = -max_step;
-
-    /* Runaway guard — reviewed after a real 3 Hz escape reached PWM 63500:
-     *  (1) PRIMARY criterion is the measured frequency error from TIM2, not a
-     *      PWM-LSB excursion: a hardcoded LSB threshold silently assumes the
-     *      OCXO's Hz/LSB sensitivity (a false, per-unit assumption), while
-     *      e_freq is hardware truth. Limit: |e_freq| > 0.5 Hz with the phase
-     *      railed → freeze.
-     *  (2) The baseline must NOT re-anchor on every healthy sample: during a
-     *      runaway the phase periodically wraps (briefly un-railed), and the
-     *      old guard re-baselined each time — it chased the escape and never
-     *      tripped. Re-baseline only when the loop is genuinely healthy
-     *      (un-railed AND |e_freq| < 0.25 Hz).
-     *  (3) Freezing the step is not enough: the DPLL/LOCK integrator kept
-     *      winding up and would slam PWM on recovery — re-seed it while
-     *      frozen. */
-    /* start_pwm: hoisted to the top of this function so the restart block can
-     * clear it; the storage and the initialiser are unchanged. */
-    /* start_set: hoisted to the top of this function so the restart block can
-     * clear it; the storage and the initialiser are unchanged. */
-    /* runaway_warned: hoisted to the top of this function so the restart block can
-     * clear it; the storage and the initialiser are unchanged. */
-    /* prev_abs_ef: hoisted to the top of this function so the restart block can
-     * clear it; the storage and the initialiser are unchanged. */   /* |e_freq| at the previous railed cycle */
-    /* no_improve: hoisted to the top of this function so the restart block can
-     * clear it; the storage and the initialiser are unchanged. */     /* consecutive railed cycles with no gain */
-    if (!start_set) { start_pwm = pwm; start_set = true; }
-
-    /* Rail threshold from the LC calibration where one exists: the detector band
-     * is zero_offset ± half the swept span, so a fixed 3.28 V only happens to be
-     * right for one board. */
-    float rail_hi = 3.28f;
-    if (g_ltic_cal.range_ns > 1.0f && g_ltic_cal.ns_per_volt > 1.0f) {
-        float span_v = g_ltic_cal.range_ns / g_ltic_cal.ns_per_volt;
-        rail_hi = g_ltic_cal.zero_offset + 0.55f * span_v;   /* high edge of the band */
-    }
-    bool railed_now = (g_ltic_voltage <= 0.02f || g_ltic_voltage >= rail_hi);
-    int32_t pwm_excursion = (int32_t)pwm - (int32_t)start_pwm;
-
-    /* A railed detector together with a large |e_freq| is NOT by itself a
-     * runaway — it is the normal state of a cold or far-off OCXO at the start of
-     * acquisition: the phase sweeps the whole range in seconds, so the cap sits
-     * against a stop while TIM2 still reports the true offset. Freezing there
-     * removes the only path back, because the frequency term is exactly what
-     * pulls the OCXO into the detector window.
-     *
-     * What actually distinguishes a runaway is that the correction does not
-     * work: with the polarity wrong the loop drives the wrong way and |e_freq|
-     * fails to shrink however long it runs. So track improvement across railed
-     * cycles and only freeze once the error has stalled for several of them. A
-     * healthy acquisition improves every cycle and never trips this; a genuine
-     * runaway trips after ~5 corrections. Without this both guards fired during
-     * perfectly healthy pull-ins — one observed run moved 3855 LSB while railed
-     * and was frozen mid-recovery. */
-    double abs_ef = fabs(e_freq);
-    if (railed_now) {
-        if (prev_abs_ef > 0.0 && abs_ef > prev_abs_ef * 0.98) {
-            if (no_improve < 255u) no_improve++;   /* stalled this cycle */
-        } else {
-            no_improve = 0;                        /* still converging */
-        }
-        prev_abs_ef = abs_ef;
-    } else {
-        no_improve  = 0;
-        prev_abs_ef = 0.0;
-    }
-    bool stalled      = (no_improve >= LTIC_RUNAWAY_STALL);
-    bool freq_escape  = railed_now && abs_ef > 0.5 && stalled;
-    bool lsb_backstop = railed_now && stalled &&
-                        (pwm_excursion > 2000 || pwm_excursion < -2000);
-    if (freq_escape || lsb_backstop) {
-        if (!runaway_warned) {
-            OUT_SERIAL.print("LTIC: runaway (");
-            OUT_SERIAL.print(e_freq, 2);
-            OUT_SERIAL.println(" Hz, phase railed, not converging) — freezing; check LPOL / re-centre.");
-            runaway_warned = true;
-        }
-        /* Freezing outright is a trap, and the 25.08 21:06 run sat in it for
-         * the last 527 s: with u = 0 the OCXO stays parked wherever the escape
-         * left it (+2.53 Hz there), so the phase races through the detector
-         * forever, railed_now never clears, |e_freq| never falls below 0.25,
-         * and the release condition below can never be met. The guard removes
-         * the only thing that could undo the damage.
-         *
-         * So walk back to the baseline instead of stopping on the spot.
-         * start_pwm is the last PWM the loop held while genuinely healthy —
-         * un-railed and inside 0.25 Hz — which is exactly where a runaway
-         * should be undone to, whatever caused it (wrong LPOL, a detector that
-         * never captured, a gain too high). Bounded to 50 LSB per cycle so the
-         * walk is a retreat and not a second escape: 20 000 LSB unwinds in
-         * about 33 minutes at the 5 s ACQ cadence, and the guard releases the
-         * moment the frequency comes back inside 0.25 Hz on the way. */
-        double back = (double)start_pwm - (double)pwm;
-        if (back >  50.0) back =  50.0;
-        if (back < -50.0) back = -50.0;
-        u = back;
-        integ = (double)pwm;            /* and stop the integrator winding up */
-    } else if (!railed_now && fabs(e_freq) < 0.25) {
-        runaway_warned = false;         /* genuinely healthy: recovered */
-        no_improve     = 0;
-        start_pwm = pwm;                /* re-baseline ONLY here */
-    }
-
-    /* ---- ACQ re-arm retry -------------------------------------------------
-     * The entry arm above fires once, on the TRANSITION into ACQ. If that sync
-     * does not land the phase inside the detector window — the flip-flop's
-     * ambiguous point, or the OCXO still far enough off that the phase sweeps
-     * straight back out — ACQ gets no second attempt: the state does not
-     * change, so the transition never repeats, the detector reads "ovf"
-     * indefinitely and only a manual AP recovers it. Reported from the field
-     * after a reboot (Dan Wiering).
-     *
-     * Mirrors algorithm 11's phase-capture bridge: once the frequency has
-     * settled but the phase is still railed, re-arm periodically. Gated on the
-     * frequency because arming while the OCXO is still far off is pointless —
-     * the phase would race out of the window again immediately — and held off
-     * afterwards so a failed capture retries about every 20 s rather than every
-     * cycle. */
-    /* acq_railed_cnt: hoisted to the top of this function so the restart block can
-     * clear it; the storage and the initialiser are unchanged. */
-    /* acq_rearm_hold: hoisted to the top of this function so the restart block can
-     * clear it; the storage and the initialiser are unchanged. */
-    if (state == LTIC_ACQ) {
-        if (acq_rearm_hold > 0) {
-            acq_rearm_hold--;
-            acq_railed_cnt = 0;
-        } else if (railed_now && fabs(e_freq) <= 0.05) {
-            if (acq_railed_cnt < 0xFFFFFFFFu) acq_railed_cnt++;
-            if (acq_railed_cnt >= 5u) {
-                timing_arm_picdiv();
-                acq_railed_cnt = 0;
-                acq_rearm_hold = 15u;
-                /* The third arm site in this function, and the one easiest to
-                 * miss: acq_rearm_hold already stops the LOOP acting, but the
-                 * per-second sampler runs before that gate, so without this the
-                 * divider's landing jump would still enter the mean and the
-                 * noise estimate. */
-                s_lt_post_arm  = LTIC_POST_ARM_S;
-                ltic_sample_reset();
-            }
-        } else {
-            acq_railed_cnt = 0;
-        }
-    } else {
-        acq_railed_cnt = 0;
-        acq_rearm_hold = 0;
-    }
-
-    uint16_t out = clamp_pwm((int32_t)pwm + (int32_t)u);
-
-    /* ---- state transitions ---- */
-    char trend[5] = "ACQ ";
-    if (state == LTIC_ACQ) {
-        strcpy(trend, "ACQ ");
-        /* ACQ → DPLL: phase inside the ACQ window AND its slope (drift) inside
-         * a WIDE window. Slope matters because the phase can sweep through
-         * centre with a large slope (frequency still far off) — catching it
-         * there would lock onto the wrong frequency. Slope = dPhase/dt, and
-         * frequency is the first derivative of phase, so a small slope means
-         * the frequency is already close to 10 MHz. Wide slope gate here,
-         * tightened at the next transition. (Insight from Dan / time-nuts.) */
-        /* Gate on TIM2 (|Δf|), not on the V-derived slope: the stepped
-         * detector read produces phantom 50-100 ns/s spikes at each step,
-         * which kept the loop parked in ACQ for hundreds of cycles. TIM2 is
-         * immune to the stepping. Position (phase_ns) still comes from V. */
-        if (ph_valid && fabs(phase_ns) <= (double)g_ltic.acq_threshold_ns
-                     && fabs(e_freq)   <= 0.05) {
-            if (++stable_cnt >= 3) { state = LTIC_DPLL; stable_cnt = 0; integ = (double)out; }
-        } else if (stable_cnt > 0) stable_cnt--;
-    } else if (state == LTIC_DPLL) {
-        strcpy(trend, "DPLL");
-        /* DPLL → LOCK: tight phase AND tight slope, sustained. The gate was
-         * 0.4×threshold held for 6 cycles (12 s); with a narrow detector that
-         * demanded sub-11 ns centring before LOCK would ever engage. 0.5× for
-         * 4 cycles (8 s) reaches LOCK markedly sooner while still requiring a
-         * genuinely settled phase — LOCK's own hysteresis (1.5×) and its
-         * 3-cycle exit counter still protect against a premature promotion. */
-        bool tight = ph_valid && fabs(phase_ns) <= (double)g_ltic.acq_threshold_ns * 0.5
-                              && fabs(e_freq)   <= 0.03;
-        if (tight) { if (++stable_cnt >= 4) { state = LTIC_LOCK; stable_cnt = 0;
-                                             last_lock_pps = ppscount;
-                                             /* bumpless: the integrator IS the output,
-                                              * so re-seeding it to what was just written
-                                              * means the first LOCK update starts from
-                                              * where DPLL left the oscillator instead of
-                                              * stepping to wherever integ had wound. And
-                                              * a fresh averaging window, so LOCK does not
-                                              * open with DPLL's transient in its mean. */
-                                             integ = (double)out;
-                                             ltic_sample_reset(); } }
-        else if (stable_cnt > 0) stable_cnt--;   /* a stepped read sets back, not to zero */
-        bool broken = !ph_valid || fabs(phase_ns) > (double)g_ltic.acq_threshold_ns * 3.0
-                               || fabs(e_freq)   > 0.30;
-        if (broken) {
-            if (++exit_cnt >= 3) { state = LTIC_ACQ; exit_cnt = 0; timing_arm_picdiv();
-                                   s_lt_post_arm = LTIC_POST_ARM_S;
-                                   ltic_sample_reset(); }
-        } else if (exit_cnt > 0) exit_cnt--;
-    } else { /* LOCK */
-        strcpy(trend, "LOCK");
-        /* Leave LOCK if the phase leaves a hysteresis band OR the slope grows
-         * (frequency drifting away) — both indicate the lock is degrading. */
-        double hyst = (double)g_ltic.acq_threshold_ns * 1.5;
-        if (!ph_valid || fabs(phase_ns) > hyst || fabs(e_freq) > 0.10) {
-            if (++exit_cnt >= 3) { state = LTIC_DPLL; exit_cnt = 0; stable_cnt = 0;
-                                   integ = (double)out; }
-        } else if (exit_cnt > 0) exit_cnt--;
-    }
-
-    /* persist state (cheap; EEPROM only written on ES) */
-    g_ltic.state = state;
-    prev_state = state;
-
-    set_trend(trend);
-    return out;
-}
-
-/* ======================================================================
- * ALGORITHM DISPATCHER
- * ====================================================================== */
 uint16_t ltic_lars_pi(uint16_t pwm, uint32_t ppscount)
 {
-    /* ppscount is unused: unlike algo 10, this loop updates every second with
-     * no period gate — the adaptive filter provides the smoothing instead. */
+    /* ppscount is unused: this loop updates every second with no period gate.
+     * The adaptive filter provides the required smoothing instead. */
     (void)ppscount;
 
     /* Persistent loop state. Every static this loop owns is declared here, at
@@ -1449,7 +234,7 @@ uint16_t ltic_lars_pi(uint16_t pwm, uint32_t ppscount)
         g_lars_locked = false;
     }
     /* An unset polarity is a guess this loop refuses to make: with the wrong
-     * sign every correction pushes the phase away. Hold, like algo 10's ACQ. */
+     * sign every correction pushes the phase away. Hold until polarity is known. */
     if (g_ltic_cal.polarity == 0) {
         if (!s_pol_warned) {
             OUT_SERIAL.println("LTIC: polarity unset - run 'LPOL -1' (or +1) then 'ES'. Holding.");
@@ -1494,18 +279,22 @@ uint16_t ltic_lars_pi(uint16_t pwm, uint32_t ppscount)
     bool   railed   = !ph_valid;
 
     /* START RE-REFERENCING, before any steering is computed. At boot or after
-     * a mid-run switch nobody centres this loop's reference: algo 10's ACQ
-     * does it for itself, this one does not, and a valid-but-far reading is
-     * inherited as a real phase error — the 28.08 log switched 10->11 onto
-     * +1272 ns and the loop moved PWM +2719 LSB in the FIRST second. So at
-     * (re)start, one shot: when the phase is readable but outside the ACQ
-     * window and the frequency is already home, re-arm the divider and hold
-     * this second, instead of steering on somebody else's reference. Cleared
-     * the moment the phase is inside the window, so a loop that takes over
-     * centred never disturbs the divider; while railed or with the frequency
-     * still out, the branches below own the pull-in and the flag waits. */
+     * a mid-run algorithm switch, this loop may inherit a valid-but-far phase
+     * reading referenced to the previous divider alignment. Algorithm 11 does not
+     * establish a new reference during acquisition, so treating that reading as a
+     * real phase error can cause a large first correction: the 28.08 log entered
+     * this loop at +1272 ns and moved PWM +2719 LSB in the first second.
+     *
+     * On (re)start, therefore, allow one re-arm when phase is readable but outside
+     * the acquisition window and frequency is already close to nominal. Hold that
+     * second instead of steering on the inherited reference.
+     *
+     * Clear the request as soon as phase is inside the window, so a loop that
+     * starts already centred does not disturb the divider. While phase is railed
+     * or frequency is still out, the normal pull-in paths below remain in control
+     * and the re-reference request waits. */
     if (s_start_arm && !railed) {
-        if (fabs(phase_ns) <= (double)g_ltic.acq_threshold_ns) {
+        if (fabs(phase_ns) <= (double)ltic_acquisition_threshold_ns()) {
             s_start_arm = false;                     /* centred: take over */
         } else if (s_rearm_holdoff == 0u && fabs(e_freq) <= 0.05) {
             timing_arm_picdiv();
@@ -1599,16 +388,19 @@ uint16_t ltic_lars_pi(uint16_t pwm, uint32_t ppscount)
     }
 
     /* ---- frequency-led assist when the phase is out of range ----
-     * railed → the phase detector is blind, so steer by TIM2 frequency alone,
-     * exactly the situation that used to freeze algo 10. e_freq is in Hz;
-     * multiply by gain-scaled term to pull PWM back toward the detector window.
-     * The sign convention matches the phase path (positive error → reduce PWM),
-     * with polarity honoured. */
+     * When the phase detector is railed it cannot provide a usable phase error, so
+     * steer from TIM2 frequency alone until the phase returns to the detector
+     * window. e_freq is in Hz and is converted through the gain-scaled term into
+     * a PWM correction.
+     *
+     * The sign convention matches the phase path: positive frequency error reduces
+     * PWM, with the measured polarity applied. */
     double polarity = (g_ltic_cal.polarity == -1) ? -1.0 : 1.0;
 
-    /* Effective frequency-branch scale. g_lars.gain == 0 means "auto": derive it
-     * from the CT calibration, exactly as algo 10 does. CT measures K in Hz per
-     * PWM LSB, so hw_cal_lsb_per_hz() gives the LSB/Hz scale needed here. */
+    /* Effective frequency-branch scale. g_lars.gain == 0 selects automatic gain
+     * from the CT hardware calibration. CT measures oscillator sensitivity in
+     * Hz per PWM LSB, so hw_cal_lsb_per_hz() provides the inverse LSB/Hz scale
+     * needed to convert frequency error into a PWM correction. */
     float freq_scale;      /* LSB per Hz  — used by the acquisition branch */
     float phase_gain;      /* LSB per ns  — used by the phase branch        */
     if (g_lars.gain > 0.0f) {
@@ -1692,13 +484,14 @@ uint16_t ltic_lars_pi(uint16_t pwm, uint32_t ppscount)
         }
     } else {
         /* Lars' phase PI (292-293). timing_phase_error_ns() already returns the
-         * phase relative to the calibrated band centre (zero_offset), so 0 IS
-         * the target and we drive the filtered phase to zero directly. gain is
+         * phase relative to the calibrated band centre (zero_offset), so 0 is the
+         * target and we drive the filtered phase directly toward zero. gain is
          * DAC bits per ns. NOTE: g_lars.tic_offset is stored and available but
-         * intentionally NOT summed in here — phase_ns is already centred on the
+         * intentionally NOT summed here: phase_ns is already centred on the
          * LC-measured zero, and adding tic_offset as a second reference would
-         * fight it. tic_offset is reserved for an explicit target-shift feature
-         * (like algo 10's centre_v) once we decide how the two should compose. */
+         * create competing targets. tic_offset is reserved for a future explicit
+         * target-shift feature, once its interaction with the calibrated centre
+         * is defined. */
         float phase_err = s_phase_filt;                 /* already relative to 0 */
         p_term  = (float)(-polarity) * phase_err * phase_gain;
         i_term  = p_term / g_lars.damping / (float)time_const + s_i_remain;
@@ -1751,17 +544,17 @@ uint16_t ltic_lars_pi(uint16_t pwm, uint32_t ppscount)
     g_lars_phase_filt = s_phase_filt;
 
     /* ---- phase-capture bridge -------------------------------------------
-     * The frequency branch can drive e_freq to ~0 while the phase is still
-     * railed far outside the detector window (seen on air: e_freq ±0.03 Hz but
-     * dph stuck at ~1926 ns, trend ACQ forever). At zero frequency error the
-     * phase no longer moves, so it can never drift into range on its own — the
-     * loop is disciplined in frequency but stranded in phase. Algo 10 avoids
-     * this because entering ACQ re-arms the picDIV, which resyncs the divider to
-     * the 1PPS edge and snaps the phase to ~0; algo 11 never armed it at all.
-     * So: once the frequency is genuinely settled but the phase is still railed,
-     * re-arm the picDIV ONCE to bring the phase into the window, then let the
-     * phase branch take over. Guarded by a hold-off counter so it fires at most
-     * once per stranding, not every cycle. */
+     * The frequency branch can drive e_freq close to zero while the measured
+     * phase remains railed outside the detector window. In that state the loop is
+     * frequency-disciplined but phase-stranded: with essentially no frequency
+     * error left, the phase no longer moves enough to enter the usable range on
+     * its own.
+     *
+     * Once frequency is genuinely settled but phase is still railed, re-arm the
+     * picDIV once to resynchronize the divider to the 1PPS edge and bring the phase
+     * back into the detector window. The phase branch can then take over normally.
+     * A hold-off counter prevents repeated re-arms while the same stranded
+     * condition persists. */
     if (s_rearm_holdoff > 0) {
         s_rearm_holdoff--;
         s_freqok_railed = 0;
@@ -1780,10 +573,9 @@ uint16_t ltic_lars_pi(uint16_t pwm, uint32_t ppscount)
         s_freqok_railed = 0;
     }
 
-    /* Trend string for telemetry/displays/tuner (4 chars). Uses the same
-     * ACQ/PLL/LOCK vocabulary as algo 10 so the displays read consistently;
-     * algo 11 says PLL where algo 10 says DPLL, which also keeps the two
-     * distinguishable in logs. */
+    /* Trend string for telemetry, displays and tuning. Uses the common
+     * ACQ/PLL/LOCK vocabulary so operator-facing status remains consistent
+     * across the surviving phase-discipline algorithms. */
     set_trend(s_locked ? "LOCK" : (railed ? "ACQ " : "PLL "));
 
     return out;
@@ -2086,7 +878,7 @@ static int32_t  s_mla_last_phase;
 /* ONE LOCK VERDICT, DECIDED WHERE THE ALGORITHM DECIDES IT.
  *
  * Algorithms 10 and 11 have published a live lock state for a long time
- * (g_ltic.state, g_lars_locked) and everything that needed to know asked them.
+ * (g_lars_locked) and everything that needed to know asked them.
  * 12 and 13 published nothing, so every consumer invented its own test: the
  * display read the trend string, and the correction statistics in
  * gpsdo_health.cpp could not read anything at all and simply excluded both
@@ -2393,7 +1185,8 @@ uint16_t multi_level_accum(uint16_t pwm, uint32_t ppscount)
     take_freq_snapshot(&s);
     if (!s.have10) { s_mla_quiet = 0; s_mla_locked = false; set_trend("WAIT"); return pwm; }
 
-    /* Same refusal as algo 10/11: never steer on a guessed EFC polarity. */
+    /* Never steer on an unverified EFC polarity: a wrong sign makes every
+     * correction push the phase farther from the target. */
     if (g_ltic_cal.polarity == 0) {
         /* s_pol_warned: hoisted to the top of this function so the restart block can
          * clear it; the storage and the initialiser are unchanged. */
@@ -2434,21 +1227,22 @@ uint16_t multi_level_accum(uint16_t pwm, uint32_t ppscount)
         f_meas = s.have100 ? (s.avg100 - 10000000.0) : f_ema;
     }
 
-    /* The picDIV has to be armed, or the detector never gives a valid reading.
+    /* The picDIV must be armed before the detector can produce a valid phase
+     * reading.
      *
-     * Algorithms 10 and 11 both arm it: algo 10 on entering ACQ, algo 11 through a
-     * hold-off bridge once the frequency has settled but the phase is still
-     * railed. Algorithm 12 did neither, and the consequence was quiet rather than
-     * loud — with the ramp parked against a rail nothing works and nothing says so.
+     * Algorithm 12 initially had no re-arm path, so a detector parked against a
+     * rail could leave the loop silently unable to recover. Re-arm only after the
+     * frequency loop has brought |f| below 0.5 Hz.
      *
-     * The gate is |f| < 0.5 Hz, read from the TIM2 estimate above. The earlier
-     * +/-10 Hz gate re-armed 87 times in one hour on the 14.08 log: each arm
-     * lands the phase at a divider-quantised offset (~±3 µs, mostly outside
-     * the ±1 µs band) while the uncorrected frequency keeps the phase ramping,
-     * so the detector rails again within seconds and the next arm rolls the
-     * same dice. Arming is only worth disturbing the divider once the
-     * frequency is close enough for the phase to STAY wherever it lands; until
-     * then the FLL below brings it there. */
+     * An earlier +/-10 Hz gate proved too loose: in the 14.08 log it re-armed
+     * 87 times in one hour. Each arm can place the phase at a divider-quantised
+     * offset of roughly +/-3 us, often outside the +/-1 us detector band. If the
+     * remaining frequency error is still large, phase immediately ramps back to a
+     * rail and the loop repeats the same disturbance.
+     *
+     * Waiting until frequency is close to nominal makes the re-arm useful: phase
+     * is then likely to stay near its new position long enough for the phase loop
+     * to take over. Until that point, the FLL continues the acquisition. */
     {
         /* railed_cnt: hoisted to the top of this function so the restart block can
          * clear it; the storage and the initialiser are unchanged. */
@@ -2463,7 +1257,7 @@ uint16_t multi_level_accum(uint16_t pwm, uint32_t ppscount)
          * same frequency gate and same debounce as the railed path below. */
         if (start_arm_a12 && have_phase) {
             double a0 = (phase_ns < 0) ? -(double)phase_ns : (double)phase_ns;
-            if (a0 <= (double)g_ltic.acq_threshold_ns) start_arm_a12 = false;
+            if (a0 <= (double)ltic_acquisition_threshold_ns()) start_arm_a12 = false;
         }
 
         if (arm_holdoff > 0) {
@@ -2500,31 +1294,33 @@ uint16_t multi_level_accum(uint16_t pwm, uint32_t ppscount)
     /* A FRESH-ENTRY ARM WAS TRIED HERE AND REJECTED, which is worth recording
      * because the case that motivated it is real. On 26.08 21:47 the board reset
      * straight into algorithm 12 with the picDIV unsynced: the ramp sat near its
-     * top rail, Vphase flat at 3.116 V to +/-5 mV for the whole capture, and
-     * with LRN 3000 the usable band is +/-1650 ns so that voltage is INSIDE it.
-     * The detector reported a perfectly valid +1295 ns that never changed, the
-     * loop never armed (arm=0 throughout), fired one level-0 correction that
-     * saturated the +/-500 LSB clamp, and sat there. Algorithm 10 arms on
-     * entering ACQ; algorithm 12 boots straight in and had nothing equivalent.
+     * top rail, Vphase flat at 3.116 V to +/-5 mV for the whole capture, and with
+     * LRN 3000 the usable band is +/-1650 ns, so that voltage was still inside it.
+     * The detector therefore reported a plausible +1295 ns that never changed.
+     * The loop never armed (arm=0 throughout), made one level-0 correction that
+     * saturated the +/-500 LSB clamp, and then remained stranded.
      *
-     * The obvious repair — on a fresh entry, arm unless the phase is valid AND
-     * inside the ACQ window, exactly algorithm 10's boot question — measures
-     * badly, and for a reason that matters. It also fires when the detector is
-     * working and the phase merely happens to be far out, and then the arm
-     * THROWS AWAY a good measurement: the divider re-syncs to a quantised offset
-     * of a few hundred ns, and algorithm 12 handles that step so poorly that the
-     * loop walks the PWM off and never returns. Simulated from +1295 ns on the
-     * oscillator replayed from that day's log: without the arm the loop pulls in
-     * cleanly (19 zero-crossings, back inside +/-16 ns), with it the phase ends
-     * at 4.3e6 ns. Arming is not a free action, and "the phase is far out" is
-     * not evidence that the divider is lost.
+     * The obvious repair was to arm on fresh entry whenever the phase was invalid
+     * or outside the acquisition window. That proved worse: it also fires when the
+     * detector is working normally and the phase merely happens to be far from
+     * zero, throwing away a valid measurement. Re-arming the divider places the
+     * phase at a quantised offset of a few hundred nanoseconds, and algorithm 12's
+     * large-error path handles that disturbance poorly.
      *
-     * What IS evidence is below: far out AND not moving. That distinguishes the
-     * two cases, and it is the one that ships. (The fragility of algorithm 12's
-     * large-error path is a separate problem and is in the TODO.) */
+     * Replaying the oscillator from that day's log starting at +1295 ns confirmed
+     * the distinction: without the fresh-entry arm the loop pulled in cleanly
+     * (19 zero-crossings, eventually inside +/-16 ns); with it, phase diverged to
+     * about 4.3e6 ns. Re-arming is therefore not a harmless recovery action, and
+     * "phase is far out" alone is not evidence that the divider has lost sync.
+     *
+     * What IS useful evidence is tested below: phase far out AND not moving. That
+     * separates a genuinely stranded detector from a valid large phase error.
+     * The fragility of algorithm 12's large-error path is a separate issue.
+     */
 
-    /* Just re-armed: the divider output has jumped to a quantised offset and
-     * the first few readings are that jump, not the oscillator. Let it settle. */
+    /* Just re-armed: the divider output has jumped to a quantised offset and the
+     * first few readings describe that jump rather than the oscillator. Let it
+     * settle before using them. */
     if (s_mla_post_arm > 0) {
         s_mla_post_arm--;
         s_mla_quiet = 0;
@@ -2678,7 +1474,7 @@ uint16_t multi_level_accum(uint16_t pwm, uint32_t ppscount)
                 if (drift < 0.0) drift = -drift;
                 int32_t ax = (phase_ns < 0) ? -phase_ns : phase_ns;
                 bool testable = (expect > 4.0 * noise) &&
-                                ((double)ax > (double)g_ltic.acq_threshold_ns);
+                                ((double)ax > (double)ltic_acquisition_threshold_ns());
                 if (testable && drift < 0.25 * expect) {
                     if (s_mla_dw_still < 255u) s_mla_dw_still++;
                 } else {
@@ -3319,13 +2115,14 @@ uint16_t multi_level_accum(uint16_t pwm, uint32_t ppscount)
 /* ======================================================================
  * ALGORITHM 13 — three-state Kalman filter (phase, frequency, aging)
  *
- * WHY THIS EXISTS, given 10, 11 and 12 all work.
+ * WHY THIS EXISTS, given algorithms 11 and 12 already provide effective
+ * phase-discipline loops.
  *
- * Every one of them has a bandwidth chosen once and then lived with. Algo 10
- * switches between three of them; algo 11 has a time constant; algo 12 picks a
- * level from a threshold table. All three are answering the same question —
- * "how much of this second's phase reading should I believe?" — with a number
- * decided in advance.
+ * Both rely on control bandwidths chosen ahead of time: algorithm 11 uses a
+ * configured time constant, while algorithm 12 selects a level from a
+ * threshold table. In different ways, both are answering the same question —
+ * "how much of this second's phase measurement should I trust?" — using
+ * parameters fixed in advance.
  *
  * A Kalman filter answers it from the variances instead, and re-answers it every
  * second. It knows how noisy the detector is because it measures it, and it
@@ -3897,7 +2694,7 @@ static void kf_reset(const kf_scale_t *k)
 
 /* ---- algorithm-private persistence ------------------------------------ */
 
-#define AL11_REC_VER 1u
+#define AL11_REC_VER 2u
 #define AL12_REC_VER 1u
 
 typedef struct {
@@ -3912,8 +2709,6 @@ typedef struct {
     int16_t  temp_coeff;
     uint16_t temp_ref;
     uint8_t  flags;
-    uint16_t fa_win_dpll;
-    uint16_t fa_win_lock;
 } Algo11Record_t;
 
 typedef struct {
@@ -3925,10 +2720,8 @@ typedef struct {
     int32_t  lim[11];
 } Algo12Record_t;
 
-static bool algo_fa_window_valid(uint16_t v)
-{
-    return v == 10u || v == 100u || v == 1000u;
-}
+
+
 
 bool algo11_store_save(void)
 {
@@ -3944,8 +2737,6 @@ bool algo11_store_save(void)
     r.temp_coeff   = g_lars.temp_coeff;
     r.temp_ref     = g_lars.temp_ref;
     r.flags        = g_lars.flags;
-    r.fa_win_dpll  = g_freq_damp_win_dpll;
-    r.fa_win_lock  = g_freq_damp_win_lock;
     return flash_ring_write(REC_AL11, (const uint8_t *)&r, sizeof(r));
 }
 
@@ -3972,10 +2763,6 @@ bool algo11_store_load(void)
         return false;
     if (r.lock_factor < 1u || r.lock_factor > 100u || r.temp_ref > 4095u)
         return false;
-    if (!algo_fa_window_valid(r.fa_win_dpll) ||
-        !algo_fa_window_valid(r.fa_win_lock))
-        return false;
-
     g_lars.gain         = r.gain;
     g_lars.damping      = r.damping;
     g_lars.time_const_s = r.time_const_s;
@@ -3986,8 +2773,6 @@ bool algo11_store_load(void)
     g_lars.temp_coeff   = r.temp_coeff;
     g_lars.temp_ref     = r.temp_ref;
     g_lars.flags        = r.flags;
-    g_freq_damp_win_dpll = r.fa_win_dpll;
-    g_freq_damp_win_lock = r.fa_win_lock;
     return true;
 }
 
@@ -4489,7 +3274,7 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
     if (have && fresh && !s_kf_ctl_fast &&
         s_kf_upd_n >= (uint32_t)kf_acq_horizon()) {
         double axp = (ph_i < 0) ? -(double)ph_i : (double)ph_i;
-        if (axp <= (double)g_ltic.acq_threshold_ns)
+        if (axp <= (double)ltic_acquisition_threshold_ns())
             s_kf_ctl_fast = true;
     }
 
@@ -4776,8 +3561,8 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
         {
             double h  = 0.5 * (double)g_ltic_cal.range_ns;
             double h0 = 0.5 * h;
-            if (h0 < (double)g_ltic.acq_threshold_ns)
-                h0 = (double)g_ltic.acq_threshold_ns;
+            if (h0 < (double)ltic_acquisition_threshold_ns())
+                h0 = (double)ltic_acquisition_threshold_ns();
             double x = (ph_i < 0) ? -(double)ph_i : (double)ph_i;
             double a = tail ? 1.5 : (h > h0 ? (x - h0) / (h - h0) : 0.0);
             if (!tail && a > 1.0) a = 1.0;
@@ -5090,7 +3875,7 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
                          * fault - it needs hours of quiet tracking to develop -
                          * so nothing is lost by standing back during pull-in. */
                         double axp = (ph_i < 0) ? -(double)ph_i : (double)ph_i;
-                        bool tracking = (axp <= (double)g_ltic.acq_threshold_ns)
+                        bool tracking = (axp <= (double)ltic_acquisition_threshold_ns())
                                         && (s_kf_r_upd >= 500u);
                         double qm;
                         if (tracking) {
@@ -5365,7 +4150,7 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
      *   not locked and would otherwise have claimed to be within one second of
      *   the first reading that landed inside the band by luck.
      *
-     * The band is g_ltic.acq_threshold_ns, which LC measures — the same
+     * The band is ltic_acquisition_threshold_ns(), which LC measures — the same
      * threshold this algorithm already uses for s_kf_ctl_fast, for the tracking
      * test and for the arm patience gate. Nothing is invented here and nothing
      * is fixed at build time; on a board whose detector resolves better, LC
@@ -5376,7 +4161,7 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
      * second copy here would have made the bar's dwell mean something different
      * on 13 than on 10, 11 and 12. */
     {
-        double band = (double)g_ltic.acq_threshold_ns;
+        double band = (double)ltic_acquisition_threshold_ns();
         double sig  = sqrt(s_kf_P[0][0] > 0.0 ? s_kf_P[0][0] : 0.0);
         s_kf_locked = (band > 0.0) && (s_kf_holdover == 0u) &&
                       (fabs(s_kf_x0) <= band) && (sig <= band);
@@ -5405,7 +4190,7 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
      * railed case, the one that actually happened, CLEARED the counter and
      * nothing ever armed. */
     {
-        double thr = (double)g_ltic.acq_threshold_ns;
+        double thr = (double)ltic_acquisition_threshold_ns();
         double ax  = (ph_i < 0) ? -(double)ph_i : (double)ph_i;
         /* KC, because the comment above says "the control below nulls the
          * phase over the horizon" and that is the CONTROLLER's horizon since
@@ -5858,7 +4643,6 @@ uint16_t adjustVctlPWM(uint16_t prev_pwm, uint32_t ppscount, uint8_t algo_no)
     switch (algo_no) {
         case 0:  return primitive_ctl_loop(prev_pwm, ppscount);
 #ifdef GPSDO_LTIC
-        case 10: return ltic_three_stage  (prev_pwm, ppscount);
         case 11: return ltic_lars_pi      (prev_pwm, ppscount);
         /* 12 belongs inside the guard with 10 and 11: it works on the detector's
          * phase and there is no fallback, so without GPSDO_LTIC there is nothing

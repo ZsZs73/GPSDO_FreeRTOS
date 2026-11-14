@@ -61,22 +61,21 @@ typedef struct {
     uint32_t updates;       /* corrections counted since reset             */
     uint32_t gated;         /* writes ignored: not locked, or calibrating  */
     /* RMS correction over the last N corrections, in DAC counts. Counted in
-     * CORRECTIONS, not seconds, because the correction rate depends on the
-     * algorithm: algorithm 11 steers once a second, algorithm 10 once per LIV.
-     * Labelling these in minutes would have meant one thing under algorithm 11
-     * and sixty times that under algorithm 10 with LIV 60 — the same number
-     * describing two different spans. Corrections are what the loop actually
-     * did, so that is what is counted. */
+     * CORRECTIONS, not seconds, because correction cadence varies by algorithm
+     * and operating state. A time-based label could therefore describe very
+     * different numbers of actual control actions.
+     *
+     * Corrections are what the loop actually applied, so that is what is counted. */
     double   rms_100;       /* last ~100 corrections                       */
     double   rms_1k;        /* ~1 000                                      */
     double   rms_10k;       /* ~10 000                                     */
     double   rms_100k;      /* ~100 000 — over a day at one per second     */
     double   bias_100k;     /* mean correction: non-zero means steady drift */
-    /* Measured interval between corrections, seconds. Lets the caller turn the
-     * correction counts above into wall-clock time without knowing which
-     * algorithm is running or what LIV is set to — algorithm 11 steers once a
-     * second, algorithm 10 once per LIV, and the answer differs by that factor.
-     * Zero until at least two corrections have been seen. */
+    /* Measured interval between corrections, in seconds. This lets callers convert
+     * the correction counts above into approximate wall-clock time without knowing
+     * the active algorithm's correction cadence.
+     *
+     * Zero until at least two corrections have been observed. */
     double   secs_per_corr;
     uint16_t peak;          /* largest single correction since reset, LSB   */
 } health_stats_t;

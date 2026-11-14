@@ -476,14 +476,17 @@ extern "C" {
    * plenty to sink the cap through PA1's drive. */
   // #define GPSDO_LTIC_ACTIVE_RESET   /* current-source variant only — see docs */
   #define LTIC_RESET_US       5   /* PA1 low-pulse width to zero the hold cap (us)      */
-  /* Legacy voltage→time calibration constant for the TIC ramp. The TIC charges
-   * a 1 nF cap with a constant current during the GPS-1PPS → OCXO-1PPS interval,
-   * so the latched voltage tracks the phase difference. This compile-time
-   * constant is a FALLBACK only: the `LC` command measures the real slope per
-   * board at runtime and stores ns_per_volt / zero_offset / range_ns in the
-   * live parameters (flash ring), which is what algorithm 10 and the
-   * displays actually use. Leave at 0; displays then show volts until LC runs,
-   * after which they show ns from the measured slope. */
+  /* Fallback voltage-to-time calibration constant for the TIC ramp. The TIC
+   * charges a 1 nF capacitor with constant current during the GPS-1PPS ->
+   * OCXO-1PPS interval, so the latched voltage tracks phase difference.
+   *
+   * This compile-time value is only a fallback. The `LC` command measures the
+   * actual detector slope for each board and stores ns_per_volt, zero_offset and
+   * range_ns in hardware calibration. The LTIC timing path and displays use that
+   * measured calibration.
+   *
+   * Leave this at 0 for normal operation: displays show volts until a valid LC
+   * calibration is available, then show phase in nanoseconds. */
   #define LTIC_NS_PER_VOLT    0.0f /* 0 = use measured LC calibration (normal) */
   /* Self-calibration (LC command) parameters. LC forces a small PWM offset so
    * the phase ramps linearly across the detector, measures the ramp rate from

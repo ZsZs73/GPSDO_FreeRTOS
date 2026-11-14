@@ -35,30 +35,11 @@ extern float g_altitude_offset;
 /* LT flag, defined in gpsdo_control.cpp; same local-extern pattern. */
 extern bool  g_show_local_time;
 
-/* LRN_DAMP_LO / LRN_DAMP_HI come from gpsdo_algorithms.h. */
 
 /* ---- field groups shared by more than one save ----
  *
  * Each is written from ONE place so that a group saved by two different
  * partials cannot drift apart across full and partial saves. */
-
-/* The twelve numbers ltic_autotune() derives from K. Not the detector
- * calibration (LC's), not the thresholds, not the state. */
-static void put_ltic_gains(SettingsBlock_t *s)
-{
-    s->ltic_dpll_kp = (float)g_ltic.dpll.Kp;
-    s->ltic_dpll_ki = (float)g_ltic.dpll.Ki;
-    s->ltic_dpll_kd = (float)g_ltic.dpll.Kd;
-    s->ltic_dpll_il = (float)g_ltic.dpll.I_LIMIT;
-    s->ltic_lock_kp = (float)g_ltic.lock.Kp;
-    s->ltic_lock_ki = (float)g_ltic.lock.Ki;
-    s->ltic_lock_kd = (float)g_ltic.lock.Kd;
-    s->ltic_lock_il = (float)g_ltic.lock.I_LIMIT;
-    s->ltic_acq_kp  = (float)g_ltic.acq.Kp;
-    s->ltic_acq_ki  = (float)g_ltic.acq.Ki;
-    s->ltic_acq_kd  = (float)g_ltic.acq.Kd;
-    s->ltic_acq_il  = (float)g_ltic.acq.I_LIMIT;
-}
 
 /* ---- snapshot: runtime -> SettingsBlock_t ---- */
 
@@ -81,23 +62,6 @@ static void snapshot_full(SettingsBlock_t *s)
     s->press_off   = g_pressure_offset;
     s->alt_off     = g_altitude_offset;
     s->svin_en     = g_svin_enabled ? 1u : 0u;
-    s->ltic_dpll_kp = (float)g_ltic.dpll.Kp;
-    s->ltic_dpll_ki = (float)g_ltic.dpll.Ki;
-    s->ltic_dpll_kd = (float)g_ltic.dpll.Kd;
-    s->ltic_dpll_il = (float)g_ltic.dpll.I_LIMIT;
-    s->ltic_lock_kp = (float)g_ltic.lock.Kp;
-    s->ltic_lock_ki = (float)g_ltic.lock.Ki;
-    s->ltic_lock_kd = (float)g_ltic.lock.Kd;
-    s->ltic_lock_il = (float)g_ltic.lock.I_LIMIT;
-    s->ltic_acq_th  = g_ltic.acq_threshold_ns;
-    s->ltic_dpll_th = g_ltic.dpll_lock_thresh;
-    s->ltic_lock_iv = g_ltic.lock_interval_s;
-    s->ltic_state   = g_ltic.state;
-    s->ltic_submode = g_ltic.submode;
-    s->ltic_acq_kp  = (float)g_ltic.acq.Kp;
-    s->ltic_acq_ki  = (float)g_ltic.acq.Ki;
-    s->ltic_acq_kd  = (float)g_ltic.acq.Kd;
-    s->ltic_acq_il  = (float)g_ltic.acq.I_LIMIT;
     /* LTIC-Lars (algo 11) */
     s->lars_gain     = g_lars.gain;
     s->lars_damping  = g_lars.damping;
@@ -109,10 +73,7 @@ static void snapshot_full(SettingsBlock_t *s)
     s->lars_tcoeff   = g_lars.temp_coeff;
     s->lars_tref     = g_lars.temp_ref;
     s->lars_flags    = g_lars.flags;
-    s->fa_win_dpll   = g_freq_damp_win_dpll;
-    s->fa_win_lock   = g_freq_damp_win_lock;
     s->lt_local      = g_show_local_time ? 1u : 0u;
-    s->lrn_en    = g_lrn_enable ? 1u : 0u;
     s->warmup_en = g_warmup_enable ? 1u : 0u;
     s->splash_en = g_splash_enable ? 1u : 0u;
     s->saw_en    = g_qerr_enable  ? 1u : 0u;
@@ -134,8 +95,10 @@ static void apply_full(const SettingsBlock_t *s)
     /* PWM & algo (PWM applied later by the boot sequence after live_store) */
     if (s->pwm != 0) gCtrl.pwm_output = s->pwm;
     /* Accept only algorithms implemented by this firmware. */
-    if (s->algo == 0u || (s->algo >= 10u && s->algo <= 13u))
+    if (s->algo == 0u || (s->algo >= 11u && s->algo <= 13u))
         gCtrl.active_algo = s->algo;
+    else
+        gCtrl.active_algo = 0u;
     /* 0 = unset/default; 1 = PWM, 2 = DITH. */
     if (s->dac_path >= 1u && s->dac_path <= 2u)
         g_dac_path = gpsdo_dac_path_resolve((uint8_t)(s->dac_path - 1u));
@@ -162,24 +125,6 @@ static void apply_full(const SettingsBlock_t *s)
     g_svin_enabled = (s->svin_en != 0u);
 
     /* LTIC loop/tuning params; detector calibration comes from REC_HW_CAL. */
-    if (is_finite_pos(s->ltic_dpll_kp, 0.0f, 100000.0f)) g_ltic.dpll.Kp = s->ltic_dpll_kp;
-    if (is_finite_pos(s->ltic_dpll_ki, 0.0f, 100000.0f)) g_ltic.dpll.Ki = s->ltic_dpll_ki;
-    if (is_finite_pos(s->ltic_dpll_kd, 0.0f, 100000.0f)) g_ltic.dpll.Kd = s->ltic_dpll_kd;
-    if (is_finite_pos(s->ltic_dpll_il, 0.0f, 100000.0f)) g_ltic.dpll.I_LIMIT = s->ltic_dpll_il;
-    if (is_finite_pos(s->ltic_lock_kp, 0.0f, 100000.0f)) g_ltic.lock.Kp = s->ltic_lock_kp;
-    if (is_finite_pos(s->ltic_lock_ki, 0.0f, 100000.0f)) g_ltic.lock.Ki = s->ltic_lock_ki;
-    if (is_finite_pos(s->ltic_lock_kd, 0.0f, 100000.0f)) g_ltic.lock.Kd = s->ltic_lock_kd;
-    if (is_finite_pos(s->ltic_lock_il, 0.0f, 100000.0f)) g_ltic.lock.I_LIMIT = s->ltic_lock_il;
-    if (is_finite_pos(s->ltic_acq_th, 0.0f, 1.0e9f))  g_ltic.acq_threshold_ns = s->ltic_acq_th;
-    if (is_finite_pos(s->ltic_dpll_th, 0.0f, 1.0f))   g_ltic.dpll_lock_thresh = s->ltic_dpll_th;
-    if (s->ltic_lock_iv != 0u && s->ltic_lock_iv != 0xFFFFu)
-        g_ltic.lock_interval_s = s->ltic_lock_iv;
-    if (s->ltic_state <= LTIC_LOCK) g_ltic.state = s->ltic_state;
-    if (s->ltic_submode <= 1u)      g_ltic.submode = s->ltic_submode;
-    if (is_finite_pos(s->ltic_acq_kp, 0.0f, 100000.0f)) g_ltic.acq.Kp = s->ltic_acq_kp;
-    if (is_finite_pos(s->ltic_acq_ki, 0.0f, 100000.0f)) g_ltic.acq.Ki = s->ltic_acq_ki;
-    if (is_finite_pos(s->ltic_acq_kd, 0.0f, 100000.0f)) g_ltic.acq.Kd = s->ltic_acq_kd;
-    if (is_finite_pos(s->ltic_acq_il, 0.0f, 100000.0f)) g_ltic.acq.I_LIMIT = s->ltic_acq_il;
     /* LTIC-Lars (algo 11). Gain 0 is valid (auto); the remaining fields are
      * range-checked like the LTIC block above. */
     if (isfinite(s->lars_gain) && s->lars_gain >= 0.0f && s->lars_gain <= 10000.0f)
@@ -193,17 +138,9 @@ static void apply_full(const SettingsBlock_t *s)
     g_lars.temp_coeff = s->lars_tcoeff;           /* full int16 range valid */
     if (s->lars_tref <= 4095u)                    g_lars.temp_ref = s->lars_tref;
     g_lars.flags = s->lars_flags;
-    /* FA damping windows: only the three legal values are accepted, so a
-     * corrupt or zero field leaves the compile-time default in place. */
-    if (s->fa_win_dpll == 10u || s->fa_win_dpll == 100u || s->fa_win_dpll == 1000u)
-        g_freq_damp_win_dpll = s->fa_win_dpll;
-    if (s->fa_win_lock == 10u || s->fa_win_lock == 100u || s->fa_win_lock == 1000u)
-        g_freq_damp_win_lock = s->fa_win_lock;
     g_show_local_time = (s->lt_local != 0u);
 
-    /* LRN enable is user configuration; learned values come from REC_LIVE. */
-    g_lrn_enable = (s->lrn_en != 0u);
-    /* enable flags */
+/* enable flags */
     g_warmup_enable = (s->warmup_en != 0u);
     g_splash_enable = (s->splash_en != 0u);
     g_qerr_enable   = (s->saw_en == 1u);
@@ -300,12 +237,6 @@ bool settings_save_partial(settings_partial_t which)
         s.tz_str[sizeof(s.tz_str) - 1] = '\0';
         break;
     case SET_LTIC:
-        put_ltic_gains(&s);
-        s.ltic_acq_th  = g_ltic.acq_threshold_ns;
-        s.ltic_dpll_th = g_ltic.dpll_lock_thresh;
-        s.ltic_lock_iv = g_ltic.lock_interval_s;
-        s.ltic_state   = g_ltic.state;
-        s.ltic_submode = g_ltic.submode;
         /* LTIC-Lars (algo 11) rides with the LTIC group: one ES LTIC saves both */
         s.lars_gain     = g_lars.gain;
         s.lars_damping  = g_lars.damping;
@@ -317,14 +248,11 @@ bool settings_save_partial(settings_partial_t which)
         s.lars_tcoeff   = g_lars.temp_coeff;
         s.lars_tref     = g_lars.temp_ref;
         s.lars_flags    = g_lars.flags;
-        s.fa_win_dpll   = g_freq_damp_win_dpll;
-        s.fa_win_lock   = g_freq_damp_win_lock;
         break;
     case SET_FLAGS:
         s.warmup_en = g_warmup_enable ? 1u : 0u;
         s.splash_en = g_splash_enable ? 1u : 0u;
         s.saw_en    = g_qerr_enable  ? 1u : 0u;
-        s.lrn_en    = g_lrn_enable   ? 1u : 0u;
         s.svin_en   = g_svin_enabled ? 1u : 0u;
         /* The backlight rides with the display flags: splash and brightness
          * are one description of what the panel does, and `BL` should no more

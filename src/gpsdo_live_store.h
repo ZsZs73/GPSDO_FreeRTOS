@@ -1,18 +1,8 @@
 /* ======================================================================
- * gpsdo_live_store.h  —  learned/runtime persistence over the flash ring
+ * gpsdo_live_store.h - live PWM persistence over the flash ring
  *
- * REC_LIVE owns runtime state which changes during normal operation and is
- * useful across warm restarts. It does not own user configuration, algorithm
- * selection, or hardware calibration.
- *
- * Current payload (10 bytes, little-endian):
- *   [0..3]  learned drift    float
- *   [4..7]  learned damping  float
- *   [8..9]  last PWM         uint16_t
- *
- * Automatic writes keep the existing wear policy: a 20-minute minimum interval
- * plus material learned-value change. Explicit save requests bypass that time
- * gate and retry after a failed write.
+ * REC_LIVE contains only the last operating PWM (uint16_t). Old learner
+ * payloads have a different length and are therefore rejected on recall.
  * ====================================================================== */
 #ifndef GPSDO_LIVE_STORE_H
 #define GPSDO_LIVE_STORE_H

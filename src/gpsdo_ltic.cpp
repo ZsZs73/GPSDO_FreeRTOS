@@ -52,3 +52,12 @@ double ltic_phase_raw_ns(bool *valid, float *sample_voltage)
 }
 
 #endif
+
+
+float ltic_acquisition_threshold_ns(void)
+{
+    float th = g_ltic_cal.range_ns / 4.0f;
+    if (th < 20.0f)  th = 20.0f;
+    if (th > 200.0f) th = 200.0f;
+    return th;
+}

@@ -27,7 +27,7 @@
 #include <stdbool.h>
 
 /* Settings payload layout version. Development builds do not migrate old layouts. */
-#define SETTINGS_VER  101u
+#define SETTINGS_VER  103u
 
 /* The flat on-flash block. Total size must stay <= FR_PAYLOAD (504 B).
  * Stored using the native STM32 struct layout; SETTINGS_VER and payload size
@@ -40,14 +40,6 @@ typedef struct {
     float    alt_off;        /* g_altitude_offset                          */
     uint8_t  svin_en;        /* g_svin_enabled                             */
     /* LTIC loop/tuning params (hardware calibration lives in REC_HW_CAL) */
-    float    ltic_dpll_kp, ltic_dpll_ki, ltic_dpll_kd, ltic_dpll_il;
-    float    ltic_lock_kp, ltic_lock_ki, ltic_lock_kd, ltic_lock_il;
-    float    ltic_acq_th;    /* g_ltic.acq_threshold_ns                    */
-    float    ltic_dpll_th;   /* g_ltic.dpll_lock_thresh                    */
-    uint16_t ltic_lock_iv;   /* g_ltic.lock_interval_s                     */
-    uint8_t  ltic_state;     /* g_ltic.state                               */
-    uint8_t  ltic_submode;   /* g_ltic.submode                             */
-    float    ltic_acq_kp, ltic_acq_ki, ltic_acq_kd, ltic_acq_il;
     /* LTIC-Lars params (algo 11) */
     float    lars_gain;      /* g_lars.gain (0 = auto from CT)             */
     float    lars_damping;   /* g_lars.damping                            */
@@ -59,11 +51,8 @@ typedef struct {
     int16_t  lars_tcoeff;    /* g_lars.temp_coeff                         */
     uint16_t lars_tref;      /* g_lars.temp_ref                           */
     uint8_t  lars_flags;     /* g_lars.flags                              */
-    uint16_t fa_win_dpll;    /* g_freq_damp_win_dpll (FAD)                */
-    uint16_t fa_win_lock;    /* g_freq_damp_win_lock (FAL)                */
     uint8_t  lt_local;       /* g_show_local_time (LT): 1 = local, 0 = UTC */
     /* LRN enable is user configuration; learned values are owned by REC_LIVE. */
-    uint8_t  lrn_en;
     /* enable flags */
     uint8_t  warmup_en;      /* g_warmup_enable                            */
     uint8_t  splash_en;      /* g_splash_enable                            */
@@ -98,7 +87,7 @@ typedef enum {
     SET_ALL    = 0,   /* full save from runtime (plain ES)                */
     SET_TZ     = 1,   /* tz_mode, tz_manual_min, tz_str                   */
     SET_LTIC   = 2,   /* all ltic_* fields                                */
-    SET_FLAGS  = 3,   /* warmup_en, splash_en, saw_en, lrn_en, svin_en,   */
+    SET_FLAGS  = 3,   /* warmup_en, splash_en, saw_en, svin_en,   */
                       /* bl_pct — the display group                        */
     SET_ALGO   = 4,   /* pwm, algo, dac_path, AV scale                    */
     SET_PO     = 5,   /* press_off, alt_off                               */

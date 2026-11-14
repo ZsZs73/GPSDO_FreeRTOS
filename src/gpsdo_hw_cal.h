@@ -9,7 +9,7 @@
 /* Shared LTIC detector calibration.
  *
  * These values describe the detector/board and are consumed by algorithms
- * 10-13; they are not owned by algorithm 10. */
+ * 10-13; they are not owned by any individual control algorithm. */
 typedef struct {
     float  ns_per_volt;      /* detector phase slope [ns/V]                  */
     float  zero_offset;      /* detector voltage at zero phase [V]           */

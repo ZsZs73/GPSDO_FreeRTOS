@@ -586,12 +586,11 @@ static void do_calibrate_tune(void)
         gFreq.flush_requested = true;
         xSemaphoreGive(xFreqMutex);
     }
-    /* RESTART THE LOOP, EVERY TIME. CT has just put a new code on the pin,
-     * and every loop keeps its own copy of where the pin should be —
-     * algorithm 11's integrator, algorithm 10's absolute target — which still
-     * holds the code from before the sweep. Re-seeding from CT's new null keeps
-     * the first post-calibration corrections from steering back toward stale
-     * pre-calibration state. */
+    /* RESTART THE LOOP, EVERY TIME. CT has just put a new code on the output,
+     * while the active control loop may still hold internal state derived from
+     * the pre-calibration operating point. Re-seeding the loop from CT's new null
+     * prevents the first post-calibration corrections from steering back toward
+     * stale pre-calibration state. */
     algo_request_restart();
 
     xEventGroupClearBits(xSysEvents, EVT_NEED_TUNE);
@@ -632,11 +631,12 @@ static void do_calibrate_tune(void)
  * zero_offset is approximated as the mid-scale voltage (the true phase-zero
  * crossing needs a separate alignment step; mid-scale is a safe starting point
  * the loop can refine). Every result is range-guarded; on any failure the PWM
- * is restored and the LTIC params are left unchanged.
+ * is restored and the LTIC calibration is left unchanged.
  *
- * Runs in the control task (like CT) so PWM manipulation is safe. This only
- * fills the calibration fields (ns_per_volt, zero_offset, range_ns); the
- * phase-discipline loop (algo 10) then uses them.
+ * Runs in the control task (like CT) so PWM manipulation is safe. The measured
+ * ns_per_volt, zero_offset and range_ns values are stored as shared LTIC
+ * hardware calibration and are consumed by the common LTIC timing path used
+ * by the surviving phase-discipline algorithms.
  * ====================================================================== */
 static void do_ltic_calibrate(void)
 {
@@ -1216,9 +1216,6 @@ static void do_ltic_calibrate(void)
     g_ltic_cal.ns_per_volt = (float)nsv;
     g_ltic_cal.zero_offset = (float)zero_off;
     g_ltic_cal.range_ns    = (float)range_ns;
-    g_ltic.centre_v    = 0.0f;
-    ltic_autotune();
-
     OUT_SERIAL.print("LC: ns_per_volt=");  OUT_SERIAL.print(nsv, 3);
     OUT_SERIAL.print("  zero_offset=");    OUT_SERIAL.print(zero_off, 4);
     OUT_SERIAL.print("V  span=");          OUT_SERIAL.print(span, 3);

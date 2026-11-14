@@ -16,23 +16,32 @@
 #include "gpsdo_health.h"
 #include "gpsdo_hw_cal.h"
 
-/* Weights, in CORRECTIONS rather than seconds. A decade apart, so the four
- * windows cover four orders of magnitude without overlapping usefully.
+/* Weights are measured in CORRECTIONS rather than seconds. A decade separates
+ * each value, so the four windows span four orders of magnitude:
  *
- * What they span in wall-clock time depends on the algorithm, which is exactly
- * why they are not labelled in minutes:
+ *     100
+ *     1 000
+ *     10 000
+ *     100 000 corrections
  *
- *              algorithm 11 (1 s)   algorithm 10, LIV 60
- *     100            1.7 min              1.7 h
- *     1 000          17 min               17 h
- *     10 000         2.8 h                7 days
- *     100 000        28 h                 70 days
+ * Wall-clock duration depends on the active control loop. Algorithms 11, 12
+ * and 13 can have different correction cadences, and that cadence can also
+ * vary with operating state. Labelling these windows in minutes or hours
+ * would therefore give the same N a different meaning depending on how the
+ * loop is behaving.
  *
- * These are exponential weights, so N is a time constant and not a hard window:
- * about 63% of the weight falls inside N corrections and 95% inside 3N. The
- * oldest data fades rather than dropping out. That costs four multiply-adds per
- * correction and no memory, where a ring buffer holding 100 000 samples would be
- * most of the RAM budget to answer the same question no better. */
+ * These are exponential weights, so N is a time constant rather than a hard
+ * window: about 63% of the weight lies within the most recent N corrections
+ * and about 95% within 3N. Older data fades gradually instead of dropping out.
+ *
+ * Measuring in corrections also matches what this statistic represents: the
+ * loop's actual steering activity. The measured correction interval reported
+ * alongside it can be used to convert the counts into approximate wall-clock
+ * time when needed.
+ *
+ * This costs four multiply-adds per correction and requires no sample buffer;
+ * storing 100 000 individual corrections would consume a substantial fraction
+ * of the available RAM for little benefit. */
 #define A_100   (1.0 / 100.0)
 #define A_1K    (1.0 / 1000.0)
 #define A_10K   (1.0 / 10000.0)
@@ -45,7 +54,6 @@
 bool health_loop_locked(void)
 {
     switch (gCtrl.active_algo) {
-        case 10: return (g_ltic.state == LTIC_LOCK);
         case 11: return g_lars_locked;
         case 12: return mlacc_locked();
         case 13: return kf_locked();

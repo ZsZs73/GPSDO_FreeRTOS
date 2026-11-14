@@ -247,7 +247,6 @@ void setup()
     OUT_SERIAL.println("https://github.com/AndrewBCN/STM32-GPSDO");
     OUT_SERIAL.println("Algo 0 original design by Andre Balsa");
 #ifdef GPSDO_LTIC
-    OUT_SERIAL.println("Algo 10 (LTIC 3-stage) inspired by Dan Wiering's measurements");
     OUT_SERIAL.println("Algo 11 (LTIC-Lars) after Lars Walenius' PI loop");
     OUT_SERIAL.println("Algo 12 (multi-level accumulator) after Alan Cashin (MIS42N)");
     OUT_SERIAL.println("Algo 13 (Kalman filter) by J. M. Niewinski - original to this project");

@@ -8,7 +8,6 @@
  * AI:       Claude Opus 5 (Anthropic), GLM-5.3 Max (Z.ai), Qwen3.8-Max
  *
  *
- * Algorithm 10 uses PidParams_t for its ACQ, DPLL and LOCK gain sets.
  *
  * Physical system: 16-bit PWM DAC, ~48.8 uV/LSB, dual RC filter
  * (tau ~ 200 ms). The OCXO gain is NOT a constant of this firmware: it is
@@ -26,50 +25,18 @@
 //struct FreqData_t;
 
 /* ---- Runtime-tunable PID parameters --------------------------------- */
-typedef struct {
-    double Kp;
-    double Ki;
-    double Kd;
-    double I_LIMIT;
-} PidParams_t;
-
 /* Reset state when switching among supported algorithms. */
 void algo_request_restart(void);
 
 
-/* ---- Algorithm 10: LTIC three-stage PLL (ACQ → DPLL → LOCK) ----------
- * Disciplines the OCXO from the hardware TIC phase voltage (PA1) instead of
- * the TIM2 cycle counter. A state machine: ACQ pulls phase into the
- * detector's unambiguous range (and auto-arms the picDIV), DPLL settles
- * frequency+phase quickly with a wide-band PID, LOCK then updates slowly
- * (every lock_interval_s) with a narrow-band PID to approach minimum error.
- *
- * NOTE: the loop itself is not implemented yet (planned "phase A"); these
- * parameters, their CLI commands and EEPROM persistence exist now so the
- * configuration survives reboots and is ready when the loop is written.
- * Shared detector calibration lives in gpsdo_hw_cal.*; this structure owns
- * only algorithm-10 control/tuning state. */
-typedef struct {
-    /* Three PID sets — ACQ (coarse pull-in), DPLL (wide-band), LOCK (narrow) */
-    PidParams_t acq;         /* ACQ stage PID (coarse, frequency-led)         */
-    PidParams_t dpll;        /* DPLL stage PID (fast settle)                  */
-    PidParams_t lock;        /* LOCK stage PID (slow, narrow-band)            */
-    /* State transition thresholds + LOCK cadence */
-    float acq_threshold_ns;  /* |phase| below this → ACQ done, enter DPLL     */
-    float dpll_lock_thresh;  /* frequency error below this → enter LOCK       */
-    uint16_t lock_interval_s;/* LOCK update period [s] (default 300)          */
-    uint8_t  state;          /* last ACQ/DPLL/LOCK state (resume after warm)  */
-    uint8_t  submode;        /* 0 = pure LTIC, 1 = hybrid (reserved/future)   */
-    float    centre_v;       /* ACQ centring target [V]; 0 = use range middle */
-} LticParams_t;
-
-extern LticParams_t g_ltic;
-void ltic_autotune(void);
-
 /* ---- Algorithm 11 (LTIC-Lars) — continuous PI loop after Lars Walenius ----
- * A single continuous PI loop (no ACQ/DPLL/LOCK state machine), with a filtered
- * phase term, adaptive pre-filter, and an optional temperature feed-forward.
- * Uses the shared LTIC detector calibration from gpsdo_hw_cal.* for scale. */
+ * Continuous phase PI control using the shared LTIC timing path. The measured
+ * phase is filtered before correction, with adaptive pre-filtering and optional
+ * temperature feed-forward.
+ *
+ * Detector voltage interpretation and calibration are provided by gpsdo_ltic.*
+ * / gpsdo_hw_cal.*, while paired TIM-TP qErr correction and picDIV re-arm
+ * handling are provided by gpsdo_timing.*. */
 typedef struct {
     float    gain;           /* VCO gain: DAC bits per TIC ns (0 = auto from CT) */
     float    damping;        /* loop damping on the integral term            */
@@ -98,22 +65,7 @@ extern bool  g_lars_gain_auto;  /* true = scale came from CT, false = manual LG 
 
 uint16_t ltic_lars_pi(uint16_t pwm, uint32_t ppscount);
 
-extern bool     g_lrn_enable;
-extern float    g_lrn_drift;
-extern float    g_lrn_damp;
 
-/* Damping multiplier legal band, shared with live_store so a restored value
- * from older flash can be clamped into range on load. */
-#define LRN_DAMP_LO     0.45f
-#define LRN_DAMP_HI     1.5f
-extern float    g_ltic_acq_centre_gain;  /* algo 10: ACQ centring gain [LSB/V]  */
-extern float    g_ltic_acq_centre_cap;   /* algo 10: ACQ centring cap   [LSB]   */
-extern float    g_lrn_slope_ns_s;
-extern uint16_t g_lrn_osc_period;
-extern float    g_lrn_osc_amp_ns;
-
-/* LTIC state enum (stored in g_ltic.state) */
-enum { LTIC_ACQ = 0, LTIC_DPLL = 1, LTIC_LOCK = 2 };
 
 
 /* ---- Algorithm selector --------------------------------------------- */
@@ -156,8 +108,6 @@ uint16_t primitive_ctl_loop(uint16_t pwm, uint32_t ppscount);
  * A declaration costs nothing when the definition is absent, so the guard
  * belongs on the code, not on the vocabulary used to describe it. */
 #ifdef GPSDO_LTIC
-uint16_t ltic_three_stage(uint16_t pwm, uint32_t ppscount);
-
 /* Algorithm 12: multi-level accumulator, after Alan Cashin (MIS42N).
  *
  * REQUIRES GPSDO_LTIC — it works on the detector's phase in nanoseconds. An early
@@ -187,7 +137,7 @@ void mlacc_get_stats(mlacc_stats_t *out);
 /* ---- live lock verdicts, one per algorithm that can form one -------------
  *
  * Algorithms 10 and 11 have always published theirs as plain state
- * (g_ltic.state == LTIC_LOCK, g_lars_locked). These are the same statement for
+ * (g_lars_locked). These are the same statement for
  * 12 and 13, which had none — so the display invented a test of its own and
  * the correction statistics in gpsdo_health.cpp gave up and excluded both.
  * Decided inside the algorithm, at the one place it knows; read by the TFT
