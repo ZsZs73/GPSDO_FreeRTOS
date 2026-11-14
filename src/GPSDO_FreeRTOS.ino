@@ -324,6 +324,11 @@ void setup()
      * the selected algorithm's private configuration. Storage details and
      * CONFIG logging live in gpsdo_config_load.cpp.
      * ------------------------------------------------------------------ */
+    /* ---- Hardware POST ---- */
+    gpsdo_hw_post_begin();
+
+    gpsdo_hw_discover();
+
     gpsdo_config_load();
 
     /* Apply the restored control output. */
@@ -332,10 +337,6 @@ void setup()
     /* Log the final active configuration. */
     gpsdo_config_log_active();
 
-    /* ---- Hardware POST ---- */
-    gpsdo_hw_post_begin();
-
-    gpsdo_hw_discover();
     /* ---- GPS init ---- */
     gpsdo_gps_init();
 

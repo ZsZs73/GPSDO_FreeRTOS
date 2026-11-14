@@ -14,12 +14,24 @@
 #include "gpsdo_settings_store.h"
 #include "gpsdo_hw_cal.h"
 #include "gpsdo_algorithms.h"
+#include "gpsdo_ubx_timtp.h"
+#include "gpsdo_dac.h"
 #include "gpsdo_log.h"
 
 #include <stdint.h>
+#include <Arduino.h>
+#include <stdio.h>
 
 /* Defined in gpsdo_cli.cpp. */
 extern int16_t g_time_offset_min;
+
+extern float    g_pressure_offset;
+extern float    g_altitude_offset;
+extern bool     g_show_local_time;
+extern uint8_t  g_tz_mode;
+extern int16_t  g_tz_manual_min;
+extern char     g_tz_str[48];
+extern uint8_t  g_tft_bl_pct;
 
 
 static bool    s_saved_algo_valid = false;
@@ -28,7 +40,7 @@ static void log_settings_status(settings_load_status_t st, uint8_t version)
 {
     switch (st) {
     case SETTINGS_LOAD_OK:
-        gpsdo_log_event(GPSDO_LOG_INFO, "CONFIG", "Settings loaded from flash.");
+        /* Successful restore is shown by the detailed CONFIG values below. */
         break;
 
     case SETTINGS_LOAD_RECOVERED:
@@ -76,12 +88,17 @@ static void log_live_status(live_load_status_t st)
 {
     switch (st) {
     case LIVE_LOAD_OK:
-        gpsdo_log_event(GPSDO_LOG_INFO, "CONFIG", "Live state loaded from flash.");
+        gpsdo_logf(
+            GPSDO_LOG_INFO, "CONFIG",
+            "Live state: PWM %u.",
+            (unsigned)gCtrl.pwm_output);
         break;
 
     case LIVE_LOAD_RECOVERED:
-        gpsdo_log_event(GPSDO_LOG_WARN, "CONFIG",
-            "Latest saved live state in flash is corrupt; recovered previous valid live state.");
+        gpsdo_logf(
+            GPSDO_LOG_WARN, "CONFIG",
+            "Latest saved live state in flash is corrupt; recovered previous valid live state. PWM: %u.",
+            (unsigned)gCtrl.pwm_output);
         break;
 
     case LIVE_LOAD_MISSING:
@@ -115,22 +132,16 @@ void gpsdo_algo_config_load(uint8_t algo)
 {
 #ifdef GPSDO_LTIC
     if (algo == 11u) {
-        if (algo11_store_load())
+        if (!algo11_store_load())
             gpsdo_log_event(GPSDO_LOG_INFO, "ALGO",
-                            "Algorithm 11 configuration loaded from flash.");
-        else
-            gpsdo_log_event(GPSDO_LOG_INFO, "ALGO",
-                            "Algorithm 11 has no valid saved configuration; using current defaults.");
+                            "ALG11 has no valid saved configuration; using current defaults.");
         return;
     }
 
     if (algo == 12u) {
-        if (algo12_store_load())
+        if (!algo12_store_load())
             gpsdo_log_event(GPSDO_LOG_INFO, "ALGO",
-                            "Algorithm 12 configuration loaded from flash.");
-        else
-            gpsdo_log_event(GPSDO_LOG_INFO, "ALGO",
-                            "Algorithm 12 has no valid saved configuration; using current defaults.");
+                            "ALG12 has no valid saved configuration; using current defaults.");
         return;
     }
 #endif
@@ -143,11 +154,8 @@ void gpsdo_algo_config_load(uint8_t algo)
 
     switch (st) {
     case KF_CONFIG_OK:
-        gpsdo_log_event(
-            GPSDO_LOG_INFO, "CONFIG",
-            "ALG13 configuration loaded from flash.");
+        /* Successful restore is shown by the detailed ALG13 values below. */
         break;
-
     case KF_CONFIG_RECOVERED:
         gpsdo_log_event(
             GPSDO_LOG_WARN, "CONFIG",
@@ -281,9 +289,7 @@ static void load_hardware_calibration(void)
 
     switch (st) {
     case HW_CAL_OK:
-        gpsdo_log_event(
-            GPSDO_LOG_INFO, "CONFIG",
-            "Hardware calibration loaded from flash.");
+        /* Successful restore is shown by the detailed CONFIG values below. */
         break;
 
     case HW_CAL_RECOVERED:
@@ -351,18 +357,204 @@ void gpsdo_config_load(void)
     load_hardware_calibration();
 
     /* The settings record has now established the selected algorithm. */
+}
+
+static const char *cfg_onoff(bool v)
+{
+    return v ? "on" : "off";
+}
+
+static void cfg_fmt_float(char *out, size_t n, double v, unsigned decimals)
+{
+    char tmp[32];
+    if (decimals > 9u) decimals = 9u;
+    dtostrf(v, 0, (int)decimals, tmp);
+    snprintf(out, n, "%s", tmp);
+}
+
+static void log_common_settings_values(void)
+{
+    gpsdo_logf(
+        GPSDO_LOG_INFO, "CONFIG",
+        "Settings: algorithm %u, DAC %s, SAW %s, warmup %s, survey-in %s.",
+        (unsigned)gCtrl.active_algo,
+        gpsdo_dac_path_name(g_dac_path),
+        cfg_onoff(g_qerr_enable),
+        cfg_onoff(g_warmup_enable),
+        cfg_onoff(g_svin_enabled));
+}
+
+static void log_misc_settings_values(void)
+{
+    char po[20], ao[20], tz[72];
+    cfg_fmt_float(po, sizeof(po), (double)g_pressure_offset, 1u);
+    cfg_fmt_float(ao, sizeof(ao), (double)g_altitude_offset, 1u);
+
+    if (g_tz_mode == 2u && g_tz_str[0] != '\0') {
+        snprintf(tz, sizeof(tz), "clock %s, timezone %s",
+                 g_show_local_time ? "local time" : "UTC",
+                 g_tz_str);
+    } else if (g_tz_mode == 1u) {
+        snprintf(tz, sizeof(tz),
+                 "clock %s, timezone from GPS position (EU DST)",
+                 g_show_local_time ? "local time" : "UTC");
+    } else {
+        snprintf(tz, sizeof(tz), "clock %s, manual UTC offset %d min",
+                 g_show_local_time ? "local time" : "UTC",
+                 (int)g_tz_manual_min);
+    }
+
+    gpsdo_logf(
+        GPSDO_LOG_INFO, "CONFIG",
+        "Other: splash %s, backlight %u%%, pressure offset %s Pa, altitude offset %s m, %s.",
+        cfg_onoff(g_splash_enable), (unsigned)g_tft_bl_pct, po, ao, tz);
+}
+
+
+
+static void log_hardware_calibration_values(void)
+{
+    char k[24], av[16], nsv[20], zero[16], range[20];
+
+    cfg_fmt_float(av, sizeof(av), g_adc_vdiv, 2u);
+    if (hw_cal_k_valid()) {
+        cfg_fmt_float(k, sizeof(k), hw_cal_k_hz_per_lsb(), 9u);
+        gpsdo_logf(
+            GPSDO_LOG_INFO, "CONFIG",
+            "Hardware calibration: K %s Hz/LSB, ADC divider x%s.", k, av);
+    } else {
+        gpsdo_logf(
+            GPSDO_LOG_INFO, "CONFIG",
+            "Hardware calibration: K not set, ADC divider x%s.", av);
+    }
+
+    if (g_ltic_cal.ns_per_volt > 0.0f && g_ltic_cal.range_ns > 0.0f) {
+        cfg_fmt_float(nsv, sizeof(nsv), (double)g_ltic_cal.ns_per_volt, 3u);
+        cfg_fmt_float(zero, sizeof(zero), (double)g_ltic_cal.zero_offset, 3u);
+        cfg_fmt_float(range, sizeof(range), (double)g_ltic_cal.range_ns, 1u);
+        gpsdo_logf(
+            GPSDO_LOG_INFO, "CONFIG",
+            "LTIC calibration: %s ns/V, zero %s V, range %s ns, polarity %d.",
+            nsv, zero, range, (int)g_ltic_cal.polarity);
+    } else {
+        gpsdo_log_event(
+            GPSDO_LOG_INFO, "CONFIG",
+            "LTIC calibration: not set.");
+    }
+}
+
+static void log_active_algorithm_values(void)
+{
+    char a[24], b[24];
+
+    switch (gCtrl.active_algo) {
+    case 11u:
+        cfg_fmt_float(a, sizeof(a), (double)g_lars.gain, 3u);
+        cfg_fmt_float(b, sizeof(b), (double)g_lars.damping, 3u);
+        gpsdo_logf(
+            GPSDO_LOG_INFO, "ALGO",
+            "ALG11: gain %s%s, damping %s%s, TC %u s%s, filter /%u%s.",
+            a, g_lars.gain <= 0.0f ? " (auto, default)" : "",
+            b, g_lars.damping == 3.0f ? " (default)" : "",
+            (unsigned)g_lars.time_const_s,
+            g_lars.time_const_s == 60u ? " (default)" : "",
+            (unsigned)g_lars.filter_div,
+            g_lars.filter_div == 2u ? " (default)" : "");
+        gpsdo_logf(
+            GPSDO_LOG_INFO, "ALGO",
+            "ALG11: TIC offset %u%s, lock %u ns%s, lock factor %u%s, temp coeff %d%s.",
+            (unsigned)g_lars.tic_offset,
+            g_lars.tic_offset == 2620u ? " (default)" : "",
+            (unsigned)g_lars.lock_ns_lim,
+            g_lars.lock_ns_lim == 100u ? " (default)" : "",
+            (unsigned)g_lars.lock_factor,
+            g_lars.lock_factor == 5u ? " (default)" : "",
+            (int)g_lars.temp_coeff,
+            g_lars.temp_coeff == 0 ? " (default)" : "");
+        gpsdo_logf(
+            GPSDO_LOG_INFO, "ALGO",
+            "ALG11: temp ref %u%s, flags 0x%02X%s.",
+            (unsigned)g_lars.temp_ref,
+            g_lars.temp_ref == 0u ? " (default)" : "",
+            (unsigned)g_lars.flags,
+            g_lars.flags == 0u ? " (default)" : "");
+        break;
+
+    case 12u: {
+        const bool lim0_default =
+            g_mlacc_lim[0] == 1850 && g_mlacc_lim[1] == 3200 &&
+            g_mlacc_lim[2] == 5300 && g_mlacc_lim[3] == 8450 &&
+            g_mlacc_lim[4] == 12200 && g_mlacc_lim[5] == 21050;
+        const bool lim1_default =
+            g_mlacc_lim[6] == 32350 && g_mlacc_lim[7] == 59700 &&
+            g_mlacc_lim[8] == 110300 && g_mlacc_lim[9] == 210200 &&
+            g_mlacc_lim[10] == 259200;
+
+        cfg_fmt_float(a, sizeof(a), (double)g_mlacc_gain, 3u);
+        gpsdo_logf(
+            GPSDO_LOG_INFO, "ALGO",
+            "ALG12: gain %s%s, run level %u%s, limit source %u%s, target %u s%s.",
+            a, g_mlacc_gain <= 0.0f ? " (auto, default)" : "",
+            (unsigned)g_mlacc_run_level,
+            g_mlacc_run_level == 7u ? " (default)" : "",
+            (unsigned)g_mlacc_thr_src,
+            g_mlacc_thr_src == MLACC_THR_FOLLOW ? " (default)" : "",
+            (unsigned)g_mlacc_thr_tgt_s,
+            g_mlacc_thr_tgt_s == 0u ? " (default)" : "");
+        gpsdo_logf(
+            GPSDO_LOG_INFO, "ALGO",
+            "ALG12: limits 0..5: %ld %ld %ld %ld %ld %ld%s.",
+            (long)g_mlacc_lim[0], (long)g_mlacc_lim[1],
+            (long)g_mlacc_lim[2], (long)g_mlacc_lim[3],
+            (long)g_mlacc_lim[4], (long)g_mlacc_lim[5],
+            lim0_default ? " (default)" : "");
+        gpsdo_logf(
+            GPSDO_LOG_INFO, "ALGO",
+            "ALG12: limits 6..10: %ld %ld %ld %ld %ld%s.",
+            (long)g_mlacc_lim[6], (long)g_mlacc_lim[7],
+            (long)g_mlacc_lim[8], (long)g_mlacc_lim[9],
+            (long)g_mlacc_lim[10],
+            lim1_default ? " (default)" : "");
+        break;
+    }
+
+    case 13u:
+        cfg_fmt_float(a, sizeof(a), (double)g_kf_r_ns, 3u);
+        cfg_fmt_float(b, sizeof(b), (double)g_kf_q, 9u);
+        gpsdo_logf(
+            GPSDO_LOG_INFO, "ALGO",
+            "ALG13: KR %s ns%s, KQ %s%s, KT %u s%s, KC %u s%s, KF %u s%s.",
+            a, g_kf_r_ns <= 0.0f ? " (measured, default)" : "",
+            b, g_kf_q <= 0.0f ? " (adapted, default)" : "",
+            (unsigned)g_kf_horizon_s,
+            g_kf_horizon_s == 100u ? " (default)" : "",
+            (unsigned)g_kf_ctl_s,
+            g_kf_ctl_s == 0u ? " (auto, default)" : "",
+            (unsigned)g_kf_fast_s,
+            g_kf_fast_s == 16u ? " (default)" : "");
+        break;
+
+    default:
+        break;
+    }
+}
+
+static void log_boot_configuration_values(void)
+{
+    log_common_settings_values();
+    log_hardware_calibration_values();
+    log_misc_settings_values();
+
     gpsdo_algo_config_load(gCtrl.active_algo);
+    log_active_algorithm_values();
 }
 
 void gpsdo_config_log_active(void)
 {
-    /* Log the restored PWM that is actually applied. */
-    gpsdo_logf(
-        GPSDO_LOG_INFO,
-        "CONFIG",
-        "Active: PWM %u, algorithm %u, time offset %d min.",
-        (unsigned)gCtrl.pwm_output,
-        (unsigned)gCtrl.active_algo,
-        (int)g_time_offset_min
-    );
+    /*
+     * Detailed operator-facing boot inventory. The preceding load-status
+     * messages say whether each record came from flash, recovery, or defaults;
+     * these lines show the effective values that boot actually installed.
+     */
+    log_boot_configuration_values();
 }
