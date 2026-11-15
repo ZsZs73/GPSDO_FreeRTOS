@@ -27,6 +27,7 @@
 #include "gpsdo_hw.h"
 #include "gpsdo_health.h"
 #include "gpsdo_ubx_timtp.h"
+#include "gpsdo_ltic.h"
 #include "gpsdo_algorithms.h"
 #include "gpsdo_hw_cal.h"      /* shared LTIC detector calibration */
 #include "gpsdo_dac.h"
@@ -1078,24 +1079,30 @@ void ltic_read_fast(bool synced)
  * which point the number means nothing whatever. The 15%..85% band is where the
  * local slope stays within about a third of its anchor value.
  *
- * Returns true when the reading is inside the band the calibration covers.
- * *ns_out is written whenever LC has run, so a caller that wants the number
- * anyway still has it - but it has been told. */
+ * Band validity and raw voltage-to-phase conversion now come from
+ * gpsdo_ltic.cpp, the same helper used by the control path. This wrapper only
+ * adds the qErr latched with the displayed Vphase. */
 static bool ltic_display_phase(double *ns_out)
 {
-    if (g_ltic_cal.ns_per_volt <= 1.0f) return false;
+    /* The control loops and the displays must agree on what is a valid LTIC
+     * sample. gpsdo_ltic owns that detector-specific decision, including the
+     * calibrated 15%..85% Vsat band and the raw voltage-to-phase conversion.
+     *
+     * The display adds only its latched qErr: that value was captured with the
+     * displayed Vphase, whereas a live TIM-TP global may already describe the
+     * following pulse by the time this function runs.
+     */
+    bool valid = false;
+    double ns = ltic_phase_raw_ns(&valid, NULL);
 
-    double centre = (g_ltic_cal.zero_offset > 0.001f)
-                    ? (double)g_ltic_cal.zero_offset : 0.22;
-    double vsat_est = centre / 0.63212;
-    double v = (double)g_ltic_voltage;
+    /* Do not present an uncalibrated fallback conversion as detector phase. */
+    if (g_ltic_cal.ns_per_volt <= 1.0f)
+        valid = false;
 
-    if (ns_out) {
-        *ns_out = (v - centre) * (double)g_ltic_cal.ns_per_volt
-                  - (double)s_ltic_qerr_ns;
-    }
+    if (ns_out)
+        *ns_out = ns - (double)s_ltic_qerr_ns;
 
-    return (v > 0.15 * vsat_est) && (v < 0.85 * vsat_est);
+    return valid;
 }
 
 #endif /* GPSDO_LTIC */
