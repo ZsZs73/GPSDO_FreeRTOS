@@ -1605,7 +1605,7 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
     }
     buf[p++]='\r'; buf[p++]='\n';
 
-    /* Control lifecycle is always shown; algorithm detail is appended only
+    /* Control state is always shown; algorithm detail is appended only
      * once the selected algorithm actually owns the DAC. */
     {
         char ctl[64];

@@ -8,7 +8,7 @@
  * AI:       Claude Opus 5 (Anthropic), GLM-5.3 Max (Z.ai), Qwen3.8-Max
  *
  *
- * Handles the complete OCXO disciplining lifecycle:
+ * Handles the complete OCXO disciplining control flow:
  *   1. Warmup delay (configurable, default 300 s)
  *   2. Two-point linear interpolation calibration
  *   3. Periodic PWM DAC adjustment via the selected supported algorithm
@@ -1488,8 +1488,9 @@ void vControlTask(void *pvParameters)
          * Initial acquisition after boot remains immediate.
          */
         {
-            static bool     prev_ref_valid      = false;
-            static uint32_t recovery_start_ms   = 0;
+            static bool     prev_ref_valid       = false;
+            static bool     discipline_established = false;
+            static uint32_t recovery_start_ms    = 0;
             static uint32_t recovery_last_pps_ms = 0;
 
             bool pos_valid = false;
@@ -1507,6 +1508,12 @@ void vControlTask(void *pvParameters)
 
             bool cur_fix = pos_valid && pps_recent;
 
+            bool freq_ready = false;
+            if (xSemaphoreTake(xFreqMutex, pdMS_TO_TICKS(5)) == pdTRUE) {
+                freq_ready = gFreq.full100;
+                xSemaphoreGive(xFreqMutex);
+            }
+
             bool auto_ho = false;
             if (xSemaphoreTake(xCtrlMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
                 auto_ho = gCtrl.holdover_auto;
@@ -1518,15 +1525,23 @@ void vControlTask(void *pvParameters)
                 recovery_start_ms    = 0;
                 recovery_last_pps_ms = 0;
 
-                if (prev_ref_valid && !cur_fix) {
-                    /* Reference has been absent for PPS_LOST_TIMEOUT_MS. */
-                    if (xSemaphoreTake(xCtrlMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
-                        gCtrl.holdover_mode = true;
-                        gCtrl.holdover_auto = true;
-                        xSemaphoreGive(xCtrlMutex);
-                    }
+                if (cur_fix && freq_ready && !g_warmup_active && !g_calib_active)
+                    discipline_established = true;
 
-                    OUT_SERIAL.println("GPS fix lost — auto-holdover engaged");
+                if (prev_ref_valid && !cur_fix) {
+                    if (discipline_established) {
+                        /* We previously reached discipline: preserving the
+                         * last known-good control state is real holdover. */
+                        if (xSemaphoreTake(xCtrlMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+                            gCtrl.holdover_mode = true;
+                            gCtrl.holdover_auto = true;
+                            xSemaphoreGive(xCtrlMutex);
+                        }
+
+                        OUT_SERIAL.println("GPS fix lost — auto-holdover engaged");
+                    }
+                    /* Before first discipline this is acquisition loss, not
+                     * holdover; control state falls back to WAIT_GPS/WAIT_PPS. */
                     prev_ref_valid = false;
 
                 } else if (!prev_ref_valid && cur_fix) {

@@ -1,6 +1,6 @@
 #pragma once
 
-/* User-facing control lifecycle.
+/* User-facing control state.
  *
  * This is intentionally independent of Algorithm 11/12/13 internal states.
  * It answers only who currently owns the control path: warmup, calibration,

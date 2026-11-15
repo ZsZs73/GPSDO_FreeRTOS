@@ -217,6 +217,8 @@ uint16_t ltic_lars_pi(uint16_t pwm, uint32_t ppscount)
     static uint32_t s_freqok_railed = 0;      /* cycles: freq settled yet railed */
     static bool     s_start_arm = false;      /* (re)start: re-reference once  */
     static uint32_t s_rearm_holdoff = 0;      /* cool-down after a re-arm       */
+    static bool     s_bumpless_pending = false; /* anchor next real PWM update  */
+    static bool     s_prev_railed = false;    /* previous control branch        */
 
     /* Fresh entry: see the note at s_algo_restart. s_integ is this loop's DAC
      * accumulator and s_init false makes it re-seed from the PWM actually on
@@ -256,10 +258,12 @@ uint16_t ltic_lars_pi(uint16_t pwm, uint32_t ppscount)
         return pwm;
     }
 
-    /* One-time seed: start the integrator at the current PWM so we take over
-     * smoothly from whatever value the OCXO was already sitting at. */
+    /* One-time seed. The actual bumpless anchor is deferred until the first
+     * cycle that reaches the PWM output calculation, because startup may return
+     * early while ARM re-references the divider. */
     if (!s_init) {
-        s_integ      = (float)pwm;
+        s_integ      = (float)pwm;   /* temporary anchor until P/FF are known */
+        s_bumpless_pending = true;
         s_phase_filt = 0.0f;
         s_i_remain   = 0.0f;
         s_lock_cnt   = 0;
@@ -514,6 +518,19 @@ uint16_t ltic_lars_pi(uint16_t pwm, uint32_t ppscount)
         temp_ff = ((float)g_lars.temp_ref - temp_now)
                 * (float)g_lars.temp_coeff / 10000.0f;
     }
+
+    /* Bumpless handoff only: preserve the live PWM on first takeover and
+     * when the existing phase/frequency control branch changes. This does not
+     * alter either control law; normal PI steering resumes on the next cycle. */
+    const bool branch_changed =
+        !s_bumpless_pending && (railed != s_prev_railed);
+
+    if (s_bumpless_pending || branch_changed) {
+        s_integ    = (float)pwm - p_term - temp_ff;
+        s_i_remain = 0.0f;
+        s_bumpless_pending = false;
+    }
+    s_prev_railed = railed;
 
     /* ---- output = integrator + proportional + temp (Lars 297, 306) ---- */
     float out_f = s_integ + p_term + temp_ff;
