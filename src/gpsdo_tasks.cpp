@@ -23,6 +23,7 @@
 #include "gpsdo_config.h"
 #include "gpsdo_serial_tx.h"
 #include "gpsdo_state.h"
+#include "gpsdo_control_state.h"
 #include "gpsdo_log.h"
 #include "gpsdo_hw.h"
 #include "gpsdo_health.h"
@@ -1474,13 +1475,113 @@ buf[p++] = '\t';
 }
 
 /* ---- Human-readable report ------------------------------------------- */
+
+static void control_progress_text(char *out, size_t n)
+{
+    switch (gpsdo_control_stage()) {
+    case GPSDO_CONTROL_WARMUP:
+        snprintf(out, n, "Control: OCXO warmup %us",
+                 (unsigned)g_warmup_remaining);
+        break;
+
+    case GPSDO_CONTROL_CALIBRATION:
+        if (!g_calib_active) {
+            snprintf(out, n, "Control: calibration pending");
+            break;
+        }
+
+        switch (g_calib_kind) {
+        case CALIB_C:
+            snprintf(out, n, "Control: calibrating %us",
+                     (unsigned)g_calib_remaining);
+            break;
+        case CALIB_CT:
+            snprintf(out, n, "Control: tuning %us",
+                     (unsigned)g_calib_remaining);
+            break;
+        case CALIB_LC:
+            snprintf(out, n, "Control: LTIC cal %us",
+                     (unsigned)g_calib_remaining);
+            break;
+        default:
+            snprintf(out, n, "Control: calibrating");
+            break;
+        }
+        break;
+
+    case GPSDO_CONTROL_WAIT_GPS:
+        snprintf(out, n, "Control: waiting for GPS fix");
+        break;
+
+    case GPSDO_CONTROL_WAIT_PPS:
+        snprintf(out, n, "Control: waiting for PPS");
+        break;
+
+    case GPSDO_CONTROL_WAIT_FREQ:
+        {
+            const uint32_t have = gFreqSnap.ppscount;
+            const uint32_t remaining = (have < 100u) ? (100u - have) : 0u;
+            snprintf(out, n, "Control: waiting for frequency average (%lus)",
+                     (unsigned long)remaining);
+        }
+        break;
+
+    case GPSDO_CONTROL_HOLDOVER:
+        snprintf(out, n, "Control: holdover");
+        break;
+
+    case GPSDO_CONTROL_DISCIPLINE:
+    default:
+        switch (gpsdo_control_lock_state()) {
+        case GPSDO_LOCK_PLCK:
+            snprintf(out, n, "Control: discipline  Phase lock");
+            break;
+        case GPSDO_LOCK_FLCK:
+            snprintf(out, n, "Control: discipline  Freq lock");
+            break;
+        case GPSDO_LOCK_ACQ:
+        default:
+            snprintf(out, n, "Control: discipline  Acquire");
+            break;
+        }
+        break;
+    }
+}
+
+static const char *control_status_short_text(void)
+{
+    switch (gpsdo_control_stage()) {
+    case GPSDO_CONTROL_WAIT_GPS:
+        return "WGPS";
+    case GPSDO_CONTROL_WAIT_PPS:
+        return "WPPS";
+    case GPSDO_CONTROL_WAIT_FREQ:
+        return "WAVG";
+    case GPSDO_CONTROL_HOLDOVER:
+        return "HOLD";
+    case GPSDO_CONTROL_DISCIPLINE:
+        switch (gpsdo_control_lock_state()) {
+        case GPSDO_LOCK_PLCK: return "PLCK";
+        case GPSDO_LOCK_FLCK: return "FLCK";
+        case GPSDO_LOCK_ACQ:
+        default:              return "ACQ";
+        }
+    case GPSDO_CONTROL_WARMUP:
+        return "WARM";
+    case GPSDO_CONTROL_CALIBRATION:
+        return "CAL";
+    default:
+        return "----";
+    }
+}
+
 static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
                                 const CtrlData_t *c, const Uptime_t *u)
 {
     static char buf[SBUF_SIZE];
     int p = 0;
 
-    /* Uptime + UTC date and time */
+    /* Uptime + UTC date/time + GPS quality */
     p=sa(buf,p,"Up: "); p=sa(buf,p,u->days_str); buf[p++]=' ';
     p=sa(buf,p,u->time_str);
     if (g->valid) {
@@ -1492,23 +1593,112 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
         p=s2(buf,p,g->mins);  buf[p++]=':';
         p=s2(buf,p,g->secs);
     }
+    p=sa(buf,p,"  GPS:");
+    p=sa(buf,p,g->pos_valid ? "FIX" : "NOFIX");
+    p=sa(buf,p,"  Sat:"); p=si(buf,p,g->sats);
+    if (g->time_mode) {
+        p=sa(buf,p,"  HDOP:TIME");
+    } else if (g->pos_valid) {
+        p=sa(buf,p,"  HDOP:"); p=sd(buf,p,(double)g->hdop/100.0,2);
+    } else {
+        p=sa(buf,p,"  HDOP:---");
+    }
     buf[p++]='\r'; buf[p++]='\n';
 
-    /* GPS position */
-    if (g->pos_valid) {
-        p=sa(buf,p,"Lat: "); p=sd(buf,p,g->lat,6);
-        p=sa(buf,p," Lon: "); p=sd(buf,p,g->lon,6);
-        p=sa(buf,p," Alt: "); p=sd(buf,p,(double)g->alt + (double)g_altitude_offset,1);
-        p=sa(buf,p,"m Sat:"); p=si(buf,p,g->sats);
-        if (g->time_mode) { p=sa(buf,p," HDOP:TIME"); }
-        else { p=sa(buf,p," HDOP:"); p=sd(buf,p,(double)g->hdop/100.0,2); }
-        buf[p++]='\r'; buf[p++]='\n';
-    } else {
-        p=sa(buf,p,"GPS: no position fix yet\r\n");
+    /* Control lifecycle is always shown; algorithm detail is appended only
+     * once the selected algorithm actually owns the DAC. */
+    {
+        char ctl[64];
+        control_progress_text(ctl, sizeof(ctl));
+        p=sa(buf,p,ctl);
     }
+    if (gpsdo_control_algorithm_active()) {
+    if (c->active_algo >= 11 && c->active_algo <= 13) {
+            /* algorithm number + short name, so the log says which loop is learning */
+            const char *algo_name = "?";
+            switch (c->active_algo) {
+                case 0:  algo_name = "primitive";   break;
+    case 11: algo_name = "LTIC-Lars";   break;
+                case 12: algo_name = "multi-level"; break;
+                case 13: algo_name = "kalman";      break;
+                default: break;
+            }
+            p=sa(buf,p,"  Algo:"); p=si(buf,p,c->active_algo);
+            p=sa(buf,p," ("); p=sa(buf,p,algo_name); p=sa(buf,p,")");
+            p=sa(buf,p,"  state="); p=sa(buf,p,c->trendstr);
 
-    /* Frequency */
-    p=sa(buf,p,"Freq: ");
+            if (c->active_algo == 11) {
+                /* Algo 11 (LTIC-Lars) runs its own PI loop and does NOT use the LRN
+                 * feed-forward, so reporting drift/slope/damp here would be stale and
+                 * misleading. Show what actually steers it: the frequency scale in
+                 * use (auto from CT, or manual LG) and the filtered phase. */
+                p=sa(buf,p,"  gain=");
+                if (g_lars_gain_auto) p=sa(buf,p,"auto");
+                else                  p=sd(buf,p,(double)g_lars.gain,3);
+                p=sa(buf,p,"  scale="); p=sd(buf,p,(double)g_lars_scale,0);
+                p=sa(buf,p,"  phase="); p=sd(buf,p,(double)g_lars_phase_filt,1);
+                p=sa(buf,p,"ns  "); p=sa(buf,p, g_lars_locked ? "LOCK" : "acq");
+            } else if (c->active_algo == 12) {
+                /* Algo 12 has no phase detector and no LRN feed-forward. What matters
+                 * is the raw count error it accumulates and which level last acted:
+                 * a low level means it is correcting often, a high one that it has
+                 * settled and is averaging for longer before touching anything. */
+                /* static, NOT a local. The stack frame of this function is sized at
+                 * compile time, so a struct declared in a branch that never executes
+                 * still reserves its space on every call — and this runs inside
+                 * vDisplayTask, which also carries four snapshot structs and
+                 * TFT_eSPI's font rendering. Twenty bytes was enough to take the
+                 * display task over its stack and the symptom was a white screen:
+                 * the task died before tft.init() ever ran. Only this task calls it,
+                 * so static costs nothing and is safe. */
+                static mlacc_stats_t m;
+                mlacc_get_stats(&m);
+                p=sa(buf,p,"  ph="); p=si(buf,p,(int)g_last_offset); p=sa(buf,p,"ns");
+                p=sa(buf,p,"  level="); p=si(buf,p,(int)m.last_action);
+                p=sa(buf,p,"  corr="); p=si(buf,p,(int)m.corrections);
+                p=sa(buf,p,"  arm="); p=si(buf,p,(int)m.arms);
+                p=sa(buf,p,"  sig="); p=si(buf,p,(int)m.sigma_ns); p=sa(buf,p,"ns");
+                p=sa(buf,p,"  zc="); p=si(buf,p,(int)m.zero_cross);
+                p=sa(buf,p,"  secs="); p=si(buf,p,(int)m.seconds);
+            } else if (c->active_algo == 13) {
+                /* Algo 13 (Kalman). What matters is the ESTIMATE, not this second's
+                 * reading: the phase and frequency the filter believes, how well it
+                 * believes the phase (sigma), and whether it is being fed at all.
+                 * static for the same stack reason as the algo-12 block above. */
+                static kf_stats_t k;
+                kf_get_stats(&k);
+                p=sa(buf,p,"  ph="); p=sd(buf,p,(double)k.phase_ns,1); p=sa(buf,p,"ns");
+                p=sa(buf,p,"  f="); p=sd(buf,p,(double)k.freq_ns_s * 1000.0,2);
+                p=sa(buf,p,"ps/s  sig="); p=sd(buf,p,(double)k.sigma_ns,2);
+                p=sa(buf,p,"ns  R="); p=sd(buf,p,(double)k.r_ns,2);
+                p=sa(buf,p,"  rej="); p=si(buf,p,(int)k.rejects);
+                /* The rate, not just the total: a gate quietly discarding a ninth
+                 * of the readings is the kind of thing a cumulative counter hides
+                 * for twelve hours. Only shown once it is worth looking at. */
+                if (k.rej_pct >= 0.5f) { p=sa(buf,p,"("); p=sd(buf,p,(double)k.rej_pct,1); p=sa(buf,p,"%)"); }
+                if (k.r_pinned) p=sa(buf,p,"  Rpin");
+                if (k.arms) { p=sa(buf,p,"  arm="); p=si(buf,p,(int)k.arms); }
+                if (k.holdover_s) { p=sa(buf,p,"  HOLD="); p=si(buf,p,(int)k.holdover_s);
+                                    p=sa(buf,p,"s"); }
+                p=sa(buf,p,"  locked="); p=sa(buf,p,kf_locked() ? "yes" : "no");
+            }
+            /* qErr is reported beside Vphase below, using the value latched on
+             * this LTIC read cycle rather than whatever TIM-TP frame is latest
+             * when the human report happens to be printed. */
+        } else {
+            p=sa(buf,p,"  Algo: 0 (primitive)");
+            p=sa(buf,p,"  state="); p=sa(buf,p,c->trendstr);
+        }
+    }
+    buf[p++]='\r'; buf[p++]='\n';
+
+    /* Actuator + oscillator measurement */
+    p=sa(buf,p,"PWM:"); p=si(buf,p,c->pwm_output);
+    p=sa(buf,p,"  Vctl:"); p=sd(buf,p,
+        ((double)c->avg_vctl_adc / 4096.0) *
+        ((c->avg_vdd_adc > 0) ? ((1.21 * 4096.0) / (double)c->avg_vdd_adc) : 3.3),
+        3);
+    p=sa(buf,p,"V  Freq:");
     if (f->calcfreq64 > 0) { p=su64(buf,p,f->calcfreq64); p=sa(buf,p," Hz"); }
     else                   { p=sa(buf,p,"---"); }
     if (f->full10)    { p=sa(buf,p,"  10s:");  p=sd(buf,p,f->avg10,   1); }
@@ -1517,129 +1707,45 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
     if (f->full10000) { p=sa(buf,p," 10ks:");  p=sd(buf,p,f->avg10000,4); }
     buf[p++]='\r'; buf[p++]='\n';
 
-    /* PWM / Vctl */
-    p=sa(buf,p,"PWM:"); p=si(buf,p,c->pwm_output);
-    p=sa(buf,p,"  Vctl:"); p=sd(buf,p,
-        ((double)c->avg_vctl_adc / 4096.0) *
-        ((c->avg_vdd_adc > 0) ? ((1.21 * 4096.0) / (double)c->avg_vdd_adc) : 3.3),
-        3);
-    p=sa(buf,p,"V");
-    if (c->holdover_mode) p=sa(buf,p," [HOLDOVER]");
-    else { p=sa(buf,p," "); p=sa(buf,p,c->trendstr); }
-    /* Extra algorithm telemetry for the surviving LTIC-based loops. */
-    if (c->active_algo >= 11 && c->active_algo <= 13) {
-        /* algorithm number + short name, so the log says which loop is learning */
-        const char *algo_name = "?";
-        switch (c->active_algo) {
-            case 0:  algo_name = "primitive";   break;
-case 11: algo_name = "LTIC-Lars";   break;
-            case 12: algo_name = "multi-level"; break;
-            case 13: algo_name = "kalman";      break;
-            default: break;
-        }
-        p=sa(buf,p,"\r\nAlgo: "); p=si(buf,p,c->active_algo);
-        p=sa(buf,p," ("); p=sa(buf,p,algo_name); p=sa(buf,p,")");
-
-        if (c->active_algo == 11) {
-            /* Algo 11 (LTIC-Lars) runs its own PI loop and does NOT use the LRN
-             * feed-forward, so reporting drift/slope/damp here would be stale and
-             * misleading. Show what actually steers it: the frequency scale in
-             * use (auto from CT, or manual LG) and the filtered phase. */
-            p=sa(buf,p," gain=");
-            if (g_lars_gain_auto) p=sa(buf,p,"auto");
-            else                  p=sd(buf,p,(double)g_lars.gain,3);
-            p=sa(buf,p," scale="); p=sd(buf,p,(double)g_lars_scale,0);
-            p=sa(buf,p," phase="); p=sd(buf,p,(double)g_lars_phase_filt,1);
-            p=sa(buf,p,"ns "); p=sa(buf,p, g_lars_locked ? "LOCK" : "acq");
-        } else if (c->active_algo == 12) {
-            /* Algo 12 has no phase detector and no LRN feed-forward. What matters
-             * is the raw count error it accumulates and which level last acted:
-             * a low level means it is correcting often, a high one that it has
-             * settled and is averaging for longer before touching anything. */
-            /* static, NOT a local. The stack frame of this function is sized at
-             * compile time, so a struct declared in a branch that never executes
-             * still reserves its space on every call — and this runs inside
-             * vDisplayTask, which also carries four snapshot structs and
-             * TFT_eSPI's font rendering. Twenty bytes was enough to take the
-             * display task over its stack and the symptom was a white screen:
-             * the task died before tft.init() ever ran. Only this task calls it,
-             * so static costs nothing and is safe. */
-            static mlacc_stats_t m;
-            mlacc_get_stats(&m);
-            p=sa(buf,p," ph="); p=si(buf,p,(int)g_last_offset); p=sa(buf,p,"ns");
-            p=sa(buf,p," level="); p=si(buf,p,(int)m.last_action);
-            p=sa(buf,p," corr="); p=si(buf,p,(int)m.corrections);
-            p=sa(buf,p," arm="); p=si(buf,p,(int)m.arms);
-            p=sa(buf,p," sig="); p=si(buf,p,(int)m.sigma_ns); p=sa(buf,p,"ns");
-            p=sa(buf,p," zc="); p=si(buf,p,(int)m.zero_cross);
-            p=sa(buf,p," secs="); p=si(buf,p,(int)m.seconds);
-        } else if (c->active_algo == 13) {
-            /* Algo 13 (Kalman). What matters is the ESTIMATE, not this second's
-             * reading: the phase and frequency the filter believes, how well it
-             * believes the phase (sigma), and whether it is being fed at all.
-             * static for the same stack reason as the algo-12 block above. */
-            static kf_stats_t k;
-            kf_get_stats(&k);
-            p=sa(buf,p," ph="); p=sd(buf,p,(double)k.phase_ns,1); p=sa(buf,p,"ns");
-            p=sa(buf,p," f="); p=sd(buf,p,(double)k.freq_ns_s * 1000.0,2);
-            p=sa(buf,p,"ps/s sig="); p=sd(buf,p,(double)k.sigma_ns,2);
-            p=sa(buf,p,"ns R="); p=sd(buf,p,(double)k.r_ns,2);
-            p=sa(buf,p," rej="); p=si(buf,p,(int)k.rejects);
-            /* The rate, not just the total: a gate quietly discarding a ninth
-             * of the readings is the kind of thing a cumulative counter hides
-             * for twelve hours. Only shown once it is worth looking at. */
-            if (k.rej_pct >= 0.5f) { p=sa(buf,p,"("); p=sd(buf,p,(double)k.rej_pct,1); p=sa(buf,p,"%)"); }
-            if (k.r_pinned) p=sa(buf,p," Rpin");
-            if (k.arms) { p=sa(buf,p," arm="); p=si(buf,p,(int)k.arms); }
-            if (k.holdover_s) { p=sa(buf,p," HOLD="); p=si(buf,p,(int)k.holdover_s);
-                                p=sa(buf,p,"s"); }
-            p=sa(buf,p," locked="); p=sa(buf,p,kf_locked() ? "yes" : "no");
-        }
-        /* qErr is reported beside Vphase below, using the value latched on
-         * this LTIC read cycle rather than whatever TIM-TP frame is latest
-         * when the human report happens to be printed. */
-    } else {
-        p=sa(buf,p,"\r\nAlgo: 0 (primitive)");
-    }
-    buf[p++]='\r'; buf[p++]='\n';
-
     /* Sensors */
-    p=sa(buf,p,"Encl:"); p=sd(buf,p,g_encl_temp,1); p=sa(buf,p,"C ");
-                        p=sd(buf,p,g_encl_pres,1); p=sa(buf,p,"hPa ");
+    p=sa(buf,p,"Encl:"); p=sd(buf,p,g_encl_temp,1); p=sa(buf,p,"C  ");
+                        p=sd(buf,p,g_encl_pres,1); p=sa(buf,p,"hPa  ");
                         p=sd(buf,p,g_encl_humi,1); p=sa(buf,p,"%rH  ");
-    p=sa(buf,p,"OCXO:"); p=sd(buf,p,g_ocxo_temp,1); p=sa(buf,p,"C ");
-                        p=sd(buf,p,g_ocxo_volt,2); p=sa(buf,p,"V ");
+    p=sa(buf,p,"OCXO:"); p=sd(buf,p,g_ocxo_temp,1); p=sa(buf,p,"C  ");
+                        p=sd(buf,p,g_ocxo_volt,2); p=sa(buf,p,"V  ");
                         p=sd(buf,p,g_ocxo_curr,0); p=sa(buf,p,"mA");
 #ifdef GPSDO_LTIC
-    p=sa(buf,p,"  Vphase:");
-    p=sd(buf,p,(double)g_ltic_voltage,3);
-    p=sa(buf,p,"V");
+    if (gpsdo_control_algorithm_active()) {
+        p=sa(buf,p,"  Vphase:");
+        p=sd(buf,p,(double)g_ltic_voltage,3);
+        p=sa(buf,p,"V");
 
-    p=sa(buf,p," qErr:");
-    if (!g_qerr_enable) {
-        p=sa(buf,p,"off");
-    } else if (s_ltic_qerr_valid) {
-        p=sd(buf,p,(double)s_ltic_qerr_ns,1);
-        p=sa(buf,p,"ns");
-    } else {
-        p=sa(buf,p,"wait");
-    }
+        p=sa(buf,p," qErr:");
+        if (!g_qerr_enable) {
+            p=sa(buf,p,"off");
+        } else if (s_ltic_qerr_valid) {
+            p=sd(buf,p,(double)s_ltic_qerr_ns,1);
+            p=sa(buf,p,"ns");
+        } else {
+            p=sa(buf,p,"wait");
+        }
 
-    {
-        double ph_ns = 0.0;
-        bool ok = ltic_display_phase(&ph_ns);
+        {
+            double ph_ns = 0.0;
+            bool ok = ltic_display_phase(&ph_ns);
 
-        if (g_ltic_cal.ns_per_volt > 1.0f) {
-            p=sa(buf,p," dph:");
-            if (ok) {
-                p=sd(buf,p,ph_ns,1);
-                p=sa(buf,p,"ns");
-            } else {
-                p=sa(buf,p,"ovf");
+            if (g_ltic_cal.ns_per_volt > 1.0f) {
+                p=sa(buf,p," dph:");
+                if (ok) {
+                    p=sd(buf,p,ph_ns,1);
+                    p=sa(buf,p,"ns");
+                } else {
+                    p=sa(buf,p,"ovf");
+                }
             }
         }
+        if (g_ltic_kept) p=sa(buf,p," LTIC:held");
     }
-    if (g_ltic_kept) p=sa(buf,p," LTIC:held");
 #endif
     /* CPU load, appended LAST on purpose: every reader of this line — the
      * tuner, the log scrapers — searches for its field rather than anchoring at
@@ -2645,7 +2751,7 @@ case 11: algo_name = "LTIC-Lars";   break;
               double e10 = f->avg10 - 10000000.0;
               if (e10 < -0.150 || e10 > 0.150) locked = false;  /* stale echo */
           }
-          if (strncmp(c->trendstr,"hit",3) == 0) locked = true;
+          if (strncmp(control_status_short_text(),"hit",3) == 0) locked = true;
       }
       return locked;
   }
@@ -2925,7 +3031,10 @@ case 11: algo_name = "LTIC-Lars";   break;
       snprintf(s,sizeof(s),"Uptime: %s %s", u->days_str, u->time_str);
       tft_val(3, TFT_COL_L, TFT_GRID_Y+2*TFT_ROW_H, TFT_S(156), TFT_COL_VALUE, s);
 
-      snprintf(s,sizeof(s),"Algo: %u %s", c->active_algo, c->trendstr);
+      if (gpsdo_control_algorithm_active())
+          snprintf(s,sizeof(s),"Algo: %u %s", c->active_algo, control_status_short_text());
+      else
+          control_progress_text(s, sizeof(s));
       tft_val(4, TFT_COL_L, TFT_GRID_Y+3*TFT_ROW_H, TFT_S(156), TFT_COL_VALUE, s);
 
 #if defined(GPSDO_TFT_ILI9488)
@@ -4248,7 +4357,7 @@ void vDisplayTask(void *pvParameters)
             {
                 char pwm_line[17];
                 snprintf(pwm_line, sizeof(pwm_line), "PWM:%5u %s",
-                         snap_c.pwm_output, snap_c.trendstr);
+                         snap_c.pwm_output, control_status_short_text());
                 int llen = (int)strlen(pwm_line);
                 while (llen < 15) pwm_line[llen++] = ' ';
                 pwm_line[15] = ' ';   /* placeholder for blink char */
