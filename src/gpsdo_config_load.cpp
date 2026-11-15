@@ -364,6 +364,16 @@ static const char *cfg_onoff(bool v)
     return v ? "on" : "off";
 }
 
+static const char *cfg_saw_mode(void)
+{
+    switch (g_qerr_mode) {
+    case QERR_MODE_OFF: return "off";
+    case QERR_MODE_ON:  return "on";
+    default:            return "auto";
+    }
+}
+
+
 static void cfg_fmt_float(char *out, size_t n, double v, unsigned decimals)
 {
     char tmp[32];
@@ -379,7 +389,7 @@ static void log_common_settings_values(void)
         "Settings: algorithm %u, DAC %s, SAW %s, warmup %s, survey-in %s.",
         (unsigned)gCtrl.active_algo,
         gpsdo_dac_path_name(g_dac_path),
-        cfg_onoff(g_qerr_enable),
+        cfg_saw_mode(),
         cfg_onoff(g_warmup_enable),
         cfg_onoff(g_svin_enabled));
 }

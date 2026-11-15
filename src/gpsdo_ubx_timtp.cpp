@@ -38,7 +38,8 @@
 #include <Arduino.h>
 
 /* ---- published state (read by the TIC phase path) ---- */
-volatile bool     g_qerr_enable   = false;   /* SAW command toggles this      */
+volatile uint8_t g_qerr_mode   = QERR_MODE_AUTO;
+volatile bool    g_qerr_enable = true;
 volatile bool     g_qerr_valid    = false;   /* a fresh qErr has been seen    */
 volatile float    g_qerr_ns       = 0.0f;    /* latest qErr [ns]              */
 volatile uint32_t g_qerr_count    = 0;       /* total TIM-TP frames parsed    */

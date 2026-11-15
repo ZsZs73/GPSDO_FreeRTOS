@@ -102,6 +102,16 @@ static void cli_reject(const char *msg)
     cli_putln(msg);
 }
 
+static const char *cli_saw_mode_name(uint8_t mode)
+{
+    switch (mode) {
+    case QERR_MODE_OFF:  return "0 (off)";
+    case QERR_MODE_ON:   return "1 (on)";
+    default:             return "A (auto, default)";
+    }
+}
+
+
 static void cli_autosaved(settings_partial_t grp, const char *members)
 {
     if (settings_save_partial(grp)) {
@@ -341,7 +351,7 @@ static void print_help(void)
     cli_putln("  LNV/LZO/LRN LTIC cal: ns/V, zero-offset V, range ns");
     cli_putln("  LPOL [-1/0/1] PWM->phase polarity (0=not set, loop holds)");
     cli_putln("  AP          Arm picDIV");
-    cli_putln("  SAW 0|1     TIM-TP qErr correction on/off (auto-saved)");
+    cli_putln("  SAW A|0|1     TIM-TP qErr correction auto/on/off (auto-saved)");
 
     cli_putln("  -- Algo 11: LTIC-Lars continuous PI --");
     cli_putln("  LG [val]    Gain: 0=auto from CT calibration, else manual");
@@ -2765,15 +2775,9 @@ static void dispatch(char *line)
     }
 
     if (cli_ieq(verb, "SAW")) {
-        /* sawtooth (qErr) correction on/off + status. Subtracts the receiver
+        /* sawtooth (qErr) correction auto/on/off + status. Subtracts the receiver
          * quantization error (UBX-TIM-TP) from the TIC phase. */
         if (arg == NULL) {
-            cli_puts("sawtooth="); cli_puts(g_qerr_enable ? "1 (on)" : "0 (off)");
-            cli_puts("  qErr=");
-            if (g_qerr_valid) { cli_putfloat(g_qerr_ns, 1); cli_puts(" ns"); }
-            else              { cli_puts("(no TIM-TP)"); }
-            cli_puts("  frames="); cli_putint((int)g_qerr_count);
-            cli_putln("");
             /* Which pulse does the qErr describe, and did we find it?
              * UBX-13003221-R15 p.66: the TIM-TP sent after pulse N-1 belongs
              * to pulse N, and bit 3 of the flags byte says which convention
@@ -2782,57 +2786,83 @@ static void dispatch(char *line)
              * print the receiver's own answer AND how often the lookup found
              * its pulse. A paired count near zero means the TIM-TP frame is
              * arriving after the pulse it describes and the correction is
-             * being skipped, not misapplied. */
-            cli_puts("  mode=");
-            cli_puts(g_qerr_mode_next ? "next pulse" : "this pulse");
-            cli_puts(" (flags=0x");
-            cli_putint((int)g_qerr_flags);
-            cli_puts(")  paired=");
-            cli_putint((int)g_qerr_paired);
-            cli_puts("/");
-            cli_putint((int)(g_qerr_paired + g_qerr_unpaired));
-            cli_putln("");
-            /* Where the misses land. The rule accepts +1; anything else means
-             * the loop is subtracting nothing and steering on a phase with the
-             * sawtooth still in it. */
-            cli_puts("  latch lag <=-1/0/+1/+2/+3/>=+4:");
-            for (unsigned i = 0; i < QERR_LAG_BINS; i++) {
-                cli_puts(" "); cli_putint((int)g_qerr_latchlag[i]);
+             * being skipped, not misapplied.
+             *
+             * The lag histogram shows where misses land. The rule accepts +1;
+             * anything else means the loop subtracts nothing and steers on a
+             * phase with the sawtooth still in it. */
+            char line[240], qerr[20];
+            if (g_qerr_valid) {
+                dtostrf(g_qerr_ns, 0, 1, qerr);
+                snprintf(line, sizeof(line),
+                         "SAW: %s  qErr=%sns  frames=%lu  TIM-TP=%s  flags=0x%02X  paired=%lu/%lu",
+                         cli_saw_mode_name(g_qerr_mode), qerr,
+                         (unsigned long)g_qerr_count,
+                         g_qerr_mode_next ? "next" : "this",
+                         (unsigned)g_qerr_flags,
+                         (unsigned long)g_qerr_paired,
+                         (unsigned long)(g_qerr_paired + g_qerr_unpaired));
+            } else {
+                snprintf(line, sizeof(line),
+                         "SAW: %s  qErr=--  frames=%lu  TIM-TP=%s  flags=0x%02X  paired=%lu/%lu",
+                         cli_saw_mode_name(g_qerr_mode),
+                         (unsigned long)g_qerr_count,
+                         g_qerr_mode_next ? "next" : "this",
+                         (unsigned)g_qerr_flags,
+                         (unsigned long)g_qerr_paired,
+                         (unsigned long)(g_qerr_paired + g_qerr_unpaired));
             }
-            cli_putln("");
-            cli_puts("  frame lag <=-1/0/+1/+2/+3/>=+4:");
-            for (unsigned i = 0; i < QERR_LAG_BINS; i++) {
-                cli_puts(" "); cli_putint((int)g_qerr_lag[i]);
-            }
-            cli_putln("");
-        } else {
-            int v = atoi(arg);
-            if (v == 0 || v == 1) {
-                const bool old_saw = g_qerr_enable;
-                const bool new_saw = (v != 0);
-                char msg[80];
+            cli_putln(line);
 
-                if (new_saw == old_saw) {
-                    snprintf(msg, sizeof(msg), "SAW: %u - unchanged",
-                             old_saw ? 1u : 0u);
+            snprintf(line, sizeof(line),
+                     "  lag <-1/0/+1/+2/+3/>=+4  latch:%lu %lu %lu %lu %lu %lu  frame:%lu %lu %lu %lu %lu %lu",
+                     (unsigned long)g_qerr_latchlag[0], (unsigned long)g_qerr_latchlag[1],
+                     (unsigned long)g_qerr_latchlag[2], (unsigned long)g_qerr_latchlag[3],
+                     (unsigned long)g_qerr_latchlag[4], (unsigned long)g_qerr_latchlag[5],
+                     (unsigned long)g_qerr_lag[0],      (unsigned long)g_qerr_lag[1],
+                     (unsigned long)g_qerr_lag[2],      (unsigned long)g_qerr_lag[3],
+                     (unsigned long)g_qerr_lag[4],      (unsigned long)g_qerr_lag[5]);
+            cli_putln(line);
+        } else {
+            uint8_t new_mode;
+            if (cli_ieq(arg, "A") || cli_ieq(arg, "AUTO"))
+                new_mode = QERR_MODE_AUTO;
+            else if (strcmp(arg, "0") == 0)
+                new_mode = QERR_MODE_OFF;
+            else if (strcmp(arg, "1") == 0)
+                new_mode = QERR_MODE_ON;
+            else {
+                cli_reject("SAW: use A (auto/default), 0 (off) or 1 (on); no arg = status");
+                return;
+            }
+
+            const uint8_t old_mode = g_qerr_mode;
+            const bool old_enable = g_qerr_enable;
+            char msg[112];
+
+            if (new_mode == old_mode) {
+                snprintf(msg, sizeof(msg), "SAW: %s - unchanged",
+                         cli_saw_mode_name(old_mode));
+                cli_putln(msg);
+            } else {
+                g_qerr_mode = new_mode;
+                g_qerr_enable = (new_mode != QERR_MODE_OFF);
+
+                if (settings_save_partial(SET_FLAGS)) {
+                    snprintf(msg, sizeof(msg), "SAW: %s -> %s - saved",
+                             cli_saw_mode_name(old_mode),
+                             cli_saw_mode_name(new_mode));
                     cli_putln(msg);
                 } else {
-                    g_qerr_enable = new_saw;
-                    if (settings_save_partial(SET_FLAGS)) {
-                        snprintf(msg, sizeof(msg), "SAW: %u -> %u - saved",
-                                 old_saw ? 1u : 0u, new_saw ? 1u : 0u);
-                        cli_putln(msg);
-                    } else {
-                        g_qerr_enable = old_saw;
-                        snprintf(msg, sizeof(msg),
-                                 "SAW: %u -> %u - SAVE FAILED; restored %u",
-                                 old_saw ? 1u : 0u, new_saw ? 1u : 0u,
-                                 old_saw ? 1u : 0u);
-                        cli_putln(msg);
-                    }
+                    g_qerr_mode = old_mode;
+                    g_qerr_enable = old_enable;
+                    snprintf(msg, sizeof(msg),
+                             "SAW: %s -> %s - SAVE FAILED; restored %s",
+                             cli_saw_mode_name(old_mode),
+                             cli_saw_mode_name(new_mode),
+                             cli_saw_mode_name(old_mode));
+                    cli_putln(msg);
                 }
-            } else {
-                cli_reject("SAW: 0 (off) or 1 (on); no arg = status");
             }
         }
         return;

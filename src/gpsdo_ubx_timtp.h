@@ -42,7 +42,11 @@ extern "C" {
 #endif
 
 /* Published state (defined in gpsdo_ubx_timtp.cpp) */
-extern volatile bool     g_qerr_enable;   /* master enable (SAW command)    */
+#define QERR_MODE_OFF   0u
+#define QERR_MODE_AUTO  1u  /* default; use qErr whenever a usable TIM-TP sample exists */
+#define QERR_MODE_ON    2u  /* explicitly requested; validity/pairing checks still apply */
+extern volatile uint8_t  g_qerr_mode;     /* persisted SAW policy */
+extern volatile bool     g_qerr_enable;   /* effective gate: false only in OFF mode */
 extern volatile bool     g_qerr_valid;    /* fresh qErr available           */
 extern volatile float    g_qerr_ns;       /* latest qErr [ns]               */
 extern volatile uint32_t g_qerr_count;    /* total frames parsed            */
