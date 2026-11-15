@@ -62,10 +62,6 @@ enum {
 
 extern volatile uint8_t g_dac_path;
 
-/* ADC divider ratio used when converting the Vctl sense reading to volts.
- * 1.0 means the measured node is connected directly to the ADC input.
- * Set with the AV command and persisted with the ALGO settings. */
-extern double g_adc_vdiv;
 
 /* Is this path compiled into THIS build? */
 bool        gpsdo_dac_path_available(uint8_t path);

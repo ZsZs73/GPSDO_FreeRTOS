@@ -414,18 +414,16 @@ static void log_misc_settings_values(void)
 
 static void log_hardware_calibration_values(void)
 {
-    char k[24], av[16], nsv[20], zero[16], range[20];
-
-    cfg_fmt_float(av, sizeof(av), g_adc_vdiv, 2u);
+    char k[24], nsv[20], zero[16], range[20];
     if (hw_cal_k_valid()) {
         cfg_fmt_float(k, sizeof(k), hw_cal_k_hz_per_lsb(), 9u);
         gpsdo_logf(
             GPSDO_LOG_INFO, "CONFIG",
-            "Hardware calibration: K %s Hz/LSB, ADC divider x%s.", k, av);
+            "Hardware calibration: K %s Hz/LSB.", k);
     } else {
         gpsdo_logf(
             GPSDO_LOG_INFO, "CONFIG",
-            "Hardware calibration: K not set, ADC divider x%s.", av);
+            "Hardware calibration: K not set.");
     }
 
     if (g_ltic_cal.ns_per_volt > 0.0f && g_ltic_cal.range_ns > 0.0f) {

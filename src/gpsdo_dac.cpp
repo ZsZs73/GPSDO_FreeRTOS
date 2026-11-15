@@ -26,8 +26,6 @@ static uint32_t s_code24 = 0;
  * in at bring-up, so this initial value is a request rather than a promise. */
 volatile uint8_t g_dac_path = DAC_PATH_DITH;
 
-/* ADC divider ratio for Vctl measurements. */
-double g_adc_vdiv = 1.0;
 
 /* ---------------------------------------------------------------------------
  * PLAIN PWM, WITHOUT THE CORE'S analogWrite()

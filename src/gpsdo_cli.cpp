@@ -317,7 +317,6 @@ static void print_help(void)
     cli_putln("  T [baud]    GPS tunnel on USB (300s; opt. GPS UART baud for u-center)");
     cli_putln("  SP <n>      Set PWM DAC directly (1-65535)");
     cli_putln("  DAC [PWM|DITH]  output path (no arg = report + Vctl check)");
-    cli_putln("  AV [x]      ADC divide ratio for 'measured' (1.00 = direct)");
 #if defined(GPSDO_TFT_BL_PWM)
     cli_putln("  BL [%]      TFT backlight 30-100% (auto-saved; 100 = no switching)");
 #endif
@@ -690,11 +689,9 @@ static void dispatch(char *line)
         }
 #endif
 
-        /* The commanded scale is fixed by the PWM output at 3.3 V.
-        * AV states the divide ratio before the ADC pin (1.00 = none). */
-        dtostrf(g_adc_vdiv, -1, 2, b2);
+        /* PWM command scale is 3.3 V full-code; Vctl is sensed directly. */
         snprintf(l, sizeof(l),
-                "  scales: commanded at 3.300 V full-code, ADC x%s", b2);
+                 "  scale: commanded at 3.300 V full-code; Vctl ADC direct");
         cli_putln(l);
 
         /* Three views of one number. Printing all three is the point: a fraction
@@ -712,12 +709,12 @@ static void dispatch(char *line)
         cli_putln(l);
 
         if (xSemaphoreTake(xCtrlMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
-            /* g_adc_vdiv: the divider before the pin (AV), 1.0 = none. */
+            /* Vctl is measured directly at the ADC pin. */
             double vdd = (gCtrl.avg_vdd_adc > 0)
                     ? (1.21 * 4096.0) / (double)gCtrl.avg_vdd_adc
                     : 3.3;
 
-            double vm = ((double)gCtrl.avg_vctl_adc / 4096.0) * vdd * g_adc_vdiv;
+            double vm = ((double)gCtrl.avg_vctl_adc / 4096.0) * vdd;
             xSemaphoreGive(xCtrlMutex);
             dtostrf(vm, -1, 4, b1);
             /* COMMANDED AGAINST MEASURED — checks that the actual Vctl follows
@@ -812,44 +809,6 @@ static void dispatch(char *line)
         }
         return;
     }
-
-/* ---- AV: ADC scale for Vctl measurements -----------------------------
- *
- * AV states the divide ratio between the measured node and the ADC pin,
- * 1.00 = direct. It is board calibration and is auto-saved in REC_HW_CAL.
- */
-if (cli_ieq(verb, "AV")) {
-    char l[80], b1[16];
-
-    if (arg == NULL) {
-        dtostrf(g_adc_vdiv, -1, 2, b1);
-        snprintf(l, sizeof(l),
-                 "AV: ADC divide ratio x%s (1.00 = direct)", b1);
-        cli_putln(l);
-        return;
-    }
-
-    double v = atof(arg);
-    if (v < 1.00 || v > 10.00) {
-        cli_reject("AV: 1.00..10.00 (divide ratio at the ADC pin)");
-        return;
-    }
-
-    if (!hw_cal_set_adc_vdiv(v)) {
-        cli_reject("AV: 1.00..10.00 (divide ratio at the ADC pin)");
-        return;
-    }
-
-    dtostrf(v, -1, 2, b1);
-    snprintf(l, sizeof(l), "AV: Vctl readings now scaled x%s", b1);
-    cli_putln(l);
-
-    if (hw_cal_save())
-        cli_putln(" saved");
-    else
-        cli_putln("AV: changed in RAM but hardware-calibration save failed");
-    return;
-}
 
 #if defined(GPSDO_TFT_BL_PWM)
     /* ---- BL: TFT backlight brightness ----

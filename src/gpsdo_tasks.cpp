@@ -29,7 +29,7 @@
 #include "gpsdo_ubx_timtp.h"
 #include "gpsdo_algorithms.h"
 #include "gpsdo_hw_cal.h"      /* shared LTIC detector calibration */
-#include "gpsdo_dac.h"          /* g_adc_vdiv: scale Vctl ADC readings */
+#include "gpsdo_dac.h"
 #include "gpsdo_adc.h"
 #include <Arduino.h>
 #include <string.h>
@@ -1441,8 +1441,7 @@ static void print_tab_report(const GpsData_t *g, const FreqSnap_t *f,
     p = si  (buf, p, c->pwm_output);                buf[p++] = '\t';
     p = sd(buf, p,
        ((double)c->avg_vctl_adc / 4096.0) *
-       ((c->avg_vdd_adc > 0) ? ((1.21 * 4096.0) / (double)c->avg_vdd_adc) : 3.3) *
-       g_adc_vdiv,
+       ((c->avg_vdd_adc > 0) ? ((1.21 * 4096.0) / (double)c->avg_vdd_adc) : 3.3),
        3);
 buf[p++] = '\t';
     p = sd  (buf, p, (c->avg_vcc_adc /4096.0)*3.3*2.0, 2);    buf[p++] = '\t';
@@ -1515,8 +1514,7 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
     p=sa(buf,p,"PWM:"); p=si(buf,p,c->pwm_output);
     p=sa(buf,p,"  Vctl:"); p=sd(buf,p,
         ((double)c->avg_vctl_adc / 4096.0) *
-        ((c->avg_vdd_adc > 0) ? ((1.21 * 4096.0) / (double)c->avg_vdd_adc) : 3.3) *
-        g_adc_vdiv,
+        ((c->avg_vdd_adc > 0) ? ((1.21 * 4096.0) / (double)c->avg_vdd_adc) : 3.3),
         3);
     p=sa(buf,p,"V");
     if (c->holdover_mode) p=sa(buf,p," [HOLDOVER]");
@@ -2952,7 +2950,7 @@ case 11: algo_name = "LTIC-Lars";   break;
                 ? (1.21 * 4096.0) / (double)c->avg_vdd_adc
                 : 3.3;
 
-        double vctl = ((double)c->avg_vctl_adc / 4096.0) * vdd * g_adc_vdiv;
+        double vctl = ((double)c->avg_vctl_adc / 4096.0) * vdd;
         dtostrf(vctl, 5, 3, fv);
 #if defined(GPSDO_TFT_ILI9488)
         /* Split, so "Vct: 1.970 V" can sit on the alignment line while "PWM:"
