@@ -1699,12 +1699,19 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
         ((c->avg_vdd_adc > 0) ? ((1.21 * 4096.0) / (double)c->avg_vdd_adc) : 3.3),
         3);
     p=sa(buf,p,"V  Freq:");
-    if (f->calcfreq64 > 0) { p=su64(buf,p,f->calcfreq64); p=sa(buf,p," Hz"); }
-    else                   { p=sa(buf,p,"---"); }
-    if (f->full10)    { p=sa(buf,p,"  10s:");  p=sd(buf,p,f->avg10,   1); }
-    if (f->full100)   { p=sa(buf,p," 100s:");  p=sd(buf,p,f->avg100,  2); }
-    if (f->full1000)  { p=sa(buf,p,"  1ks:");  p=sd(buf,p,f->avg1000, 3); }
-    if (f->full10000) { p=sa(buf,p," 10ks:");  p=sd(buf,p,f->avg10000,4); }
+    if (gpsdo_control_stage() == GPSDO_CONTROL_WARMUP) {
+        /* Warm-up measurements are intentionally hidden because they are
+         * discarded at warm-up completion and are not valid qualification
+         * data for the operator. */
+        p=sa(buf,p,"---");
+    } else {
+        if (f->calcfreq64 > 0) { p=su64(buf,p,f->calcfreq64); p=sa(buf,p," Hz"); }
+        else                   { p=sa(buf,p,"---"); }
+        if (f->full10)    { p=sa(buf,p,"  10s:");  p=sd(buf,p,f->avg10,   1); }
+        if (f->full100)   { p=sa(buf,p," 100s:");  p=sd(buf,p,f->avg100,  2); }
+        if (f->full1000)  { p=sa(buf,p,"  1ks:");  p=sd(buf,p,f->avg1000, 3); }
+        if (f->full10000) { p=sa(buf,p," 10ks:");  p=sd(buf,p,f->avg10000,4); }
+    }
     buf[p++]='\r'; buf[p++]='\n';
 
     /* Sensors */

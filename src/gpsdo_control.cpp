@@ -1345,14 +1345,38 @@ static void do_warmup(void)
             }
 
             vTaskDelayUntil(&wake, pdMS_TO_TICKS(1000));
-            if ((i % 30) == 0) {
-                gpsdo_logf(GPSDO_LOG_INFO, "OCXO",
-                           "%us remaining.", (unsigned)i);
-            }
         }
     }
 
     g_warmup_remaining = 0;
+
+    /* Measurements collected while the OCXO is warming must not qualify the
+     * oscillator for discipline. Keep GPS/PPS processing alive, but start the
+     * frequency qualification window fresh from the warmed oscillator.
+     *
+     * Invalidate the published snapshot immediately as well as requesting the
+     * real ring-buffer flush. This prevents a stale full100=true from briefly
+     * allowing WARMUP -> DISCIPLINE before FreqRelayTask services the flush. */
+    if (xSemaphoreTake(xFreqMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        gFreq.flush_requested = true;
+
+        gFreqSnap.calcfreq64  = 0;
+        gFreqSnap.calcfreqint = 0;
+        gFreqSnap.avg10       = 0.0;
+        gFreqSnap.avg100      = 0.0;
+        gFreqSnap.avg1000     = 0.0;
+        gFreqSnap.avg10000    = 0.0;
+        gFreqSnap.avg20000    = 0.0;
+        gFreqSnap.full10      = false;
+        gFreqSnap.full100     = false;
+        gFreqSnap.full1000    = false;
+        gFreqSnap.full10000   = false;
+        gFreqSnap.full20000   = false;
+        gFreqSnap.ppscount    = 0;
+
+        xSemaphoreGive(xFreqMutex);
+    }
+
     g_warmup_active = false;
     xEventGroupSetBits(xSysEvents, EVT_OCXO_WARM);
 
