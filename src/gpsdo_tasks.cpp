@@ -1491,10 +1491,6 @@ static void control_progress_text(char *out, size_t n)
         }
 
         switch (g_calib_kind) {
-        case CALIB_C:
-            snprintf(out, n, "Control: calibrating %us",
-                     (unsigned)g_calib_remaining);
-            break;
         case CALIB_CT:
             snprintf(out, n, "Control: tuning %us",
                      (unsigned)g_calib_remaining);

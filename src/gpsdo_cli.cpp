@@ -322,7 +322,6 @@ static void print_help(void)
     cli_putln("  TL 0|1      per-task CPU load on the telemetry line (SW shows it once)");
     cli_putln("  H / ?       this help  (H TZ for timezone details)");
     cli_putln("  F           Flush frequency ring buffers");
-    cli_putln("  C           start auto-Calibration (PWM centring)");
     cli_putln("  CT          Calibrate PWM centre + plant gain");
     cli_putln("  T [baud]    GPS tunnel on USB (300s; opt. GPS UART baud for u-center)");
     cli_putln("  SP <n>      Set PWM DAC directly (1-65535)");
@@ -875,13 +874,6 @@ static void dispatch(char *line)
         return;
     }
 
-    /* ---- calibration ---- */
-    if (cli_ieq(verb, "C")) {
-        xEventGroupSetBits(xSysEvents, EVT_NEED_CALIBRATION);
-        cli_putln("Auto-calibration sequence started");
-        return;
-    }
-
     /* ---- CT: centre PWM + measure plant K -------------------------- */
     if (cli_ieq(verb, "CT")) {
         xEventGroupSetBits(xSysEvents, EVT_NEED_CT);
@@ -1107,6 +1099,20 @@ static void dispatch(char *line)
             cli_puts("Algorithm: "); cli_putint(gCtrl.active_algo);
         } else {
             int v = atoi(arg);
+
+#ifdef GPSDO_LTIC
+            /* Phase algorithms are not selectable without a trustworthy LTIC
+             * detector calibration. Refuse locally instead of allowing a loop
+             * to steer from an uncalibrated/floating phase input. */
+            if ((v == 11 || v == 12 || v == 13) && !hw_cal_ltic_valid()) {
+                char msg[96];
+                snprintf(msg, sizeof(msg),
+                         "LA %d: unavailable - LTIC calibration missing or invalid; run LC first.",
+                         v);
+                cli_reject(msg);
+                return;
+            }
+#endif
 
             if ((v == 0 || v == 11 || v == 12 || v == 13) &&
                 (uint8_t)v == old_algo) {

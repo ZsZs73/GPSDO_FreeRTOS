@@ -332,7 +332,13 @@ void gpsdo_config_load(void)
 {
     /* Common compile-time defaults. Valid saved state overwrites these. */
     gCtrl.pwm_output  = DEFAULT_PWM_OUTPUT;
+#ifdef GPSDO_LTIC
+    /* Preferred appliance default. A missing/failed LC calibration is handled
+     * at startup by automatic calibration and the safe Algo 0 fallback. */
+    gCtrl.active_algo = 11;
+#else
     gCtrl.active_algo = 0;
+#endif
     g_time_offset_min = 0;
 
     (void)flash_ring_begin();

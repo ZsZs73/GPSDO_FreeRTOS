@@ -17,7 +17,7 @@ gpsdo_control_stage_t gpsdo_control_stage(void)
     if (xSysEvents != NULL) {
         const EventBits_t ev = xEventGroupGetBits(xSysEvents);
 
-        EventBits_t calib_bits = EVT_NEED_CALIBRATION | EVT_NEED_LTIC_CAL;
+        EventBits_t calib_bits = EVT_NEED_LTIC_CAL;
 #if defined(EVT_NEED_CT)
         calib_bits |= EVT_NEED_CT;
 #elif defined(EVT_NEED_TUNE)
@@ -45,6 +45,17 @@ gpsdo_control_stage_t gpsdo_control_stage(void)
         if (!pps_recent)
             return GPSDO_CONTROL_WAIT_PPS;
     }
+
+    /* Calibration is a prerequisite for discipline, but GPS/PPS are checked
+     * first because automatic CT/LC cannot run without that reference. */
+    if (!hw_cal_k_valid())
+        return GPSDO_CONTROL_CALIBRATION;
+
+#ifdef GPSDO_LTIC
+    if (gCtrl.active_algo >= 11u && gCtrl.active_algo <= 13u &&
+        !hw_cal_ltic_valid())
+        return GPSDO_CONTROL_CALIBRATION;
+#endif
 
     if (!gFreqSnap.full100)
         return GPSDO_CONTROL_WAIT_FREQ;

@@ -383,12 +383,6 @@ void setup()
     }
     xSysEvents = xEventGroupCreate();
 
-    /* Request calibration only when no stored configuration was found.
-     * When stored configuration was valid, the recalled PWM is already close to optimal
-     * and calibration would temporarily disturb the OCXO. */
-    if (!g_persist_valid)
-        xEventGroupSetBits(xSysEvents, EVT_NEED_CALIBRATION);
-
     /* ====================================================================
      * Create tasks
      * ==================================================================== */

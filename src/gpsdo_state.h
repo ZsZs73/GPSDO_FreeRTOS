@@ -189,7 +189,6 @@ void uptime_tick_pps(void);              /* called from the validated PPS path *
 void uptime_snapshot(Uptime_t *out);     /* format the counter, no locking     */
 
 /* ---- EventGroup bits --------------------------------------------------- */
-#define EVT_NEED_CALIBRATION  (1u << 0)
 #define EVT_TUNNEL_MODE       (1u << 1)
 #define EVT_OCXO_WARM         (1u << 2)
 #define EVT_ARM_PICDIV        (1u << 3)
@@ -233,16 +232,15 @@ extern bool   g_persist_valid;        /* true = settings loaded from flash ring 
 extern bool   g_report_paused;        /* true = serial/BT reports paused */
 extern bool   g_svin_enabled;         /* true = run survey-in on timing rx */
 
-/* Calibration progress — shown on displays during C / CT.
+/* Calibration progress — shown on displays during CT / LC.
  * Simple scalar types: written by vControlTask, read by vDisplayTask;
  * single-word access is atomic on Cortex-M, no mutex needed. */
 /* Calibration kinds, for the status line (see g_calib_kind). */
 #define CALIB_NONE   0u
-#define CALIB_C      1u   /* C  — PWM/frequency calibration      */
 #define CALIB_CT     2u   /* CT — centre PWM + measure plant K   */
 #define CALIB_LC     3u   /* LC — LTIC detector self-calibration */
 
-extern volatile bool     g_calib_active;     /* true while C/CT/LC running */
+extern volatile bool     g_calib_active;     /* true while CT/LC running */
 extern volatile uint8_t  g_calib_kind;       /* CALIB_* — which one         */
 extern volatile uint16_t g_calib_remaining;  /* seconds left in this step */
 

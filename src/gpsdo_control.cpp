@@ -281,88 +281,6 @@ static void wait_secs_pwm(uint16_t n, uint16_t cur_pwm)
 }
 
 
-/* ---- Calibration routine ---------------------------------------------- */
-static void do_calibration(void)
-{
-    OUT_SERIAL.println("Calibration started");
-    g_calib_active = true;
-    g_calib_kind   = CALIB_C;
-    g_calib_remaining = 2u * OCXO_CALIB_SECS + 5u;   /* real total for displays */
-
-    /* Set Vctl=1.5V */
-    gpsdo_dac_write16(30720);
-    OUT_SERIAL.print("Vctl=1.5V, waiting "); OUT_SERIAL.print(OCXO_CALIB_SECS); OUT_SERIAL.println("s");
-    wait_secs_pwm(OCXO_CALIB_SECS, 30720);
-
-    /* Snapshot frequency averages */
-    double f1 = 0.0;
-    if (xSemaphoreTake(xFreqMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-        gpsdo_calc_averages(&gFreq);
-        f1 = gFreq.avg10;
-        xSemaphoreGive(xFreqMutex);
-    }
-    OUT_SERIAL.print("f1="); OUT_SERIAL.println(f1, 2);
-
-    /* Set Vctl=2.5V */
-    gpsdo_dac_write16(51200);
-    OUT_SERIAL.print("Vctl=2.5V, waiting "); OUT_SERIAL.print(OCXO_CALIB_SECS); OUT_SERIAL.println("s");
-    wait_secs_pwm(OCXO_CALIB_SECS, 51200);
-
-    double f2 = 0.0;
-    if (xSemaphoreTake(xFreqMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-        gpsdo_calc_averages(&gFreq);
-        f2 = gFreq.avg10;
-        xSemaphoreGive(xFreqMutex);
-    }
-    OUT_SERIAL.print("f2="); OUT_SERIAL.println(f2, 2);
-
-    /* Linear interpolation: PWM for 10 MHz */
-    uint16_t new_pwm = DEFAULT_PWM_OUTPUT;
-    if (f2 != f1) {
-        double slope = (f2 - f1) / 20480.0;
-        int32_t v = (int32_t)(30720.0 - (f1 - 10000000.0) / slope);
-        if (v < 1)     v = 1;
-        if (v > 65535) v = 65535;
-        new_pwm = (uint16_t)v;
-    }
-    OUT_SERIAL.print("Calibrated PWM="); OUT_SERIAL.println(new_pwm);
-
-    gpsdo_dac_write16(new_pwm);
-
-    if (xSemaphoreTake(xCtrlMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-        gCtrl.pwm_output = new_pwm;
-        xSemaphoreGive(xCtrlMutex);
-    }
-    if (xSemaphoreTake(xFreqMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-        gFreq.flush_requested = true;
-        xSemaphoreGive(xFreqMutex);
-    }
-    /* Restart the loop, for the reason CT does (see do_calibrate_tune): the
-     * loop's own copy of the code is still the one from before the
-     * calibration, and its first steps would put that code back. */
-    algo_request_restart();
-
-    xEventGroupClearBits(xSysEvents, EVT_NEED_CALIBRATION);
-    g_calib_active = false;
-    g_calib_kind   = CALIB_NONE;
-    g_calib_remaining = 0;
-
-    /* Do NOT auto-arm the picDIV here: the discipline loop has not yet
-     * converged after calibration, so the OCXO frequency still carries an
-     * error and the picDIV phase would immediately start drifting from
-     * GPS.  Arm manually (AP command) once the loop reports lock.        */
-    OUT_SERIAL.println("Calibration done");
-#ifdef GPSDO_PICDIV
-    /* The trend was named here and the name was wrong for everyone this tip is
-     * aimed at: 'hit' is emitted only by algorithms 0 and 3-8, never by 10-13,
-     * and a builder who has just run CT is running one of the latter. Whoever
-     * followed the instruction literally waited for a word that could not
-     * appear. The lock indication belongs to the display and to CS, which know
-     * per-algorithm what it means; this line only has to say WHEN. */
-    OUT_SERIAL.println("Tip: arm picDIV (AP) once the loop reports lock");
-#endif
-}
-
 /* ======================================================================
  * CT helpers — one three-point measurement, and the shared failure exit.
  *
@@ -636,8 +554,11 @@ static void do_calibrate_tune(void)
  * hardware calibration and are consumed by the common LTIC timing path used
  * by the surviving phase-discipline algorithms.
  * ====================================================================== */
+static bool s_lc_last_passed = false;
+
 static void do_ltic_calibrate(void)
 {
+    s_lc_last_passed = false;
     OUT_SERIAL.println("LC: LTIC self-calibration started");
     g_calib_active = true;
     g_calib_kind   = CALIB_LC;
@@ -1259,6 +1180,11 @@ static void do_ltic_calibrate(void)
                                 g_ltic_cal.polarity) &&
                 hw_cal_save();
 
+            /* Valid in RAM is enough to operate this boot. A save failure is
+             * reported separately and will cause calibration to be retried on
+             * the next boot, but it is not a detector-calibration failure. */
+            s_lc_last_passed = hw_cal_ltic_valid();
+
             if (hw_cal_saved)
                 OUT_SERIAL.println("LC: PASSED — detector calibration and polarity auto-saved to flash ring.");
             else
@@ -1271,6 +1197,38 @@ static void do_ltic_calibrate(void)
             if (!rate_measured) OUT_SERIAL.print("sweep rate was not measured; ");
             OUT_SERIAL.println("check detector/RC, then re-run LC (not auto-saved).");
         }
+    }
+}
+
+/* A failed LC must make the advanced phase algorithms impossible to use in
+ * this boot. Clear the runtime detector calibration so the LA 11-13 guard
+ * rejects them, and fall back to the simple frequency-only Algo 0 when one of
+ * those algorithms was active. The old flash record is deliberately left
+ * untouched; a transient failed re-calibration must not erase the last known
+ * good calibration from storage. */
+static void handle_lc_failure(void)
+{
+    if (s_lc_last_passed)
+        return;
+
+    g_ltic_cal.ns_per_volt = 0.0f;
+    g_ltic_cal.zero_offset = 0.0f;
+    g_ltic_cal.range_ns    = 0.0f;
+    g_ltic_cal.polarity    = 0;
+
+    OUT_SERIAL.println("LC: calibration failed - Algorithms 11-13 unavailable.");
+
+    uint8_t old_algo = 0;
+    if (xSemaphoreTake(xCtrlMutex, portMAX_DELAY) == pdTRUE) {
+        old_algo = gCtrl.active_algo;
+        if (old_algo >= 11u && old_algo <= 13u)
+            gCtrl.active_algo = 0u;
+        xSemaphoreGive(xCtrlMutex);
+    }
+
+    if (old_algo >= 11u && old_algo <= 13u) {
+        OUT_SERIAL.println("LC: falling back to Algorithm 0.");
+        algo_request_restart();
     }
 }
 #endif /* GPSDO_LTIC */
@@ -1413,22 +1371,54 @@ void vControlTask(void *pvParameters)
     else
         xEventGroupSetBits(xSysEvents, EVT_OCXO_WARM);
 
-    /* ---- Calibration (skip if EEPROM had a stored value) ---- */
-    if (!g_persist_valid)
-        xEventGroupSetBits(xSysEvents, EVT_NEED_CALIBRATION);
+    /* Automatic board calibration is attempted once per boot, and only with
+     * a usable GPS/PPS reference. CT must succeed before LC is attempted.
+     * Manual CT/LC commands continue to use the same event bits below. */
+    bool auto_ct_attempted = false;
+#ifdef GPSDO_LTIC
+    bool auto_lc_attempted = false;
+#endif
 
     for (;;)
     {
-        /* Calibration requested? */
-        if (xEventGroupGetBits(xSysEvents) & EVT_NEED_CALIBRATION)
-            do_calibration();
+        bool fix_ok = false;
+        if (xSemaphoreTake(xGpsMutex, pdMS_TO_TICKS(5)) == pdTRUE) {
+            fix_ok = gGps.pos_valid;
+            xSemaphoreGive(xGpsMutex);
+        }
+        const uint32_t last_pps_ms = gUpPpsMs;
+        const bool pps_ok =
+            (last_pps_ms != 0u) &&
+            ((uint32_t)(millis() - last_pps_ms) < PPS_LOST_TIMEOUT_MS);
+        const bool calibration_reference_ok = fix_ok && pps_ok;
+
+        if (!auto_ct_attempted &&
+            !hw_cal_k_valid() &&
+            calibration_reference_ok) {
+            auto_ct_attempted = true;
+            OUT_SERIAL.println("CT: no valid plant calibration - starting automatically.");
+            xEventGroupSetBits(xSysEvents, EVT_NEED_CT);
+        }
 
         if (xEventGroupGetBits(xSysEvents) & EVT_NEED_CT)
             do_calibrate_tune();
 
 #ifdef GPSDO_LTIC
-        if (xEventGroupGetBits(xSysEvents) & EVT_NEED_LTIC_CAL)
+        /* CT provides the plant slope used by LC, so never auto-run LC first. */
+        if (!auto_lc_attempted &&
+            hw_cal_k_valid() &&
+            !hw_cal_ltic_valid() &&
+            calibration_reference_ok) {
+            auto_lc_attempted = true;
+            OUT_SERIAL.println("LC: no valid detector calibration - starting automatically.");
+            xEventGroupSetBits(xSysEvents, EVT_NEED_LTIC_CAL);
+        }
+
+        if (xEventGroupGetBits(xSysEvents) & EVT_NEED_LTIC_CAL) {
             do_ltic_calibrate();
+            if (!s_lc_last_passed)
+                handle_lc_failure();
+        }
 #endif
 
         /* ---- picDIV arm sequence ----------------------------------------
@@ -1685,7 +1675,13 @@ void vControlTask(void *pvParameters)
              * the sweep and corrupts the slope/range (seen on air: running LC
              * under LA 10 gave rate ±1 ns/s and absurd range 1502/3518 ns).
              * g_calib_active is set for the whole LC/CT sequence. */
-            if (adjust && !holdover && !g_calib_active) {
+            bool calibration_ok = hw_cal_k_valid();
+#ifdef GPSDO_LTIC
+            if (algo >= 11u && algo <= 13u)
+                calibration_ok = calibration_ok && hw_cal_ltic_valid();
+#endif
+
+            if (adjust && !holdover && !g_calib_active && calibration_ok) {
                 uint16_t new_pwm = adjustVctlPWM(old_pwm, pps, algo);
                 if (g_vctl_fine_valid && gpsdo_dac_fine_available()) {
                     /* FINE PATH. The algorithm computed a target below one

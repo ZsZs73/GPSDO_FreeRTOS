@@ -75,7 +75,13 @@ static bool counting_now(void)
     if (xSysEvents == NULL) return false;
 
     EventBits_t ev = xEventGroupGetBits(xSysEvents);
-    if (ev & (EVT_NEED_CALIBRATION | EVT_NEED_LTIC_CAL)) return false;
+#if defined(EVT_NEED_CT)
+    if (ev & (EVT_NEED_CT | EVT_NEED_LTIC_CAL)) return false;
+#elif defined(EVT_NEED_TUNE)
+    if (ev & (EVT_NEED_TUNE | EVT_NEED_LTIC_CAL)) return false;
+#else
+#error "No CT calibration event bit is defined"
+#endif
 
     return health_loop_locked();
 }
