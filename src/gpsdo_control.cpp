@@ -31,6 +31,8 @@
 #include "gpsdo_adc.h"
 #include <Arduino.h>
 #include <string.h>
+#include <stdarg.h>
+#include <stdio.h>
 
 /* Shared with CLI task */
 float g_pressure_offset = 1230.0f;   /* Pa, added to BMP280 raw pressure */
@@ -48,10 +50,45 @@ bool   g_svin_enabled   = true;    /* true = run survey-in on timing module */
 
 volatile bool     g_calib_active    = false;
 /* Which calibration is running — the status line names the procedure instead
- * of a generic "CAL", since C, CT and LC take very different times and a user
+ * of a generic "CAL", since CT and LC take very different times and a user
  * watching a long countdown should know which one they started. */
 volatile uint8_t  g_calib_kind      = CALIB_NONE;
 volatile uint16_t g_calib_remaining = 0;
+
+/* Transient calibration progress belongs to telemetry. Discrete calibration
+ * events/results use the normal LOG1 path with category CAL. */
+static char s_calib_status[64] = "";
+
+static void calib_status_setf(const char *fmt, ...)
+{
+    char tmp[sizeof(s_calib_status)];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+
+    taskENTER_CRITICAL();
+    strncpy(s_calib_status, tmp, sizeof(s_calib_status) - 1u);
+    s_calib_status[sizeof(s_calib_status) - 1u] = '\0';
+    taskEXIT_CRITICAL();
+}
+
+void calib_status_get(char *out, uint16_t n)
+{
+    if (out == NULL || n == 0u) return;
+    taskENTER_CRITICAL();
+    strncpy(out, s_calib_status, (size_t)n - 1u);
+    out[n - 1u] = '\0';
+    taskEXIT_CRITICAL();
+}
+
+static void cal_fmt_float(char *out, size_t n, double v, unsigned decimals)
+{
+    char tmp[32];
+    if (decimals > 9u) decimals = 9u;
+    dtostrf(v, 0, (int)decimals, tmp);
+    snprintf(out, n, "%s", tmp);
+}
 volatile bool     g_warmup_active    = false;
 volatile bool     g_warmup_enable    = true;   /* WU 0/1, saved via ES FLAGS */
 volatile bool     g_splash_enable    = true;   /* SPL 0/1, saved via ES FLAGS */
@@ -165,7 +202,10 @@ static void service_picdiv_arm(void)
             s_arm_started_ms  = millis();
             s_arm_wait_warned = false;
             xEventGroupClearBits(xSysEvents, EVT_ARM_PICDIV);
-            OUT_SERIAL.println("picDIV: armed (output stopped, waiting for 1PPS sync)");
+            if (g_calib_active && g_calib_kind == CALIB_LC)
+                calib_status_setf("arming picDIV; waiting for PPS sync");
+            else
+                OUT_SERIAL.println("picDIV: armed (output stopped, waiting for 1PPS sync)");
         } else if (!ref_ok) {
             xEventGroupClearBits(xSysEvents, EVT_ARM_PICDIV);
 
@@ -181,7 +221,10 @@ static void service_picdiv_arm(void)
         digitalWrite(PIN_PICDIV_ARM, HIGH);
         s_arm_active      = false;
         s_arm_wait_warned = false;
-        OUT_SERIAL.println("picDIV: arm released - output syncs on next 1PPS edge");
+        if (g_calib_active && g_calib_kind == CALIB_LC)
+            calib_status_setf("picDIV synced; resuming calibration");
+        else
+            OUT_SERIAL.println("picDIV: arm released - output syncs on next 1PPS edge");
     }
 }
 #endif
@@ -262,8 +305,9 @@ static void wait_secs_pwm(uint16_t n, uint16_t cur_pwm)
      * displayed countdown lag real time over a long calibration. */
     TickType_t wake = xTaskGetTickCount();
     while (n--) {
-        /* countdown of the WHOLE procedure (set by the caller at start,
-         * topped up when adaptive phases add time), not of this segment */
+        /* Countdown of the current calibration phase. CT phases are arranged
+         * so this also approximates whole-CT time; adaptive LC rebases it at
+         * each major phase instead of accumulating a misleading worst case. */
         if (g_calib_remaining > 0) g_calib_remaining--;
         /* Same ADC interlock as the main loop: suspend for the conversion
          * only, then publish under the usual mutex. */
@@ -296,9 +340,8 @@ static bool ct_measure3(uint16_t pa, uint16_t pb, uint16_t pc,
     double f[3];
     for (int i = 0; i < 3; i++) {
         gpsdo_dac_write16(pwm[i]);
-        OUT_SERIAL.print("CT: PWM="); OUT_SERIAL.print(pwm[i]);
-        OUT_SERIAL.print(" settle "); OUT_SERIAL.print(OCXO_CALIB_SECS);
-        OUT_SERIAL.println("s");
+        calib_status_setf("PWM %u, settling %us",
+                          (unsigned)pwm[i], (unsigned)OCXO_CALIB_SECS);
         wait_secs_pwm(OCXO_CALIB_SECS, pwm[i]);
         f[i] = 0.0;
         if (xSemaphoreTake(xFreqMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
@@ -306,8 +349,7 @@ static bool ct_measure3(uint16_t pa, uint16_t pb, uint16_t pc,
             f[i] = gFreq.avg10;
             xSemaphoreGive(xFreqMutex);
         }
-        OUT_SERIAL.print("CT: f"); OUT_SERIAL.print(i);
-        OUT_SERIAL.print("="); OUT_SERIAL.println(f[i], 3);
+        calib_status_setf("point %d measured", i);
     }
 
     /* Least-squares slope of f vs pwm over the three points */
@@ -394,7 +436,8 @@ static void do_calibrate_tune(void)
      * be satisfied: they collide only past 65535 - 2*CT_RAIL_GUARD = 63 535. */
     const int32_t CT_RAIL_GUARD   = 1000;   /* LSB kept clear at BOTH ends */
 
-    OUT_SERIAL.println("CT: calibrate + auto-tune started (3 points)");
+    gpsdo_log_event(GPSDO_LOG_INFO, "CAL", "CT calibration started.");
+    calib_status_setf("starting 3-point calibration");
     g_calib_active = true;
     g_calib_kind   = CALIB_CT;
     /* CT was the one procedure that never seeded this, so the status bar sat
@@ -407,7 +450,7 @@ static void do_calibrate_tune(void)
     /* ---- pass 1: the fixed historical spread, a coarse K ---- */
     double K, b;
     if (!ct_measure3(PWM_A, PWM_B, PWM_C, &K, &b)) {
-        OUT_SERIAL.println("CT: ERROR singular fit — aborting, params unchanged");
+        gpsdo_log_event(GPSDO_LOG_ERROR, "CAL", "CT calibration failed: singular frequency fit; previous calibration unchanged.");
         ct_fail();
         return;
     }
@@ -417,9 +460,10 @@ static void do_calibrate_tune(void)
      * runs (K near zero, or absurdly large) die here; everything else gets
      * measured properly before it is believed. */
     if (K < 5e-6 || K > 5e-3) {
-        OUT_SERIAL.print("CT: ERROR K out of range (");
-        OUT_SERIAL.print(K * 1000.0, 4);
-        OUT_SERIAL.println(" mHz/LSB) — check GPS fix. Params unchanged.");
+        char ktxt[24]; cal_fmt_float(ktxt, sizeof(ktxt), K * 1000.0, 4u);
+        gpsdo_logf(GPSDO_LOG_ERROR, "CAL",
+                   "CT calibration failed: K %s mHz/LSB is out of range; check GPS reference. Previous calibration unchanged.",
+                   ktxt);
         ct_fail();
         return;
     }
@@ -441,23 +485,15 @@ static void do_calibrate_tune(void)
         if (ctr < lo_c) ctr = lo_c;
         if (ctr > hi_c) ctr = hi_c;
         g_calib_remaining += 3u * OCXO_CALIB_SECS;
-        OUT_SERIAL.print("CT: K small — second pass, wider span (");
-        OUT_SERIAL.print((int32_t)(ctr + half) - (int32_t)(ctr - half));
-        /* Say which of the two it is. The old line claimed the sweep was
-         * centred on the fitted code even when the rail clamp had just moved
-         * it, which is the one case where knowing matters. */
-        if (ctr != v) {
-            OUT_SERIAL.print(" LSB, centre ");
-            OUT_SERIAL.print(ctr);
-            OUT_SERIAL.print(" held clear of the rail; fitted null ");
-            OUT_SERIAL.print(v);
-            OUT_SERIAL.println(")");
-        } else {
-            OUT_SERIAL.println(" LSB, centred on the fitted 10 MHz code)");
-        }
+        if (ctr != v)
+            calib_status_setf("2nd pass: span %ld, centre %ld (rail-limited)",
+                              (long)((ctr + half) - (ctr - half)), (long)ctr);
+        else
+            calib_status_setf("2nd pass: span %ld, centred on 10 MHz",
+                              (long)((ctr + half) - (ctr - half)));
         if (!ct_measure3((uint16_t)(ctr - half), (uint16_t)ctr,
                          (uint16_t)(ctr + half), &K, &b)) {
-            OUT_SERIAL.println("CT: ERROR singular fit — aborting, params unchanged");
+            gpsdo_log_event(GPSDO_LOG_ERROR, "CAL", "CT calibration failed: singular frequency fit; previous calibration unchanged.");
             ct_fail();
             return;
         }
@@ -476,20 +512,26 @@ static void do_calibrate_tune(void)
      * fit. Upper 2e-3 remains a guard against implausibly wide/non-linear
      * plants. */
     if (K < HW_CAL_K_MIN_HZ_PER_LSB || K > HW_CAL_K_MAX_HZ_PER_LSB) {
-        OUT_SERIAL.print("CT: ERROR K out of range (");
-        OUT_SERIAL.print(K * 1000.0, 4);
-        OUT_SERIAL.println(" mHz/LSB) — check GPS fix / EFC range. Params unchanged.");
+        char ktxt[24]; cal_fmt_float(ktxt, sizeof(ktxt), K * 1000.0, 4u);
+        gpsdo_logf(GPSDO_LOG_ERROR, "CAL",
+                   "CT calibration failed: K %s mHz/LSB is out of range; check GPS reference/EFC range. Previous calibration unchanged.",
+                   ktxt);
         ct_fail();
         return;
     }
 
-    OUT_SERIAL.print("CT: K=");       OUT_SERIAL.print(K * 1000.0, 4);
-    OUT_SERIAL.print(" mHz/LSB  PWM(10MHz)="); OUT_SERIAL.println(new_pwm);
+    {
+        char ktxt[24]; cal_fmt_float(ktxt, sizeof(ktxt), K * 1000.0, 4u);
+        gpsdo_logf(GPSDO_LOG_INFO, "CAL",
+                   "CT result: K %s mHz/LSB, 10 MHz PWM %u.",
+                   ktxt, (unsigned)new_pwm);
+    }
 
     /* CT owns the measured hardware plant gain. The surviving loops
      * consume this calibration directly or derive their own tuning from it. */
     if (!hw_cal_set_k(K)) {
-        OUT_SERIAL.println("CT: ERROR measured plant slope is invalid.");
+        gpsdo_log_event(GPSDO_LOG_ERROR, "CAL",
+                        "CT calibration failed: measured slope is invalid.");
         ct_fail();
         return;
     }
@@ -523,9 +565,10 @@ static void do_calibrate_tune(void)
 
     health_reset();   /* calibration step is not a loop correction */
     if (plant_saved)
-        OUT_SERIAL.println("CT: done - plant calibration saved.");
+        gpsdo_log_event(GPSDO_LOG_INFO, "CAL", "CT calibration complete and saved.");
     else
-        OUT_SERIAL.println("CT: done, but plant calibration save FAILED.");
+        gpsdo_log_event(GPSDO_LOG_WARN, "CAL",
+                        "CT calibration complete, but saving the calibration failed.");
 }
 
 #ifdef GPSDO_LTIC
@@ -559,13 +602,15 @@ static bool s_lc_last_passed = false;
 static void do_ltic_calibrate(void)
 {
     s_lc_last_passed = false;
-    OUT_SERIAL.println("LC: LTIC self-calibration started");
+    gpsdo_log_event(GPSDO_LOG_INFO, "CAL", "LTIC calibration started.");
+    calib_status_setf("starting detector calibration");
     g_calib_active = true;
     g_calib_kind   = CALIB_LC;
 
-    /* Real total for the display countdown: prep(≤64)+arm(4)+settle(30)
-     * +dir-check(8)+df(~10)+sweep+finish(~5); adaptive phases top it up. */
-    g_calib_remaining = 64u + 4u + 30u + 8u + 10u + LTIC_CAL_SECS + 5u;  /* rate-measurement iterations add 112 s each */
+    /* LC is adaptive, so this is a current-phase countdown, not a promised
+     * whole-procedure ETA. Start with the short picDIV/prep phase; later
+     * phases rebase the counter to their own maximum duration. */
+    g_calib_remaining = 6u;
 
     /* Remember the current PWM so we can always restore it */
     uint16_t saved_pwm = DEFAULT_PWM_OUTPUT;
@@ -587,9 +632,9 @@ static void do_ltic_calibrate(void)
             xSemaphoreGive(xGpsMutex);
         }
         if (fix_ok) {
-            OUT_SERIAL.println("LC: arming picDIV (sync to 1PPS)...");
+            calib_status_setf("arming picDIV for PPS sync");
             if (!arm_picdiv_and_wait()) {
-                OUT_SERIAL.println("LC: ERROR picDIV arm failed");
+                gpsdo_log_event(GPSDO_LOG_ERROR, "CAL", "LTIC calibration failed: picDIV could not be armed.");
                 gpsdo_dac_write16(saved_pwm);
                 xEventGroupClearBits(xSysEvents, EVT_NEED_LTIC_CAL);
                 g_calib_active = false;
@@ -599,7 +644,8 @@ static void do_ltic_calibrate(void)
             }
             wait_secs_pwm(2, saved_pwm);
         } else {
-            OUT_SERIAL.println("LC: no GPS fix — skipping picDIV arm (phase may be unsynced)");
+            gpsdo_log_event(GPSDO_LOG_WARN, "CAL",
+                            "LTIC calibration has no GPS fix; picDIV sync was skipped and phase may be unsynchronized.");
         }
     }
 #endif
@@ -690,10 +736,8 @@ static void do_ltic_calibrate(void)
          * it. Each try costs 110 s, but a calibration that gives up just short of
          * success costs the whole run. */
         for (int iter = 0; iter < 6; iter++) {
-            OUT_SERIAL.print("LC: measuring phase rate at PWM ");
-            OUT_SERIAL.print((int)meas_pwm);
-            OUT_SERIAL.println(" (110 s, constant)...");
-            g_calib_remaining += 112u;
+            calib_status_setf("measuring phase rate at PWM %u", (unsigned)meas_pwm);
+            g_calib_remaining = 110u;
             gpsdo_dac_write16(meas_pwm);
             wait_secs_pwm(110, meas_pwm);
 
@@ -707,10 +751,12 @@ static void do_ltic_calibrate(void)
                 }
                 xSemaphoreGive(xFreqMutex);
             }
-            if (!r_ok) { OUT_SERIAL.println("LC: no 100 s average yet — retrying."); continue; }
+            if (!r_ok) {
+                calib_status_setf("frequency average unavailable; retrying");
+                continue;
+            }
 
-            OUT_SERIAL.print("LC: phase rate "); OUT_SERIAL.print(r, 2);
-            OUT_SERIAL.println(" ns/s");
+            calib_status_setf("phase rate measured; steering if needed");
 
             /* good enough to sweep with? */
             if (r >= RATE_MIN && r <= RATE_MAX) break;
@@ -722,8 +768,7 @@ static void do_ltic_calibrate(void)
             if (dpwm < -6000) dpwm = -6000;
             int32_t np = (int32_t)meas_pwm + dpwm;
             if (np > 65535) np = 65535; if (np < 1) np = 1;
-            OUT_SERIAL.print("LC: steering PWM by "); OUT_SERIAL.print(dpwm);
-            OUT_SERIAL.println(" LSB toward the target sweep rate");
+            calib_status_setf("steering PWM by %ld toward target rate", (long)dpwm);
             meas_pwm = (uint16_t)np;
         }
 
@@ -746,10 +791,14 @@ static void do_ltic_calibrate(void)
              * calibration aborted. Keeping the steered PWM preserves the work. */
             ramp_pwm   = meas_pwm;
             phase_rate = RATE_TARGET;      /* steered for, not verified */
-            OUT_SERIAL.print("LC: rate not verified in band (last ");
-            OUT_SERIAL.print(r, 2);
-            OUT_SERIAL.print(" ns/s) — proceeding at the steered PWM, assuming ");
-            OUT_SERIAL.print(phase_rate, 2); OUT_SERIAL.println(" ns/s");
+            {
+                char last[20], assumed[20];
+                cal_fmt_float(last, sizeof(last), r, 2u);
+                cal_fmt_float(assumed, sizeof(assumed), phase_rate, 2u);
+                gpsdo_logf(GPSDO_LOG_WARN, "CAL",
+                           "LTIC sweep rate did not reach the target band (last %s ns/s); proceeding at the steered PWM using %s ns/s.",
+                           last, assumed);
+            }
         } else {
             /* No usable measurement at all — fall back to the commanded offset
              * from the saved operating point, and say so plainly. */
@@ -757,13 +806,14 @@ static void do_ltic_calibrate(void)
             if (rp6 > 65535) rp6 = 65535; if (rp6 < 1) rp6 = 1;
             ramp_pwm   = (uint16_t)rp6;
             phase_rate = (double)cmd_off / lsbhz0 * 100.0;
-            OUT_SERIAL.print("LC: no rate measurement — using commanded ");
-            OUT_SERIAL.print(phase_rate, 2); OUT_SERIAL.println(" ns/s");
+            {
+                char rate[20]; cal_fmt_float(rate, sizeof(rate), phase_rate, 2u);
+                gpsdo_logf(GPSDO_LOG_WARN, "CAL",
+                           "LTIC sweep rate could not be measured; using commanded rate %s ns/s.", rate);
+            }
         }
 
-        OUT_SERIAL.print("LC: sampling ramp at PWM "); OUT_SERIAL.print((int)ramp_pwm);
-        OUT_SERIAL.print(", rate "); OUT_SERIAL.print(phase_rate, 2);
-        OUT_SERIAL.println(rate_measured ? " ns/s (measured)" : " ns/s (commanded)");
+        calib_status_setf("sampling detector ramp at PWM %u", (unsigned)ramp_pwm);
         gpsdo_dac_write16(ramp_pwm);
 #ifdef GPSDO_PICDIV
         /* ARM LOTTERY. The picDIV sync parks the phase within ~±100 ns of the
@@ -779,10 +829,13 @@ static void do_ltic_calibrate(void)
         {
             bool on_ramp = false;
 
-            OUT_SERIAL.println("LC: arming picDIV once, then waiting for phase to enter ramp...");
+            calib_status_setf("arming picDIV; waiting for detector ramp");
+            /* Up to ~2 s to arm/release plus up to 120 s to reach the live
+             * detector band. The arm helper itself does not tick wait_secs_pwm(). */
+            g_calib_remaining = 122u;
 
             if (!arm_picdiv_and_wait()) {
-                OUT_SERIAL.println("LC: ERROR picDIV arm failed");
+                gpsdo_log_event(GPSDO_LOG_ERROR, "CAL", "LTIC calibration failed: picDIV could not be armed.");
                 gpsdo_dac_write16(saved_pwm);
                 xEventGroupClearBits(xSysEvents, EVT_NEED_LTIC_CAL);
                 g_calib_active = false;
@@ -800,10 +853,9 @@ static void do_ltic_calibrate(void)
                 float v0 = g_ltic_voltage;
 
                 if ((s % 5) == 0 || (v0 > 0.10f && v0 < 2.5f)) {
-                    OUT_SERIAL.print("LC: ramp wait ");
-                    OUT_SERIAL.print(s);
-                    OUT_SERIAL.print("s V=");
-                    OUT_SERIAL.println(v0, 3);
+                    char vtxt[16];
+                    cal_fmt_float(vtxt, sizeof(vtxt), (double)v0, 3u);
+                    calib_status_setf("waiting for ramp: %ds, V=%s", s, vtxt);
                 }
 
                 if (v0 > 0.10f && v0 < 2.5f)
@@ -811,7 +863,8 @@ static void do_ltic_calibrate(void)
             }
 
             if (!on_ramp) {
-                OUT_SERIAL.println("LC: ERROR phase did not enter detector ramp within 120 s; aborting.");
+                gpsdo_log_event(GPSDO_LOG_ERROR, "CAL",
+                                "LTIC calibration failed: detector phase did not enter the usable ramp within 120 s.");
                 gpsdo_dac_write16(saved_pwm);
                 xEventGroupClearBits(xSysEvents, EVT_NEED_LTIC_CAL);
                 g_calib_active = false;
@@ -820,9 +873,11 @@ static void do_ltic_calibrate(void)
                 return;
             }
 
-            OUT_SERIAL.println("LC: on the ramp — collecting transit.");
+            calib_status_setf("detector ramp acquired; collecting transit");
         }
 #endif
+        /* Brief settling before the measured transit starts. */
+        g_calib_remaining = 3u;
         /* NO picDIV re-arm here — and that is deliberate. The statistics do
          * not need a deterministic bottom start (that was a line-fit
          * requirement); min/max/wraps come from the phase sawing FREELY, and
@@ -888,6 +943,9 @@ static void do_ltic_calibrate(void)
         xSemaphoreGive(xFreqMutex);
     }
 
+    /* Transit may finish early on sustained saturation. Until then the
+     * countdown is simply the maximum remaining transit window. */
+    g_calib_remaining = LTIC_CAL_SECS;
     for (uint16_t t = 1; t <= LTIC_CAL_SECS; t++) {
         wait_secs_pwm(1, ramp_pwm);
         float v = g_ltic_voltage;
@@ -908,9 +966,12 @@ static void do_ltic_calibrate(void)
          * fit-array index; this raw stream catches every second including
          * flat ones the dedup skips. Revert to (t % 30u) after the model is
          * verified. */
-        OUT_SERIAL.print("LC: t="); OUT_SERIAL.print((int)t);
-        OUT_SERIAL.print("s V="); OUT_SERIAL.print(v, 3);
-        OUT_SERIAL.print("V n="); OUT_SERIAL.println((int)cnt);
+        {
+            char vtxt[16];
+            cal_fmt_float(vtxt, sizeof(vtxt), (double)v, 3u);
+            calib_status_setf("transit %us: V=%s, samples=%u",
+                              (unsigned)t, vtxt, (unsigned)cnt);
+        }
     }
 
     /* Refine the sweep rate from the raw cumulative counter over the complete
@@ -940,11 +1001,12 @@ static void do_ltic_calibrate(void)
                 (double)BASE_FREQ * 1.0e9;
 
             if (fabs(ramp_rate) > 0.1 && fabs(ramp_rate) < 100.0) {
-                OUT_SERIAL.print("LC: refined phase rate ");
-                OUT_SERIAL.print(ramp_rate, 3);
-                OUT_SERIAL.print(" ns/s over ");
-                OUT_SERIAL.print(dt);
-                OUT_SERIAL.println(" PPS");
+                {
+                    char rate[20]; cal_fmt_float(rate, sizeof(rate), ramp_rate, 3u);
+                    gpsdo_logf(GPSDO_LOG_INFO, "CAL",
+                               "LTIC refined sweep rate: %s ns/s over %lu PPS.",
+                               rate, (unsigned long)dt);
+                }
 
                 phase_rate    = ramp_rate;
                 rate_measured = true;
@@ -952,15 +1014,15 @@ static void do_ltic_calibrate(void)
         }
     }
 
-    if (railed > 0) {
-        OUT_SERIAL.print("LC: note "); OUT_SERIAL.print((int)railed);
-        OUT_SERIAL.println(" railed samples skipped");
-    }
-    OUT_SERIAL.print("LC: collected "); OUT_SERIAL.print((int)cnt);
-    OUT_SERIAL.print(" samples"); OUT_SERIAL.println(saturated ? " (transit complete: top saturation)" : "");
+    if (railed > 0)
+        gpsdo_logf(GPSDO_LOG_INFO, "CAL",
+                   "LTIC transit skipped %u railed samples.", (unsigned)railed);
+    calib_status_setf("transit collected %u samples%s", (unsigned)cnt,
+                      saturated ? "; saturation reached" : "");
 
     if (cnt < LTIC_CAL_MIN_POINTS) {
-        OUT_SERIAL.println("LC: ERROR too few points — aborting, params unchanged");
+        gpsdo_log_event(GPSDO_LOG_ERROR, "CAL",
+                        "LTIC calibration failed: too few usable transit points; previous calibration unchanged.");
         gpsdo_dac_write16(saved_pwm);
         xEventGroupClearBits(xSysEvents, EVT_NEED_LTIC_CAL);
         g_calib_active = false; g_calib_kind = CALIB_NONE; g_calib_remaining = 0;
@@ -993,7 +1055,7 @@ static void do_ltic_calibrate(void)
         }
     }
     if (falling)
-        OUT_SERIAL.println("LC: falling detector transit.");
+        gpsdo_log_event(GPSDO_LOG_INFO, "CAL", "LTIC detector transit direction: falling.");
     double range_ns = 0.0, nsv = 0.0, zero_off = (double)vlow + 0.5 * span;
     bool transit_ok = (t90 > t10) && (t90 - t10) >= 5;
     if (transit_ok && fabs(phase_rate) > 0.1)
@@ -1073,9 +1135,11 @@ static void do_ltic_calibrate(void)
             }
         }
         if (best_vsat > 0.0) {
-            OUT_SERIAL.print("LC: Vsat=");   OUT_SERIAL.print(best_vsat, 3);
-            OUT_SERIAL.print("V  anchor=");  OUT_SERIAL.print(anchor_v, 3);
-            OUT_SERIAL.println("V (0.632xVsat)");
+            char vs[20], av[20];
+            cal_fmt_float(vs, sizeof(vs), best_vsat, 3u);
+            cal_fmt_float(av, sizeof(av), anchor_v, 3u);
+            gpsdo_logf(GPSDO_LOG_INFO, "CAL",
+                       "LTIC detector model: Vsat %s V, anchor %s V.", vs, av);
         }
     }
     /* Sanity-check the local anchor slope against the fitted exponential
@@ -1112,11 +1176,12 @@ static void do_ltic_calibrate(void)
                 if (actual_ratio < 0.60 * expected_ratio ||
                     actual_ratio > 1.40 * expected_ratio) {
 
-                    OUT_SERIAL.print("LC: anchor slope ratio ");
-                    OUT_SERIAL.print(actual_ratio, 3);
-                    OUT_SERIAL.print(" differs from exponential prediction ");
-                    OUT_SERIAL.print(expected_ratio, 3);
-                    OUT_SERIAL.println(" — local fit rejected.");
+                    char actual[20], expected[20];
+                    cal_fmt_float(actual, sizeof(actual), actual_ratio, 3u);
+                    cal_fmt_float(expected, sizeof(expected), expected_ratio, 3u);
+                    gpsdo_logf(GPSDO_LOG_WARN, "CAL",
+                               "LTIC local slope ratio %s differs from model prediction %s; using whole-ramp average.",
+                               actual, expected);
 
                     nsv = avg_nsv;
                     anchor_n = 0;
@@ -1126,24 +1191,29 @@ static void do_ltic_calibrate(void)
     }
     if (nsv <= 0.0 && span > 0.05) {              /* fallback: whole-ramp avg */
         nsv = range_ns / span;
-        OUT_SERIAL.println("LC: (anchor band not crossed — using range/span average)");
+        gpsdo_log_event(GPSDO_LOG_WARN, "CAL",
+                        "LTIC anchor band was not crossed; using whole-ramp average slope.");
     }
-    OUT_SERIAL.print("LC: transit "); OUT_SERIAL.print((int)t10);
-    OUT_SERIAL.print("s -> "); OUT_SERIAL.print((int)t90);
-    OUT_SERIAL.print("s at "); OUT_SERIAL.print(phase_rate, 2); OUT_SERIAL.println(" ns/s");
+    {
+        char rate[20]; cal_fmt_float(rate, sizeof(rate), phase_rate, 2u);
+        gpsdo_logf(GPSDO_LOG_INFO, "CAL",
+                   "LTIC transit: %u s to %u s at %s ns/s.",
+                   (unsigned)t10, (unsigned)t90, rate);
+    }
 
     g_ltic_cal.ns_per_volt = (float)nsv;
     g_ltic_cal.zero_offset = (float)zero_off;
     g_ltic_cal.range_ns    = (float)range_ns;
-    OUT_SERIAL.print("LC: ns_per_volt=");  OUT_SERIAL.print(nsv, 3);
-    OUT_SERIAL.print("  zero_offset=");    OUT_SERIAL.print(zero_off, 4);
-    OUT_SERIAL.print("V  span=");          OUT_SERIAL.print(span, 3);
-    OUT_SERIAL.print("V  range_ns=");      OUT_SERIAL.print(range_ns, 1);
-    if (anchor_n >= 5) {
-        OUT_SERIAL.print("  (local slope, ");
-        OUT_SERIAL.print(anchor_n); OUT_SERIAL.println(" pts @ anchor)");
-    } else {
-        OUT_SERIAL.println("  (range/span average)");
+    {
+        char nsv_txt[20], zero_txt[20], span_txt[20], range_txt[20];
+        cal_fmt_float(nsv_txt, sizeof(nsv_txt), nsv, 3u);
+        cal_fmt_float(zero_txt, sizeof(zero_txt), zero_off, 4u);
+        cal_fmt_float(span_txt, sizeof(span_txt), span, 3u);
+        cal_fmt_float(range_txt, sizeof(range_txt), range_ns, 1u);
+        gpsdo_logf(GPSDO_LOG_INFO, "CAL",
+                   "LTIC result: %s ns/V, zero %s V, span %s V, range %s ns (%s).",
+                   nsv_txt, zero_txt, span_txt, range_txt,
+                   anchor_n >= 5 ? "local anchor slope" : "whole-ramp average");
     }
 
     gpsdo_dac_write16(saved_pwm);
@@ -1169,9 +1239,8 @@ static void do_ltic_calibrate(void)
 
             g_ltic_cal.polarity = detected_polarity;
 
-            OUT_SERIAL.print("LC: polarity ");
-            OUT_SERIAL.print((int)g_ltic_cal.polarity);
-            OUT_SERIAL.println(" detected.");
+            gpsdo_logf(GPSDO_LOG_INFO, "CAL",
+                       "LTIC detector polarity: %d.", (int)g_ltic_cal.polarity);
             /* Detector calibration and polarity belong only to REC_HW_CAL. */
             const bool hw_cal_saved =
                 hw_cal_set_ltic(g_ltic_cal.ns_per_volt,
@@ -1186,16 +1255,20 @@ static void do_ltic_calibrate(void)
             s_lc_last_passed = hw_cal_ltic_valid();
 
             if (hw_cal_saved)
-                OUT_SERIAL.println("LC: PASSED — detector calibration and polarity auto-saved to flash ring.");
+                gpsdo_log_event(GPSDO_LOG_INFO, "CAL",
+                                "LTIC calibration passed and was saved.");
             else
-                OUT_SERIAL.println("LC: PASSED — detector calibrated, but REC_HW_CAL save FAILED.");
+                gpsdo_log_event(GPSDO_LOG_WARN, "CAL",
+                                "LTIC calibration passed, but saving the calibration failed.");
         } else {
-            OUT_SERIAL.print("LC: WEAK result — ");
-            if (!span_sane)     OUT_SERIAL.print("voltage span too small; ");
-            if (!transit_ok)    OUT_SERIAL.print("no clean 10-90% transit; ");
-            if (!nsv_sane)      OUT_SERIAL.print("slope implausible; ");
-            if (!rate_measured) OUT_SERIAL.print("sweep rate was not measured; ");
-            OUT_SERIAL.println("check detector/RC, then re-run LC (not auto-saved).");
+            char reason[160] = "";
+            if (!span_sane)     strncat(reason, "voltage span too small; ", sizeof(reason) - strlen(reason) - 1u);
+            if (!transit_ok)    strncat(reason, "no clean 10-90% transit; ", sizeof(reason) - strlen(reason) - 1u);
+            if (!nsv_sane)      strncat(reason, "slope implausible; ", sizeof(reason) - strlen(reason) - 1u);
+            if (!rate_measured) strncat(reason, "sweep rate not measured; ", sizeof(reason) - strlen(reason) - 1u);
+            gpsdo_logf(GPSDO_LOG_WARN, "CAL",
+                       "LTIC calibration result is weak: %scheck detector/RC and re-run LC; result was not saved.",
+                       reason);
         }
     }
 }
@@ -1216,7 +1289,8 @@ static void handle_lc_failure(void)
     g_ltic_cal.range_ns    = 0.0f;
     g_ltic_cal.polarity    = 0;
 
-    OUT_SERIAL.println("LC: calibration failed - Algorithms 11-13 unavailable.");
+    gpsdo_log_event(GPSDO_LOG_ERROR, "CAL",
+                    "LTIC calibration failed; Algorithms 11-13 are unavailable for this boot.");
 
     uint8_t old_algo = 0;
     if (xSemaphoreTake(xCtrlMutex, portMAX_DELAY) == pdTRUE) {
@@ -1227,7 +1301,8 @@ static void handle_lc_failure(void)
     }
 
     if (old_algo >= 11u && old_algo <= 13u) {
-        OUT_SERIAL.println("LC: falling back to Algorithm 0.");
+        gpsdo_log_event(GPSDO_LOG_WARN, "CAL",
+                        "Falling back to Algorithm 0 (frequency-only control).");
         algo_request_restart();
     }
 }
@@ -1396,7 +1471,8 @@ void vControlTask(void *pvParameters)
             !hw_cal_k_valid() &&
             calibration_reference_ok) {
             auto_ct_attempted = true;
-            OUT_SERIAL.println("CT: no valid plant calibration - starting automatically.");
+            gpsdo_log_event(GPSDO_LOG_INFO, "CAL",
+                            "No valid CT calibration found; starting CT automatically.");
             xEventGroupSetBits(xSysEvents, EVT_NEED_CT);
         }
 
@@ -1410,7 +1486,8 @@ void vControlTask(void *pvParameters)
             !hw_cal_ltic_valid() &&
             calibration_reference_ok) {
             auto_lc_attempted = true;
-            OUT_SERIAL.println("LC: no valid detector calibration - starting automatically.");
+            gpsdo_log_event(GPSDO_LOG_INFO, "CAL",
+                            "No valid LTIC calibration found; starting LC automatically.");
             xEventGroupSetBits(xSysEvents, EVT_NEED_LTIC_CAL);
         }
 

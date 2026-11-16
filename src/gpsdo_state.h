@@ -244,6 +244,10 @@ extern volatile bool     g_calib_active;     /* true while CT/LC running */
 extern volatile uint8_t  g_calib_kind;       /* CALIB_* — which one         */
 extern volatile uint16_t g_calib_remaining;  /* seconds left in this step */
 
+/* Current transient calibration activity for human telemetry.
+ * CT/LC publish progress; the display/report task owns presentation. */
+void calib_status_get(char *out, uint16_t n);
+
 /* Warmup progress — shown on displays during OCXO warmup at boot. */
 extern volatile bool     g_warmup_active;    /* true while warming up      */
 extern volatile bool     g_warmup_enable;    /* WU 0/1, saved via ES FLAGS */

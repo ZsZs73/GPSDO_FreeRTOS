@@ -1492,7 +1492,7 @@ static void control_progress_text(char *out, size_t n)
 
         switch (g_calib_kind) {
         case CALIB_CT:
-            snprintf(out, n, "Control: tuning %us",
+            snprintf(out, n, "Control: CT cal %us",
                      (unsigned)g_calib_remaining);
             break;
         case CALIB_LC:
@@ -1607,6 +1607,15 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
         char ctl[64];
         control_progress_text(ctl, sizeof(ctl));
         p=sa(buf,p,ctl);
+
+        if (g_calib_active) {
+            char cal[64];
+            calib_status_get(cal, sizeof(cal));
+            if (cal[0] != '\0') {
+                p=sa(buf,p," | ");
+                p=sa(buf,p,cal);
+            }
+        }
     }
     if (gpsdo_control_algorithm_active()) {
     if (c->active_algo >= 11 && c->active_algo <= 13) {
