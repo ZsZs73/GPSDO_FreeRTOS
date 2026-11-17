@@ -1476,7 +1476,7 @@ buf[p++] = '\t';
 
 /* ---- Human-readable report ------------------------------------------- */
 
-static void control_progress_text(char *out, size_t n)
+static void control_progress_text(char *out, size_t n, const CtrlData_t *c)
 {
     switch (gpsdo_control_stage()) {
     case GPSDO_CONTROL_WARMUP:
@@ -1523,7 +1523,9 @@ static void control_progress_text(char *out, size_t n)
         break;
 
     case GPSDO_CONTROL_HOLDOVER:
-        snprintf(out, n, "Control: holdover");
+        snprintf(out, n, (c && c->holdover_auto)
+                         ? "Control: auto holdover"
+                         : "Control: manual holdover");
         break;
 
     case GPSDO_CONTROL_DISCIPLINE:
@@ -1544,7 +1546,7 @@ static void control_progress_text(char *out, size_t n)
     }
 }
 
-static const char *control_status_short_text(void)
+static const char *control_status_short_text(const CtrlData_t *c)
 {
     switch (gpsdo_control_stage()) {
     case GPSDO_CONTROL_WAIT_GPS:
@@ -1554,7 +1556,7 @@ static const char *control_status_short_text(void)
     case GPSDO_CONTROL_WAIT_FREQ:
         return "WAVG";
     case GPSDO_CONTROL_HOLDOVER:
-        return "HOLD";
+        return (c && c->holdover_auto) ? "AHOLD" : "MHOLD";
     case GPSDO_CONTROL_DISCIPLINE:
         switch (gpsdo_control_lock_state()) {
         case GPSDO_LOCK_PLCK: return "PLCK";
@@ -1605,7 +1607,7 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
      * once the selected algorithm actually owns the DAC. */
     {
         char ctl[64];
-        control_progress_text(ctl, sizeof(ctl));
+        control_progress_text(ctl, sizeof(ctl), c);
         p=sa(buf,p,ctl);
 
         if (g_calib_active) {
@@ -1807,7 +1809,7 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
  *     Row 4: Al  175m Sat: 9       (alt+sats OR enclosure temp+pressure)
  *     Row 5: Up 000d 00:00:00      (uptime)
  *     Row 6: 12:34:56  23.4C       (UTC time + enclosure temperature)
- *     Row 7: PWM:40908 ___[H]      (PWM, trend, holdover blink)
+ *     Row 7: PWM:40908 AHOLD       (PWM + control/lock state)
  *
  *   Page B — sensors focus:
  *     Row 0: LMT:hh.mm.ss DAY      (same)
@@ -1817,11 +1819,8 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
  *     Row 4: OX:55.0C12.05V250     (OCXO: temp 1dec + voltage 2dec + current 0dec, 16 chars)
  *     Row 5: Sat:09 HDOP:0.90     (GPS quality indicators)
  *     Row 6: UTC:hh:mm:ss DAY      (UTC time + day of week)
- *     Row 7: PWM:40908 ___[H]      (same as page A)
+ *     Row 7: PWM:40908 AHOLD       (same as page A)
  *
- * Holdover blink: letter 'H' toggled at col 15 of row 7, every
- * HOLDOVER_BLINK_MS ms. Written via oled_set_last_char() to avoid
- * invalidating the dirty-flag cache for the rest of row 7.
  *
  * On page switch: dirty flags cleared for rows 2–6 to force redraw.
  * Row 0 (static title) written only at init.
@@ -1856,15 +1855,6 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
 
       s_oled.setCursor(0, row);
       s_oled.print(padded);
-  }
-
-  /* Write only the last character of a row (column 15) without
-   * dirtying the full row cache — used for holdover blink indicator. */
-  static void oled_set_last_char(uint8_t row, char c)
-  {
-      oled_prev[row][15] = c;
-      s_oled.setCursor(15, row);
-      s_oled.print(c);
   }
 
   /* Invalidate dirty flags for rows first..last, forcing their redraw. */
@@ -2763,7 +2753,7 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
               double e10 = f->avg10 - 10000000.0;
               if (e10 < -0.150 || e10 > 0.150) locked = false;  /* stale echo */
           }
-          if (strncmp(control_status_short_text(),"hit",3) == 0) locked = true;
+          if (strncmp(control_status_short_text(c),"hit",3) == 0) locked = true;
       }
       return locked;
   }
@@ -3044,9 +3034,9 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
       tft_val(3, TFT_COL_L, TFT_GRID_Y+2*TFT_ROW_H, TFT_S(156), TFT_COL_VALUE, s);
 
       if (gpsdo_control_algorithm_active())
-          snprintf(s,sizeof(s),"Algo: %u %s", c->active_algo, control_status_short_text());
+          snprintf(s,sizeof(s),"Algo: %u %s", c->active_algo, control_status_short_text(c));
       else
-          control_progress_text(s, sizeof(s));
+          control_progress_text(s, sizeof(s), c);
       tft_val(4, TFT_COL_L, TFT_GRID_Y+3*TFT_ROW_H, TFT_S(156), TFT_COL_VALUE, s);
 
 #if defined(GPSDO_TFT_ILI9488)
@@ -4068,10 +4058,6 @@ void vDisplayTask(void *pvParameters)
     uint32_t oled_splash_ms    = millis();       /* timestamp of OLED init       */
 #endif
 
-    /* ---- Holdover blink state (shared by OLED) ---- */
-    bool     holdover_blink_state = false;
-    uint32_t holdover_blink_last  = 0;
-
     /* Keep the display task awake fast enough for the 200 ms
      * auto-holdover alarm LED blink. */
     bool     fast_led_active = false;
@@ -4363,38 +4349,14 @@ void vDisplayTask(void *pvParameters)
                 oled_set_line(6, line);
             }
 
-            /* ---- Row 7: PWM + trend (both pages) ----
-             * First 15 chars: PWM and trend text.
-             * Col 15 is reserved for holdover blink 'H' — managed separately. */
+            /* ---- Row 7: PWM + control/lock state (both pages) ----
+             * The full 16-character row is available to the status field.
+             * Holdover is explicit: MHOLD = manual, AHOLD = automatic. */
             {
                 char pwm_line[17];
                 snprintf(pwm_line, sizeof(pwm_line), "PWM:%5u %s",
-                         snap_c.pwm_output, control_status_short_text());
-                int llen = (int)strlen(pwm_line);
-                while (llen < 15) pwm_line[llen++] = ' ';
-                pwm_line[15] = ' ';   /* placeholder for blink char */
-                pwm_line[16] = '\0';
+                         snap_c.pwm_output, control_status_short_text(&snap_c));
                 oled_set_line(7, pwm_line);
-            }
-
-            /* ---- Holdover blink: row 7, col 15 ----
-             * 'H' blinks at HOLDOVER_BLINK_MS — manual holdover (user MH)
-             * 'A' blinks at HOLDOVER_BLINK_MS — auto-holdover (fix lost) */
-            {
-                uint32_t now_ms = millis();
-                if (snap_c.holdover_mode) {
-                    char blink_ch = snap_c.holdover_auto ? 'A' : 'H';
-                    if ((now_ms - holdover_blink_last) >= HOLDOVER_BLINK_MS) {
-                        holdover_blink_last  = now_ms;
-                        holdover_blink_state = !holdover_blink_state;
-                        oled_set_last_char(7, holdover_blink_state ? blink_ch : ' ');
-                    }
-                } else {
-                    if (holdover_blink_state) {
-                        holdover_blink_state = false;
-                        oled_set_last_char(7, ' ');
-                    }
-                }
             }
 
             xSemaphoreGive(xWireMutex);
