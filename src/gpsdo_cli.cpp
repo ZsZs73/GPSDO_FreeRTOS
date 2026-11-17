@@ -104,11 +104,7 @@ static void cli_reject(const char *msg)
 
 static const char *cli_saw_mode_name(uint8_t mode)
 {
-    switch (mode) {
-    case QERR_MODE_OFF:  return "0 (off)";
-    case QERR_MODE_ON:   return "1 (on)";
-    default:             return "A (auto, default)";
-    }
+    return (mode == QERR_MODE_ON) ? "1 (on, default)" : "0 (off)";
 }
 
 
@@ -350,7 +346,7 @@ static void print_help(void)
     cli_putln("  LNV/LZO/LRN LTIC cal: ns/V, zero-offset V, range ns");
     cli_putln("  LPOL [-1/0/1] PWM->phase polarity (0=not set, loop holds)");
     cli_putln("  AP          Arm picDIV");
-    cli_putln("  SAW A|0|1     TIM-TP qErr correction auto/on/off (auto-saved)");
+    cli_putln("  SAW 0|1       TIM-TP qErr correction off/on (1=default; auto-saved)");
 
     cli_putln("  -- Algo 11: LTIC-Lars continuous PI --");
     cli_putln("  LG [val]    Gain: 0=auto from CT calibration, else manual");
@@ -2831,14 +2827,12 @@ static void dispatch(char *line)
             cli_putln(line);
         } else {
             uint8_t new_mode;
-            if (cli_ieq(arg, "A") || cli_ieq(arg, "AUTO"))
-                new_mode = QERR_MODE_AUTO;
-            else if (strcmp(arg, "0") == 0)
+            if (strcmp(arg, "0") == 0)
                 new_mode = QERR_MODE_OFF;
             else if (strcmp(arg, "1") == 0)
                 new_mode = QERR_MODE_ON;
             else {
-                cli_reject("SAW: use A (auto/default), 0 (off) or 1 (on); no arg = status");
+                cli_reject("SAW: use 0 (off) or 1 (on/default); no arg = status");
                 return;
             }
 
@@ -2852,7 +2846,7 @@ static void dispatch(char *line)
                 cli_putln(msg);
             } else {
                 g_qerr_mode = new_mode;
-                g_qerr_enable = (new_mode != QERR_MODE_OFF);
+                g_qerr_enable = (new_mode == QERR_MODE_ON);
 
                 if (settings_save_partial(SET_FLAGS)) {
                     snprintf(msg, sizeof(msg), "SAW: %s -> %s - saved",

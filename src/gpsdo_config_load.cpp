@@ -372,11 +372,7 @@ static const char *cfg_onoff(bool v)
 
 static const char *cfg_saw_mode(void)
 {
-    switch (g_qerr_mode) {
-    case QERR_MODE_OFF: return "off";
-    case QERR_MODE_ON:  return "on";
-    default:            return "auto";
-    }
+    return (g_qerr_mode == QERR_MODE_ON) ? "on" : "off";
 }
 
 

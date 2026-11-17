@@ -41,7 +41,7 @@ typedef struct {
     /* enable flags */
     uint8_t  warmup_en;      /* g_warmup_enable                            */
     uint8_t  splash_en;      /* g_splash_enable                            */
-    uint8_t  saw_en;         /* SAW mode: 0=off, 1=auto/default, 2=explicit on */
+    uint8_t  saw_en;         /* SAW: 0=off, 1=on/default */
     /* timezone */
     uint8_t  tz_mode;        /* g_tz_mode (0=manual 1=auto-EU 2=posix)     */
     int16_t  tz_manual_min;  /* g_tz_manual_min                            */

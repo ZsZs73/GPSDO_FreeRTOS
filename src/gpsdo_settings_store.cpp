@@ -56,7 +56,7 @@ static void snapshot_full(SettingsBlock_t *s)
     s->lt_local      = g_show_local_time ? 1u : 0u;
     s->warmup_en = g_warmup_enable ? 1u : 0u;
     s->splash_en = g_splash_enable ? 1u : 0u;
-    s->saw_en    = g_qerr_mode;
+    s->saw_en    = (g_qerr_mode == QERR_MODE_ON) ? 1u : 0u;
     s->tz_mode      = g_tz_mode;
     s->tz_manual_min = g_tz_manual_min;
     memcpy(s->tz_str, g_tz_str, sizeof(s->tz_str));
@@ -95,10 +95,8 @@ static void apply_full(const SettingsBlock_t *s)
 /* enable flags */
     g_warmup_enable = (s->warmup_en != 0u);
     g_splash_enable = (s->splash_en != 0u);
-    /* Encoding is backward-compatible: old enabled=1 records become AUTO. */
-    g_qerr_mode = (s->saw_en <= QERR_MODE_ON)
-                    ? s->saw_en : QERR_MODE_AUTO;
-    g_qerr_enable = (g_qerr_mode != QERR_MODE_OFF);
+    g_qerr_mode = (s->saw_en == 1u) ? QERR_MODE_ON : QERR_MODE_OFF;
+    g_qerr_enable = (g_qerr_mode == QERR_MODE_ON);
     /* timezone */
     if (s->tz_mode <= TZ_MODE_POSIX) {
         g_tz_mode = s->tz_mode;
@@ -193,7 +191,7 @@ bool settings_save_partial(settings_partial_t which)
     case SET_FLAGS:
         s.warmup_en = g_warmup_enable ? 1u : 0u;
         s.splash_en = g_splash_enable ? 1u : 0u;
-        s.saw_en    = g_qerr_mode;
+        s.saw_en    = (g_qerr_mode == QERR_MODE_ON) ? 1u : 0u;
         s.svin_en   = g_svin_enabled ? 1u : 0u;
         /* The backlight rides with the display flags: splash and brightness
          * are one description of what the panel does, and `BL` should no more
