@@ -599,8 +599,18 @@ static void do_calibrate_tune(void)
  * ====================================================================== */
 static bool s_lc_last_passed = false;
 
+/* Preserve the last known-good detector calibration across an LC re-run.
+ * A failed re-calibration must not make a previously calibrated unit lose
+ * phase-discipline capability for the rest of this boot. */
+static bool      s_lc_previous_valid = false;
+static LticCal_t s_lc_previous;
+
 static void do_ltic_calibrate(void)
 {
+    s_lc_previous_valid = hw_cal_ltic_valid();
+    if (s_lc_previous_valid)
+        s_lc_previous = g_ltic_cal;
+
     s_lc_last_passed = false;
     gpsdo_log_event(GPSDO_LOG_INFO, "CAL", "LTIC calibration started.");
     calib_status_setf("starting detector calibration");
@@ -1284,6 +1294,27 @@ static void handle_lc_failure(void)
     if (s_lc_last_passed)
         return;
 
+    /* A re-calibration failure does not invalidate calibration that was
+     * valid before this LC attempt. Restore the runtime values and validity
+     * flag through the normal setter. The saved flash record is untouched. */
+    if (s_lc_previous_valid) {
+        if (!hw_cal_set_ltic(s_lc_previous.ns_per_volt,
+                             s_lc_previous.zero_offset,
+                             s_lc_previous.range_ns,
+                             s_lc_previous.polarity)) {
+            gpsdo_log_event(
+            GPSDO_LOG_ERROR, "CAL",
+            "Previous valid LTIC calibration could not be restored after failed recalibration.");
+        } else {
+            gpsdo_log_event(
+            GPSDO_LOG_WARN, "CAL",
+            "LTIC recalibration failed; keeping the previous valid calibration.");
+            return;
+        }
+    }
+
+    /* No valid LC existed before this attempt (or restoration unexpectedly
+     * failed): retain the existing safe fallback behavior. */
     g_ltic_cal.ns_per_volt = 0.0f;
     g_ltic_cal.zero_offset = 0.0f;
     g_ltic_cal.range_ns    = 0.0f;
