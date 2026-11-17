@@ -126,14 +126,15 @@ uint8_t  flash_ring_sector_no(void) { return (uint8_t)RING_SECTOR; }
 
 bool flash_ring_wipe(void)
 {
-    /* Cold-restart erase: physically erase the ring sector, then re-init so a
-     * fresh header is laid down. After this the ring reads as empty — the next
-     * boot (or the next settings_recall) finds no valid slot and falls back to
-     * compile-time defaults. Used by the CR command. Returns true on success. */
-    if (hw_erase() != 0) return false;
-    int r = fr_begin(&s_state, &OPS);   /* reformats the just-erased sector */
-    s_ready = true;
-    return (r == 1);
+    /* CR needs an empty but valid ring. fr_begin_fresh_count() erases sector 7
+     * and writes a fresh header. A successful empty ring returns 0 because it
+     * contains no valid data records. */
+    const uint16_t prev_erase_count =
+        s_ready ? (uint16_t)fr_erase_count(&s_state) : 0u;
+
+    const int r = fr_begin_fresh_count(&s_state, prev_erase_count);
+    s_ready = (r >= 0);
+    return (r >= 0);
 }
 
 flash_ring_read_status_t flash_ring_read_newest_ex(
