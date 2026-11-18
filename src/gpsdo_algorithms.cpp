@@ -2464,6 +2464,7 @@ static bool     s_kf_convicted;    /* this detector has been caught before    */
 /* The part of a correction the output stage could not take, kept for the next
  * second. See the end of kalman_ctl() for why discarding it parks the loop. */
 static double   s_kf_carry;
+static bool     s_kf_warm_takeover; /* locked Algo 11/12 -> 13 handoff */
 static double   s_kf_du_prev;      /* previous requested correction for slew limiter */
 
 /* ---- EVERYTHING THIS LOOP NEEDS TO KNOW ABOUT THE BOARD -----------------
@@ -3149,6 +3150,71 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
     if (!raw) tail = false;
 
     int32_t ph_i    = raw ? (int32_t)(ph + (ph < 0 ? -0.5 : 0.5)) : 0;
+
+    /* BUMPLESS WARM TAKEOVER (fork-specific).
+     *
+     * Upstream's cold reset is intentionally wide: x0/x1/x2 start at zero,
+     * P00 spans half the detector range and P11 spans the frequency that could
+     * cross that range in one acquisition horizon. That is right at boot.
+     *
+     * It is unnecessarily uncertain when Algorithm 13 takes over from a LOCKED
+     * Algorithm 11 or 12. In that case the first Algo-13 phase reading is taken
+     * whole, but P11 remains wide; on the next prediction P11 becomes phase /
+     * frequency cross-covariance, so ordinary sample-to-sample phase motion can
+     * be interpreted almost wholesale as frequency. On the observed handoff,
+     * ~13.5 ns became ~-12.7 ns/s and the upstream slew limiter then correctly
+     * spent several seconds ramping the PWM after a frequency error that was not
+     * present in the 100 s counter.
+     *
+     * A locked outgoing loop gives us better initial information than the cold
+     * prior:
+     *   x0 : this validated, fresh LTIC phase reading
+     *   x1 : the already-full 100 s TIM2 average, carried as z_f
+     *   x2 : zero; aging still has no direct measurement
+     *
+     * P00 starts at the detector's seed variance rather than half the range.
+     * For P11, one avg100 quantum is 0.01 Hz = 1 ns/s in z_f units, so a
+     * one-quantum sigma (variance 1) is deliberately conservative about the
+     * displayed counter resolution without pretending exact frequency.
+     * Cross-covariances start at zero because the two measurements are
+     * independent. P22 keeps upstream's prior.
+     *
+     * The 100 s TIM2 blank is a boot protection against a boxcar containing the
+     * power-on pull-in. It is not needed here: this boxcar was accumulated while
+     * the outgoing discipline loop was already locked.
+     *
+     * Hold the incoming PWM for this one seed cycle. From the next call onward,
+     * all upstream 1.08 Kalman, acquisition, slew-limit and disturbance logic is
+     * unchanged.
+     */
+    if (s_kf_warm_takeover) {
+        if (!s.have100 || !raw) {
+            /* Preconditions disappeared: fall back to upstream cold-start
+             * behaviour rather than holding indefinitely. */
+            s_kf_warm_takeover = false;
+        } else if (!fresh) {
+            s_kf_locked = false;
+            set_trend("WAIT");
+            return pwm;
+        } else {
+            s_kf_x0 = (double)ph_i;
+            s_kf_x1 = z_f;
+            s_kf_x2 = 0.0;
+
+            s_kf_P[0][0] = ks.r_seed;
+            s_kf_P[0][1] = s_kf_P[1][0] = 0.0;
+            s_kf_P[0][2] = s_kf_P[2][0] = 0.0;
+            s_kf_P[1][1] = 1.0;   /* (1 ns/s)^2: one avg100 quantum */
+            s_kf_P[1][2] = s_kf_P[2][1] = 0.0;
+
+            s_kf_ph_ref  = true;
+            s_kf_f_blank = 0u;
+            s_kf_warm_takeover = false;
+            s_kf_locked = false;
+            set_trend("KAL ");
+            return pwm;
+        }
+    }
 
     /* ---- DOES THE PHASE MOVE THE WAY TIM2 SAYS IT MUST? -------------------
      *
@@ -4672,6 +4738,18 @@ uint16_t adjustVctlPWM(uint16_t prev_pwm, uint32_t ppscount, uint8_t algo_no)
     {
         static uint8_t s_prev_algo = 0xFF;
         if (algo_no != s_prev_algo) {
+#ifdef GPSDO_LTIC
+            const uint8_t prev_algo = s_prev_algo;
+            /* A locked 11/12 -> 13 switch is not a cold start. The outgoing
+             * loop has already established both phase and frequency, so Algo 13
+             * may initialise from those live measurements instead of beginning
+             * with the deliberately wide cold-start covariance. Capture the
+             * verdict before algo_request_restart() clears it. */
+            s_kf_warm_takeover =
+                (algo_no == 13u) &&
+                ((prev_algo == 11u && g_lars_locked) ||
+                 (prev_algo == 12u && s_mla_locked));
+#endif
             s_prev_algo = algo_no;
             /* Restart flag AND the lock verdicts, together — see the note at
              * algo_request_restart(). Here rather than in each algorithm's
