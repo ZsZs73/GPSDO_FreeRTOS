@@ -4365,14 +4365,65 @@ void vDisplayTask(void *pvParameters)
                 oled_set_line(6, line);
             }
 
-            /* ---- Row 7: PWM + control/lock state (both pages) ----
-             * The full 16-character row is available to the status field.
-             * Holdover is explicit: MHOLD = manual, AHOLD = automatic. */
+            /* ---- Row 7: algorithm phase + control/lock state (both pages) ----
+             * Columns 1..9  : |phase| from the active discipline algorithm
+             * Column 10     : separator space
+             * Columns 11..16: fixed-position control/lock state
+             *
+             * This is not the live LTIC detector reading (dph):
+             *   Algo 11 -> filtered PI-loop phase
+             *   Algo 12 -> exact mean of current accumulator history
+             *   Algo 13 -> Kalman phase estimate
+             *
+             * Outside DISCIPLINE, or if unavailable, show Ph:---ns. */
             {
-                char pwm_line[17];
-                snprintf(pwm_line, sizeof(pwm_line), "PWM:%5u %s",
-                         snap_c.pwm_output, control_status_short_text(&snap_c));
-                oled_set_line(7, pwm_line);
+                char phase_line[17];
+                memset(phase_line, ' ', 16);
+                phase_line[16] = '\0';
+
+                char phase_field[10] = "Ph:---ns";
+
+#ifdef GPSDO_LTIC
+                double ph_ns = 0.0;
+                bool ph_ok = false;
+
+                if (gpsdo_control_stage() == GPSDO_CONTROL_DISCIPLINE) {
+                    if (snap_c.active_algo == 11) {
+                        ph_ns = (double)g_lars_phase_filt;
+                        ph_ok = true;
+                    } else if (snap_c.active_algo == 12) {
+                        ph_ok = mlacc_phase_mean(&ph_ns);
+                    } else if (snap_c.active_algo == 13) {
+                        kf_stats_t k;
+                        kf_get_stats(&k);
+                        ph_ns = (double)k.phase_ns;
+                        ph_ok = true;
+                    }
+                }
+
+                if (ph_ok) {
+                    double a = fabs(ph_ns);
+                    char num[8];
+
+                    if (a < 10.0)
+                        dtostrf(a, -1, 1, num);
+                    else
+                        dtostrf(a, -1, 0, num);
+
+                    snprintf(phase_field, sizeof(phase_field), "Ph:%sns", num);
+                }
+#endif
+
+                size_t plen = strlen(phase_field);
+                if (plen > 9) plen = 9;
+                memcpy(&phase_line[0], phase_field, plen);
+
+                const char *state = control_status_short_text(&snap_c);
+                size_t slen = strlen(state);
+                if (slen > 6) slen = 6;
+                memcpy(&phase_line[10], state, slen);
+
+                oled_set_line(7, phase_line);
             }
 
             xSemaphoreGive(xWireMutex);

@@ -133,6 +133,7 @@ typedef struct {
 } mlacc_stats_t;
 
 void mlacc_get_stats(mlacc_stats_t *out);
+bool mlacc_phase_mean(double *ns_out);  /* mean phase in current accumulator */
 
 /* ---- live lock verdicts, one per algorithm that can form one -------------
  *

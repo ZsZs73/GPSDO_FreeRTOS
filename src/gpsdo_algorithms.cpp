@@ -983,6 +983,34 @@ void mlacc_get_stats(mlacc_stats_t *out)
     out->last_phase   = s_mla_last_phase;
 }
 
+/* Read-only phase estimate for operator telemetry.
+ *
+ * Algorithm 12 stores each raw phase sample x as (2*x + 1) in a binary
+ * accumulator hierarchy. Occupied levels correspond to the set bits of
+ * s_mla_count, so summing those occupied values reconstructs the encoded
+ * sum of every phase sample currently represented by the hierarchy.
+ *
+ * mean_phase = (encoded_sum - N) / (2*N)
+ *
+ * This does not feed back into the discipline algorithm.
+ */
+bool mlacc_phase_mean(double *ns_out)
+{
+    uint32_t n = s_mla_count;
+    if (n == 0u || ns_out == NULL) return false;
+
+    int64_t encoded_sum = 0;
+    uint32_t bits = n;
+
+    for (uint8_t level = 0; level < MLACC_LEVELS && bits != 0u;
+         level++, bits >>= 1) {
+        if (bits & 1u) encoded_sum += (int64_t)s_mla_val[level];
+    }
+
+    *ns_out = ((double)encoded_sum - (double)n) / (2.0 * (double)n);
+    return true;
+}
+
 static void mlacc_reset(void)
 {
     /* Clears the accumulator hierarchy only. The zero-crossing flag deliberately
