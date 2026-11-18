@@ -1486,7 +1486,24 @@ static void control_progress_text(char *out, size_t n, const CtrlData_t *c)
 
     case GPSDO_CONTROL_CALIBRATION:
         if (!g_calib_active) {
-            snprintf(out, n, "Control: calibration pending");
+            /* CALIBRATION is also the steady state after a blocking
+             * prerequisite has failed or is missing. Report what is
+             * required now; the [CAL] log already records why the previous
+             * attempt failed. A queued manual/automatic request gets its own
+             * transient wording instead of the ambiguous "pending". */
+            if (!hw_cal_k_valid()) {
+                snprintf(out, n, "Control: CT calibration required");
+            }
+#ifdef GPSDO_LTIC
+            else if (c != NULL &&
+                     c->active_algo >= 11u && c->active_algo <= 13u &&
+                     !hw_cal_ltic_valid()) {
+                snprintf(out, n, "Control: LC calibration required");
+            }
+#endif
+            else {
+                snprintf(out, n, "Control: calibration requested");
+            }
             break;
         }
 
