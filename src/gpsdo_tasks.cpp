@@ -1571,20 +1571,20 @@ static const char *control_status_short_text(const CtrlData_t *c)
     case GPSDO_CONTROL_WAIT_PPS:
         return "WPPS";
     case GPSDO_CONTROL_WAIT_FREQ:
-        return "WAVG";
+        return "WFREQ";
     case GPSDO_CONTROL_HOLDOVER:
         return (c && c->holdover_auto) ? "AHOLD" : "MHOLD";
     case GPSDO_CONTROL_DISCIPLINE:
         switch (gpsdo_control_lock_state()) {
-        case GPSDO_LOCK_PLCK: return "PLCK";
-        case GPSDO_LOCK_FLCK: return "FLCK";
+        case GPSDO_LOCK_PLCK: return "D-PLCK";
+        case GPSDO_LOCK_FLCK: return "D-FLCK";
         case GPSDO_LOCK_ACQ:
-        default:              return "ACQ";
+        default:              return "D-ACQ";
         }
     case GPSDO_CONTROL_WARMUP:
-        return "WARM";
+        return "WARMUP";
     case GPSDO_CONTROL_CALIBRATION:
-        return "CAL";
+        return "CALIB";
     default:
         return "----";
     }
