@@ -1661,7 +1661,7 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
                 else                  p=sd(buf,p,(double)g_lars.gain,3);
                 p=sa(buf,p,"  scale="); p=sd(buf,p,(double)g_lars_scale,0);
                 p=sa(buf,p,"  phase="); p=sd(buf,p,(double)g_lars_phase_filt,1);
-                p=sa(buf,p,"ns  "); p=sa(buf,p, g_lars_locked ? "LOCK" : "acq");
+                p=sa(buf,p,"ns");
             } else if (c->active_algo == 12) {
                 /* Algo 12 has no phase detector and no LRN feed-forward. What matters
                  * is the raw count error it accumulates and which level last acted:
@@ -1704,7 +1704,6 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
                 if (k.arms) { p=sa(buf,p,"  arm="); p=si(buf,p,(int)k.arms); }
                 if (k.holdover_s) { p=sa(buf,p,"  HOLD="); p=si(buf,p,(int)k.holdover_s);
                                     p=sa(buf,p,"s"); }
-                p=sa(buf,p,"  locked="); p=sa(buf,p,kf_locked() ? "yes" : "no");
             }
             /* qErr is reported beside Vphase below, using the value latched on
              * this LTIC read cycle rather than whatever TIM-TP frame is latest

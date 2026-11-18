@@ -3637,7 +3637,7 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
                 for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++)
                     s_kf_P[r][c] = P2[r][c] + KK[r] * Rm * KK[c];
             }
-            set_trend("KAL ");
+            set_trend(s_kf_locked ? "LOCK" : "KAL ");
             s_kf_ph_ref = true;
             /* ---- Q, adapted from the innovations ----
              * The filter predicts that y^2 should average S. If it consistently
