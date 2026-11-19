@@ -864,6 +864,7 @@ static int32_t  s_mla_ph_sign;      /* sign of the phase when the limit fired */
 static int32_t  s_mla_slew_lsb;     /* deliberate slew, removed at the crossing */
 static uint32_t s_mla_zc_hits;      /* zero-crossing corrections applied      */
 static uint32_t s_mla_armed;        /* picDIV re-arms, for telemetry */
+static bool     s_mla_warm_takeover; /* locked Algo 11/13 -> 12 handoff */
 /* Seconds to ignore the detector after a picDIV re-arm: the divider lands the
  * phase at a quantised offset (~±3 µs on this build), and that jump must not
  * enter the accumulator or the noise estimate. */
@@ -1204,7 +1205,13 @@ uint16_t multi_level_accum(uint16_t pwm, uint32_t ppscount)
         s_mla_returning = false; s_mla_zc_armed = false;
         s_mla_wait = 0; s_mla_ph_sign = 0; s_mla_slew_lsb = 0;
         s_mla_quiet = 0; s_mla_post_arm = 0; s_mla_prev_valid = false;
-        start_arm_a12 = true;
+        /* A locked Algo 11/13 -> 12 handoff already has a valid running
+         * picDIV reference. Re-arming it here creates a new quantised phase
+         * landing, which Algo 12 can immediately answer with a clamped level-0
+         * correction. Keep the incoming divider reference on warm takeover;
+         * cold/restart entry retains the upstream one-shot re-reference. */
+        start_arm_a12 = !s_mla_warm_takeover;
+        s_mla_warm_takeover = false;
         s_mla_last_level = 0; s_mla_last_slope = 0; s_mla_last_phase = 0;
         s_mla_corrections = 0; s_mla_zc_hits = 0; s_mla_armed = 0;
         s_mla_dw_sum = 0.0; s_mla_dw_n = 0; s_mla_dw_a = 0.0;
@@ -4749,6 +4756,10 @@ uint16_t adjustVctlPWM(uint16_t prev_pwm, uint32_t ppscount, uint8_t algo_no)
                 (algo_no == 13u) &&
                 ((prev_algo == 11u && g_lars_locked) ||
                  (prev_algo == 12u && s_mla_locked));
+            s_mla_warm_takeover =
+                (algo_no == 12u) &&
+                ((prev_algo == 11u && g_lars_locked) ||
+                 (prev_algo == 13u && s_kf_locked));
 #endif
             s_prev_algo = algo_no;
             /* Restart flag AND the lock verdicts, together — see the note at
