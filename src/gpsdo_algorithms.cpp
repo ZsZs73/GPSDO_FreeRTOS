@@ -245,16 +245,13 @@ uint16_t ltic_lars_pi(uint16_t pwm, uint32_t ppscount)
         set_trend("ACQ ");
         return pwm;
     }
-    /* Refuse to run without TIC calibration — phase has no scale otherwise. */
+    /* Refuse to run without valid LTIC/LC detector calibration. */
     if (g_ltic_cal.ns_per_volt == 0.0f || g_ltic_cal.range_ns == 0.0f) {
-        /* NOT set_trend(0). That passed a null pointer to strncpy(), which is
-         * undefined behaviour rather than a blank indicator, and it was
-         * reachable on every board that had not yet been through LC — which is
-         * every new board, on its first run, before anything else can go
-         * wrong. The state deserves a name in any case: the operator needs to
-         * know WHY the loop is holding, and algorithm 13 already answers
-         * exactly this question with NoCT for the other missing coefficient. */
-        set_trend("NoCT");
+        /* Defensive invariant guard. Normal control gating should prevent this
+         * path, but if LTIC/LC calibration is unexpectedly unavailable, hold
+         * the current PWM and report NOLC rather than steering without a valid
+         * detector phase scale. */
+        set_trend("NOLC");
         return pwm;
     }
 
@@ -1242,7 +1239,7 @@ uint16_t multi_level_accum(uint16_t pwm, uint32_t ppscount)
             OUT_SERIAL.println("LTIC: polarity unset - run 'LPOL -1' (or +1) then 'ES'. Holding.");
             s_pol_warned = true;
         }
-        s_mla_quiet = 0; s_mla_locked = false; set_trend("NoPL"); return pwm;
+        s_mla_quiet = 0; s_mla_locked = false; set_trend("NOPL"); return pwm;
     }
 
     /* INPUT: phase in nanoseconds, from the LTIC detector.
@@ -1919,7 +1916,7 @@ uint16_t multi_level_accum(uint16_t pwm, uint32_t ppscount)
         double lsb_per_hz = (hw_cal_k_valid()) ? hw_cal_lsb_per_hz() : 0.0;
         if (lsb_per_hz <= 0.0) {
             s_mla_locked = false;
-            set_trend("NoCT");
+            set_trend("NOCT");
             return pwm;
         }
         /* Hz per ns of phase corrected over one second is 1/100 at 10 MHz, so the
@@ -2984,18 +2981,18 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
             s_warned_pol = true;
         }
         s_kf_locked = false;
-        set_trend("NoPL");
+        set_trend("NOPL");
         return pwm;
     }
     if (g_ltic_cal.ns_per_volt == 0.0f || g_ltic_cal.range_ns == 0.0f) {
         s_kf_locked = false;
-        set_trend("NoCT");   /* not set_trend(0) — see algorithm 11's copy */
+        set_trend("NOLC");   /* defensive LTIC/LC calibration invariant */
         return pwm;
     }
     /* Scale, from CT. lsb_per_ns is the counts that null one nanosecond of
      * phase in one second, so its reciprocal is the ns/s one count buys. */
     double lsb_per_hz = (hw_cal_k_valid()) ? hw_cal_lsb_per_hz() : 0.0;
-    if (lsb_per_hz <= 0.0) { s_kf_locked = false; set_trend("NoCT"); return pwm; }
+    if (lsb_per_hz <= 0.0) { s_kf_locked = false; set_trend("NOCT"); return pwm; }
     double lsb_per_ns = lsb_per_hz / 100.0;
 
     /* Everything below that is not a state comes from here — CT and LC, once a
@@ -4234,12 +4231,12 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
 
     /* ---- IS THE LOOP LOCKED? ----------------------------------------------
      *
-     * Algorithm 13 is the only loop here that can say this properly, and until
-     * now it did not say it at all. It emits no "LOCK" trend — its whole
-     * vocabulary is KAL/REJ/NOPH/ARM/WAIT/NoCT/NoPL — so every consumer that
-     * tested the trend string for "LOCK" got false forever, and the display
-     * fell back to judging a Kalman loop by a ten-thousand-second frequency
-     * average, which is precisely what that fallback exists to avoid.
+     * Algorithm 13 is the only loop here that can say this properly. Earlier
+     * versions did not publish the locked condition explicitly, so consumers
+     * that tested the algorithm state for "LOCK" could report the Kalman loop
+     * as acquiring even when its own estimator considered it locked. The
+     * fallback then judged the loop from long frequency averages instead of
+     * using the estimator's own lock decision.
      *
      * Three terms, and each one is doing work:
      *
