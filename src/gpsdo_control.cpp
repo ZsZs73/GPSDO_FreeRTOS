@@ -205,13 +205,15 @@ static void service_picdiv_arm(void)
             if (g_calib_active && g_calib_kind == CALIB_LC)
                 calib_status_setf("arming picDIV; waiting for PPS sync");
             else
-                OUT_SERIAL.println("picDIV: armed (output stopped, waiting for 1PPS sync)");
+                gpsdo_log_event(GPSDO_LOG_INFO, "PICDIV",
+                                "Armed; output stopped while waiting for 1PPS synchronization.");
         } else if (!ref_ok) {
             xEventGroupClearBits(xSysEvents, EVT_ARM_PICDIV);
 
             if (!s_arm_wait_warned) {
                 s_arm_wait_warned = true;
-                OUT_SERIAL.println("picDIV: arm request ignored - GPS reference unavailable");
+                gpsdo_log_event(GPSDO_LOG_WARN, "PICDIV",
+                                "Arm request ignored; GPS reference unavailable.");
             }
         }
     }
@@ -224,7 +226,8 @@ static void service_picdiv_arm(void)
         if (g_calib_active && g_calib_kind == CALIB_LC)
             calib_status_setf("picDIV synced; resuming calibration");
         else
-            OUT_SERIAL.println("picDIV: arm released - output syncs on next 1PPS edge");
+            gpsdo_log_event(GPSDO_LOG_INFO, "PICDIV",
+                                "Arm released; output will synchronize on the next 1PPS edge.");
     }
 }
 #endif
@@ -233,7 +236,8 @@ static void service_picdiv_arm(void)
 static bool arm_picdiv_and_wait(void)
 {
     if (s_arm_active) {
-        OUT_SERIAL.println("picDIV: arm already in progress");
+        gpsdo_log_event(GPSDO_LOG_WARN, "PICDIV",
+                                "Arm request rejected; an arm cycle is already in progress.");
         return false;
     }
 
@@ -259,7 +263,8 @@ static bool arm_picdiv_and_wait(void)
         vTaskDelay(pdMS_TO_TICKS(20));
     }
 
-    OUT_SERIAL.println("picDIV: arm timeout");
+    gpsdo_log_event(GPSDO_LOG_WARN, "PICDIV",
+                                "Arm cycle timed out before completion.");
     return false;
 }
 #endif
