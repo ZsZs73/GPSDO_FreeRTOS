@@ -1597,7 +1597,8 @@ void vControlTask(void *pvParameters)
 
         /* ---- Auto-holdover: engage on GPS timing loss, disengage on recovery ----
          * A usable GPS reference requires both a valid position state and a recent
-         * physical 1PPS on PB10.
+         * physical 1PPS on PB10. The reference-valid state below therefore
+         * must not be confused with the navigation fix alone.
          *
          * Loss qualification:
          *   no PPS for PPS_LOST_TIMEOUT_MS -> enter auto-holdover
@@ -1628,7 +1629,7 @@ void vControlTask(void *pvParameters)
                 (last_pps_ms != 0u) &&
                 ((now_ms - last_pps_ms) < PPS_LOST_TIMEOUT_MS);
 
-            bool cur_fix = pos_valid && pps_recent;
+            bool ref_valid = pos_valid && pps_recent;
 
             bool freq_ready = false;
             if (xSemaphoreTake(xFreqMutex, pdMS_TO_TICKS(5)) == pdTRUE) {
@@ -1647,10 +1648,10 @@ void vControlTask(void *pvParameters)
                 recovery_start_ms    = 0;
                 recovery_last_pps_ms = 0;
 
-                if (cur_fix && freq_ready && !g_warmup_active && !g_calib_active)
+                if (ref_valid && freq_ready && !g_warmup_active && !g_calib_active)
                     discipline_established = true;
 
-                if (prev_ref_valid && !cur_fix) {
+                if (prev_ref_valid && !ref_valid) {
                     if (discipline_established) {
                         /* We previously reached discipline: preserving the
                          * last known-good control state is real holdover. */
@@ -1660,22 +1661,24 @@ void vControlTask(void *pvParameters)
                             xSemaphoreGive(xCtrlMutex);
                         }
 
-                        OUT_SERIAL.println("GPS fix lost — auto-holdover engaged");
+                        gpsdo_log_event(GPSDO_LOG_WARN, "GPS",
+                                        "GPS reference lost; automatic holdover engaged.");
                     }
                     /* Before first discipline this is acquisition loss, not
                      * holdover; control state falls back to WAIT_GPS/WAIT_PPS. */
                     prev_ref_valid = false;
 
-                } else if (!prev_ref_valid && cur_fix) {
-                    /* First valid startup acquisition — no recovery delay needed. */
+                } else if (!prev_ref_valid && ref_valid) {
+                    /* First usable GPS reference after startup — no recovery delay needed. */
 #ifdef GPSDO_PICDIV
                     xEventGroupSetBits(xSysEvents, EVT_ARM_PICDIV);
 #endif
-                    OUT_SERIAL.println("GPS fix acquired");
+                    gpsdo_log_event(GPSDO_LOG_INFO, "GPS",
+                                    "GPS reference acquired.");
                     prev_ref_valid = true;
 
                 } else {
-                    prev_ref_valid = cur_fix;
+                    prev_ref_valid = ref_valid;
                 }
 
             } else {
@@ -1719,8 +1722,8 @@ void vControlTask(void *pvParameters)
                     xEventGroupSetBits(xSysEvents, EVT_ARM_PICDIV);
 #endif
 
-                    OUT_SERIAL.println(
-                        "GPS fix recovered — auto-holdover disengaged");
+                    gpsdo_log_event(GPSDO_LOG_INFO, "GPS",
+                                    "GPS reference recovered; automatic holdover disengaged.");
 
                     prev_ref_valid       = true;
                     recovery_start_ms    = 0;
@@ -1739,7 +1742,7 @@ void vControlTask(void *pvParameters)
              * position, but resolving centrally means g_time_offset_min has
              * exactly one writer. Manual mode needs no fix — the user gave
              * us the number. */
-            if (cur_fix || g_tz_mode == TZ_MODE_MANUAL) {
+            if (ref_valid || g_tz_mode == TZ_MODE_MANUAL) {
                 float lat = 0, lon = 0;
                 uint8_t  gd = 0, gmo = 0, gh = 0, gmi = 0; uint16_t gy = 0;
                 bool tvalid = (g_tz_mode == TZ_MODE_MANUAL);
