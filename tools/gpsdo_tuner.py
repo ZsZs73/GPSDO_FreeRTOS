@@ -823,14 +823,32 @@ class SerialWorker(QThread):
     def __init__(self):
         super().__init__()
         self.ser = None
+        self.transport = "serial"
         self.port = None
         self.baud = 115200
+        self.host = ""
+        self.tcp_port = 0
+        self.endpoint = ""
         self._running = False
         self._tx_queue = deque()
 
-    def configure(self, port, baud):
+    def configure_serial(self, port, baud):
+        self.transport = "serial"
         self.port = port
         self.baud = baud
+        self.endpoint = port
+
+    def configure_tcp(self, host, port):
+        self.transport = "tcp"
+        self.host = host
+        self.tcp_port = int(port)
+        self.endpoint = f"TCP {host}:{self.tcp_port}"
+        # Keep port useful to existing status/fallback code that displays it.
+        self.port = self.endpoint
+
+    def configure(self, port, baud):
+        # Compatibility alias for the original local-serial configuration.
+        self.configure_serial(port, baud)
 
     def send(self, text):
         """Queue a command for transmission (CR-terminated)."""
@@ -842,53 +860,65 @@ class SerialWorker(QThread):
         self._running = False
 
     def run(self):
-        # Windows: after a board RESET the USB CDC device re-enumerates, and
-        # the first port open inside that window fails (access denied / stale
-        # name) — the user had to press Connect twice. Three attempts with a
-        # pause covers the whole re-enumeration; a genuinely absent port
-        # still fails on the third try with the real error.
+        # Both local serial and a raw TCP serial bridge expose the same
+        # read/write interface after opening. Retry briefly so USB CDC
+        # re-enumeration and a just-starting TCP gateway do not require a
+        # second click on Connect.
         self.ser = None
         err = None
         for attempt in range(3):
             try:
-                self.ser = serial.Serial(self.port, self.baud, timeout=0.1)
+                if self.transport == "tcp":
+                    url = f"socket://{self.host}:{self.tcp_port}"
+                    self.ser = serial.serial_for_url(url, timeout=0.1)
+                else:
+                    self.ser = serial.Serial(
+                        self.port, self.baud, timeout=0.1)
                 break
-            except serial.SerialException as e:
+            except (serial.SerialException, OSError) as e:
                 err = e
                 if attempt < 2:
                     self.msleep(1000)
+
         if self.ser is None:
             self.connection_changed.emit(False, str(err))
             return
+
         self._running = True
-        self.connection_changed.emit(True, self.port)
+        self.connection_changed.emit(True, self.endpoint or self.port or "connected")
         buf = b""
+
         while self._running:
             # drain TX queue
             while self._tx_queue:
                 try:
                     self.ser.write(self._tx_queue.popleft())
-                except serial.SerialException:
+                except (serial.SerialException, OSError):
                     pass
+
             # read available bytes, split into lines
             try:
                 data = self.ser.read(256)
-            except serial.SerialException:
+            except (serial.SerialException, OSError):
                 break
+
             if data:
                 buf += data
                 while b"\n" in buf:
                     line, buf = buf.split(b"\n", 1)
-                    text = line.decode("utf-8", errors="replace").rstrip("\r")
+                    text = line.decode(
+                        "utf-8", errors="replace").rstrip("\r")
                     if text:
                         self.line_received.emit(text)
             else:
                 time.sleep(0.01)
+
         try:
             if self.ser and self.ser.is_open:
                 self.ser.close()
         except Exception:
             pass
+
         self.connection_changed.emit(False, "disconnected")
 
 
@@ -982,38 +1012,94 @@ class GpsdoTuner(QMainWindow):
 
     def _build_connect_row(self):
         row = QHBoxLayout()
+
+        self.transport_combo = QComboBox()
+        self.transport_combo.addItems(["Serial", "ser2net"])
+        self.transport_combo.setToolTip(
+            "Serial opens a local device. ser2net opens a raw TCP serial bridge.")
+
+        self.port_lbl = QLabel("Port:")
         self.port_combo = QComboBox()
         self.refresh_ports()
-        refresh = QPushButton("Refresh")
-        refresh.clicked.connect(self.refresh_ports)
+        self.refresh_btn = QPushButton("Refresh")
+        self.refresh_btn.clicked.connect(self.refresh_ports)
+
+        self.baud_lbl = QLabel("Baud:")
         self.baud_combo = QComboBox()
         self.baud_combo.addItems(["115200", "57600", "38400", "9600"])
+
+        self.host_lbl = QLabel("Host:")
+        self.host_edit = QLineEdit()
+        self.host_edit.setPlaceholderText("192.168.1.123")
+        self.host_edit.setMaximumWidth(170)
+        self.host_edit.setToolTip(
+            "Hostname or IP address of the raw TCP serial gateway")
+
+        self.tcp_port_lbl = QLabel("Port:")
+        self.tcp_port_spin = QSpinBox()
+        self.tcp_port_spin.setRange(1, 65535)
+        self.tcp_port_spin.setValue(8888)
+        self.tcp_port_spin.setMaximumWidth(90)
+        self.tcp_port_spin.setToolTip(
+            "TCP listening port configured on the serial gateway")
+
+        self.transport_combo.currentTextChanged.connect(
+            self._update_transport_ui)
+
         self.connect_btn = QPushButton("Connect")
         self.connect_btn.clicked.connect(self.toggle_connect)
         self.status_lbl = QLabel("disconnected")
-        # Firmware identity, filled from the V reply (see _handle_line). Kept as
-        # separate fields rather than one string so a board that answers only
-        # part of it still shows what it did answer.
+
+        # Firmware identity, filled from the V reply. Kept as separate fields
+        # so a board that answers only part of it still shows what it did answer.
         self._fw_ver = self._fw_date = self._fw_time = ""
         self._fw_build = self._fw_crc = ""
         self._fw_match = True
+
+        # Unit-wide discipline state is deliberately separate from the active
+        # algorithm's own internal state.
         self.discipline_lbl = QLabel("Discipline: ?")
         self.discipline_lbl.setStyleSheet("font-weight: bold;")
         self.discipline_lbl.setToolTip(
             "Unit-wide discipline state: acquiring, frequency locked or phase locked")
+
         self.state_lbl = QLabel("Algorithm internal state: ?")
         self.state_lbl.setStyleSheet("font-weight: bold;")
         self.state_lbl.setToolTip(
             "Internal state published by the active discipline algorithm")
-        for w in (QLabel("Port:"), self.port_combo, refresh,
-                  QLabel("Baud:"), self.baud_combo, self.connect_btn,
-                  self.status_lbl):
+
+        for w in (
+            QLabel("Connection:"), self.transport_combo,
+            self.port_lbl, self.port_combo, self.refresh_btn,
+            self.baud_lbl, self.baud_combo,
+            self.host_lbl, self.host_edit,
+            self.tcp_port_lbl, self.tcp_port_spin,
+            self.connect_btn, self.status_lbl,
+        ):
             row.addWidget(w)
+
         row.addStretch(1)
         row.addWidget(self.discipline_lbl)
         row.addSpacing(12)
         row.addWidget(self.state_lbl)
+
+        self._update_transport_ui(self.transport_combo.currentText())
         return row
+
+    def _update_transport_ui(self, _mode=None):
+        serial_mode = self.transport_combo.currentText() == "Serial"
+
+        for w in (
+            self.port_lbl, self.port_combo, self.refresh_btn,
+            self.baud_lbl, self.baud_combo,
+        ):
+            w.setVisible(serial_mode)
+
+        for w in (
+            self.host_lbl, self.host_edit,
+            self.tcp_port_lbl, self.tcp_port_spin,
+        ):
+            w.setVisible(not serial_mode)
 
     def _build_plot_area(self):
         pg.setConfigOptions(antialias=True)
@@ -1937,7 +2023,7 @@ class GpsdoTuner(QMainWindow):
         if r == QMessageBox.StandardButton.Yes:
             self.worker.send(cmd)
 
-    # ---- serial plumbing --------------------------------------------------
+    # ---- connection plumbing ----------------------------------------------
     def refresh_ports(self):
         self.port_combo.clear()
         for p in serial.tools.list_ports.comports():
@@ -1948,15 +2034,33 @@ class GpsdoTuner(QMainWindow):
             self.worker.stop()
             self.worker.wait(1000)
             return
-        port = self.port_combo.currentText()
-        if not port:
-            return
-        # A QThread can't be restarted once its run() has returned, so make a
+
+        mode = self.transport_combo.currentText()
+
+        if mode == "Serial":
+            port = self.port_combo.currentText().strip()
+            if not port:
+                self.status_lbl.setText("disconnected (select a serial port)")
+                return
+            baud = int(self.baud_combo.currentText())
+        else:
+            host = self.host_edit.text().strip()
+            if not host:
+                self.status_lbl.setText("disconnected (enter ser2net host)")
+                return
+            tcp_port = self.tcp_port_spin.value()
+
+        # A QThread cannot be restarted once run() has returned, so make a
         # fresh worker for each connection rather than reusing the old object.
         self.worker = SerialWorker()
         self.worker.line_received.connect(self.on_line)
         self.worker.connection_changed.connect(self.on_conn)
-        self.worker.configure(port, int(self.baud_combo.currentText()))
+
+        if mode == "Serial":
+            self.worker.configure_serial(port, baud)
+        else:
+            self.worker.configure_tcp(host, tcp_port)
+
         self.worker.start()
 
     def on_conn(self, ok, msg):
