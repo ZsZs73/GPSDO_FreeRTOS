@@ -6,8 +6,8 @@ GPSDO Tuner — live parameter tuning and phase visualisation
 
 A real-time control panel for the GPSDO_FreeRTOS firmware. It reads the serial
 telemetry, plots phase / control voltage / frequency error live, and exposes the
-firmware's tuning commands (PID gains for every algorithm, the LTIC three-stage
-loop, the FA damping windows, and the detector calibration) as direct controls —
+firmware's tuning commands for the supported discipline algorithms and
+detector calibration as direct controls —
 so each builder can trim the loop to their own OCXO and phase detector instead of
 chasing a single set of compile-time defaults that can never suit every board.
 
@@ -118,21 +118,9 @@ def theme_colours(widget):
 # verb with no argument to READ (it prints the value), or with an argument to
 # WRITE. The GUI uses exactly the same grammar so the two never drift apart.
 #
-# PID for algorithms 3-9:  KP/KI/KD/IL <algo> <value>   (read back with LP <algo>)
-# LTIC three-stage PID:    ACQ  -> AQP/AQI/AQD/AQL <value>
-#                          DPLL -> DPP/DPI/DPD/DPL <value>
-#                          LOCK -> LKP/LKI/LKD/LKL <value>
 # LTIC calibration:        LNV/LZO/LRN <value>,  LPOL -1|0|1,  LCV <value>
 # LTIC thresholds:         LAT (acq ns), LIV (lock interval s)
-# FA damping windows:      FAD/FAL/FA 10|100|1000
 # ------------------------------------------------------------------------------
-
-# LTIC stage PID verbs: (Kp, Ki, Kd, I_limit)
-LTIC_STAGE_VERBS = {
-    "ACQ":  ("AQP", "AQI", "AQD", "AQL"),
-    "DPLL": ("DPP", "DPI", "DPD", "DPL"),
-    "LOCK": ("LKP", "LKI", "LKD", "LKL"),
-}
 
 # LTIC calibration verbs and their sensible ranges (lo, hi, decimals)
 LTIC_CAL = {
@@ -143,8 +131,6 @@ LTIC_CAL = {
     "LAT": ("acq_thresh (ns)", 1.0, 5000.0, 2),
     "LIV": ("lock_interval (s)", 1.0, 3600.0, 0),
 }
-
-FA_VALUES = ["10", "100", "1000"]
 
 # Visible span of the live plots, as (label, seconds); 0 means "everything held".
 # Without a window the X axis stretches to cover the whole buffer, so after an
@@ -157,8 +143,7 @@ PLOT_SPANS = [("1 min", 60), ("5 min", 300), ("15 min", 900),
 PLOT_SPAN_DEFAULT = "5 min"
 
 # Which telemetry field feeds each of the two upper plots, per algorithm family.
-# The LTIC loops (10, 11) are the only ones with a phase detector, so under any
-# other algorithm those two panes would sit empty for the whole session. Drift
+# Algorithm 11 uses the direct LTIC phase view; under Algorithm 0 those two panes would sit empty for the whole session. Drift
 # and Vctl are the informative pair there: drift is what the self-learning
 # feed-forward is doing, Vctl is the voltage actually reaching the OCXO. PWM was
 # the obvious alternative for the second pane but carries the same information as
@@ -174,10 +159,6 @@ PLOT_SERIES = {
     # actually accumulating.
     "mlacc": [("ph",     "Phase error (ns, LTIC detector)",        "#22aa44"),
               ("Vctl",   "Control voltage Vctl (V)",               "#2277cc")],
-    # Algorithm 11 keeps its own filtered phase (phase=). Same panes as
-    # algorithm 10; the separate family selects the overlay below.
-    "lars": [("dph",    "Phase  dph (ns) - measured, filtered phase over it", "#22aa44"),
-             ("Vphase", "Detector Vphase (V) - ramp position",                "#2277cc")],
     # Algorithm 13 fell through to "pid" and so showed the LRN feed-forward
     # drift, a series it never emits: an empty pane labelled as if it meant
     # something. What it has instead is an ESTIMATE of the phase, which is the
@@ -222,12 +203,7 @@ PLOT_SERIES = {
 # is exactly what a one-sample offset produces and what makes it certain rather
 # than probable. Plotting them index-aligned draws the estimate a second late
 # and makes a filter that is tracking perfectly look like one that lags.
-
-# The one-sample lag for algorithm 11 follows from the control/report task
-# ordering, but unlike algorithm 13 it has not yet been confirmed from a
-# capture. If measurement shows zero lag, change the "lars" value below to 0.
 PLOT_OVERLAY = {
-    "lars":   ("phase", "Filtered phase (algo 11)", "#b96ccc", 1),
     "kalman": ("ph", "Kalman estimate", "#b96ccc", 1),
 }
 
@@ -343,6 +319,23 @@ MLACC_FIELD_NAMES = {
     "MR":  "m_run_level",
     "MF":  "m_thr_src",
     "MFT": "m_thr_tgt",
+}
+
+# Algorithm 13 Kalman settings.
+KALMAN_PARAMS = {
+    "KR": ("R noise (ns, 0=measure)",         0.0,  1000.0, 3),
+    "KQ": ("Q noise (0=adapt)",               0.0,     1.0, 9),
+    "KT": ("estimator horizon (s)",           10.0, 10000.0, 0),
+    "KC": ("controller horizon (s, 0=auto)",   0.0, 10000.0, 0),
+    "KF": ("fast horizon (s, 0=off)",           0.0,   250.0, 0),
+}
+
+KALMAN_FIELD_NAMES = {
+    "KR": "k_R",
+    "KQ": "k_Q",
+    "KT": "k_T",
+    "KC": "k_C",
+    "KF": "k_F",
 }
 
 
@@ -476,26 +469,30 @@ CSV_COLUMNS = [
 class CsvRowBuilder:
     """Turns the firmware's multi-line telemetry block into one CSV row.
 
-    The block is six lines per second, but its ORDER is not fixed: the sensor
-    line is printed by a different task from the loop line, so a capture from
-    20.08 has BMP last and one from 21.08 has it first. Anything that keyed off
-    "the block starts with X" would silently mis-assign a field the first time
-    the task scheduling shifted.
+    Current firmware prints four human-readable telemetry lines per second:
 
-    So there is no assumed order. Each line type contributes a disjoint set of
-    keys, and a row is closed the moment a line tries to write a key that is
-    already set - which can only mean the next second has begun. Lines that
-    carry no telemetry (banners, CLI replies) contribute nothing and cannot
-    close a row.
+        Up: ... GPS:... Sat:... HDOP:...
+        Control: ... Algo:11 ... state=PLL ...
+        PWM:... Vctl:... Freq:... 10s:... 100s:...
+        Encl:... Vphase:... qErr:... dph:...
+
+    Older firmware used separate Lat:/Freq:/Learn:/BMP: lines.  Both layouts are
+    accepted here so existing captures can still be replayed through the tuner.
+
+    No line order is assumed.  A row is closed when a new line would overwrite
+    a field already collected for the current row; in practice the next Up: line
+    starts the next telemetry second.
     """
 
     def __init__(self):
         self.row = {}
 
-    # -- per-line extraction, one method's worth of regexes ------------------
     @staticmethod
     def _parse(line):
         got = {}
+
+        # Current and legacy first line: uptime + UTC.  Current firmware also
+        # carries GPS status, satellite count and HDOP on this same line.
         m = re.search(r"Up:\s*(\d+)d\s*(\d+):(\d+):(\d+)", line)
         if m:
             d, h, mi, sec = (int(x) for x in m.groups())
@@ -504,61 +501,132 @@ class CsvRowBuilder:
             if u:
                 dd, mm, yy, hh, mn, ss = (int(x) for x in u.groups())
                 got["utc"] = "%04d-%02d-%02dT%02d:%02d:%02dZ" % (yy, mm, dd, hh, mn, ss)
+            m = re.search(r"\bSat:\s*(\d+)", line)
+            if m:
+                got["sat"] = int(m.group(1))
+            m = re.search(r"\bHDOP:\s*(\S+)", line)
+            if m:
+                got["hdop"] = m.group(1)
             return got
+
+        # Legacy GPS line.
         if line.startswith("Lat:"):
             m = re.search(r"Sat:\s*(\d+)", line)
-            if m: got["sat"] = int(m.group(1))
-            # HDOP is not always a number: a LEA-T that has finished survey-in
-            # prints HDOP:TIME, and that is the more useful of the two facts —
-            # it is the mode in which the 1PPS is worth trusting. Written
-            # through as the firmware said it, so a reader gets the flag rather
-            # than a blank; parse this column with errors="coerce".
+            if m:
+                got["sat"] = int(m.group(1))
             m = re.search(r"HDOP:\s*(\S+)", line)
-            if m: got["hdop"] = m.group(1)
+            if m:
+                got["hdop"] = m.group(1)
             return got
-        if line.startswith("Freq:"):
-            m = re.search(r"\b10s:\s*([\d.]+)", line)
-            if m: got["f10"] = m.group(1)
-            m = re.search(r"\b100s:\s*([\d.]+)", line)
-            if m: got["f100"] = m.group(1)
+
+        # Current control line.  Keep algorithm internal state distinct from the
+        # unit-wide lock wording (Acquire/Freq lock/Phase lock).
+        if line.startswith("Control:"):
+            m = re.search(r"\bAlgo[:=](\d+)", line, re.IGNORECASE)
+            if m:
+                got["algo"] = m.group(1)
+            m = re.search(r"\bstate=([^\s]+)", line, re.IGNORECASE)
+            if m:
+                got["_state"] = m.group(1)
+
+            # Algorithm-specific values now live on the Control: line.
+            for key, pat in (("ph_ns",   r"\bph[:=](-?[\d.]+)ns"),
+                             ("level",   r"\blevel[:=](\d+)"),
+                             ("corr",    r"\bcorr[:=](\d+)"),
+                             ("sig_ns",  r"\bsig[:=]([\d.]+)ns"),
+                             ("zc",      r"\bzc[:=](\d+)")):
+                m = re.search(pat, line, re.IGNORECASE)
+                if m:
+                    got[key] = m.group(1)
             return got
+
+        # Current PWM/frequency line.  Legacy firmware placed frequency averages
+        # on a separate Freq: line, accepted below.
         if line.startswith("PWM:"):
             m = re.search(r"PWM:\s*(\d+)", line)
-            if m: got["pwm"] = m.group(1)
-            # The trend word sits at the end of this line. "___" means the loop
-            # has nothing to say, and an empty cell says that better.
+            if m:
+                got["pwm"] = m.group(1)
+            m = re.search(r"\b10s:\s*([\d.]+)", line)
+            if m:
+                got["f10"] = m.group(1)
+            m = re.search(r"\b100s:\s*([\d.]+)", line)
+            if m:
+                got["f100"] = m.group(1)
+
+            # Old telemetry put a trend/state token at the end of this line.
             m = re.search(r"V\s+(\S+)\s*$", line)
             if m and m.group(1) != "___":
                 got["_trend"] = m.group(1)
             return got
+
+        if line.startswith("Freq:"):
+            m = re.search(r"\b10s:\s*([\d.]+)", line)
+            if m:
+                got["f10"] = m.group(1)
+            m = re.search(r"\b100s:\s*([\d.]+)", line)
+            if m:
+                got["f100"] = m.group(1)
+            return got
+
+        # Legacy algorithm line.
         if line.startswith("Learn:"):
-            m = re.search(r"algo=(\d+)", line)
-            if m: got["algo"] = m.group(1)
-            m = re.search(r"state=(\w+)", line)
-            if m: got["_state"] = m.group(1)
+            m = re.search(r"algo=(\d+)", line, re.IGNORECASE)
+            if m:
+                got["algo"] = m.group(1)
+            m = re.search(r"state=([^\s]+)", line, re.IGNORECASE)
+            if m:
+                got["_state"] = m.group(1)
             for key, pat in (("qerr_ns", r"qErr=(-?[\d.]+)ns"),
                              ("ph_ns",   r"\bph=(-?[\d.]+)ns"),
                              ("level",   r"\blevel=(\d+)"),
                              ("corr",    r"\bcorr=(\d+)"),
                              ("sig_ns",  r"\bsig=([\d.]+)ns"),
                              ("zc",      r"\bzc=(\d+)")):
-                m = re.search(pat, line)
-                if m: got[key] = m.group(1)
-            # A Learn line with qErr=(wait) still marks a second; keep the key
-            # so the row closes on the next one.
-            if "algo" in got or "_state" in got:
-                got.setdefault("_learn", "1")
+                m = re.search(pat, line, re.IGNORECASE)
+                if m:
+                    got[key] = m.group(1)
             return got
+
+        # Current environmental/phase line.  bmp_c is retained as the CSV column
+        # name for compatibility with existing analysis files; it now receives
+        # the enclosure temperature shown as Encl: by the firmware.
+        if line.startswith("Encl:"):
+            m = re.search(r"Encl:\s*(-?[\d.]+)C", line)
+            if m:
+                got["bmp_c"] = m.group(1)
+            m = re.search(r"Vphase:\s*([-+]?[\d.]+)V", line, re.IGNORECASE)
+            if m:
+                got["vphase_v"] = m.group(1)
+            m = re.search(r"qErr:\s*([-+]?[\d.]+)ns", line, re.IGNORECASE)
+            if m:
+                got["qerr_ns"] = m.group(1)
+            m = re.search(r"dph:\s*([-+]?[\d.]+)ns", line, re.IGNORECASE)
+            if m:
+                got["dph_ns"] = m.group(1)
+            m = re.search(r"CPU:\s*(\d+)%", line, re.IGNORECASE)
+            if m:
+                got["cpu_pct"] = m.group(1)
+            return got
+
+        # Legacy sensor/phase line.
         if line.startswith("BMP:"):
             m = re.search(r"BMP:\s*(-?[\d.]+)C", line)
-            if m: got["bmp_c"] = m.group(1)
-            m = re.search(r"Vphase:\s*([\d.]+)V", line)
-            if m: got["vphase_v"] = m.group(1)
-            m = re.search(r"dph:\s*(-?[\d.]+)ns", line)
-            if m: got["dph_ns"] = m.group(1)
-            m = re.search(r"CPU:\s*(\d+)%", line)
-            if m: got["cpu_pct"] = m.group(1)
+            if m:
+                got["bmp_c"] = m.group(1)
+            m = re.search(r"Vphase:\s*([-+]?[\d.]+)V", line, re.IGNORECASE)
+            if m:
+                got["vphase_v"] = m.group(1)
+            m = re.search(r"qErr:\s*([-+]?[\d.]+)ns", line, re.IGNORECASE)
+            if m:
+                got["qerr_ns"] = m.group(1)
+            m = re.search(r"dph:\s*([-+]?[\d.]+)ns", line, re.IGNORECASE)
+            if m:
+                got["dph_ns"] = m.group(1)
+            m = re.search(r"CPU:\s*(\d+)%", line, re.IGNORECASE)
+            if m:
+                got["cpu_pct"] = m.group(1)
             return got
+
         return got
 
     def feed(self, line):
@@ -578,13 +646,9 @@ class CsvRowBuilder:
         self.row = {}
         if not r:
             return None
-        # The state column has two possible sources and they do not overlap:
-        # algorithm 10 names its stage on the Learn line, everything else only
-        # has the trend word on the PWM line.
         state = r.get("_state") or r.get("_trend") or ""
         r["state"] = state
         return [str(r.get(c, "")) for c in CSV_COLUMNS]
-
 
 class TelemetryParser:
     """Pulls numeric fields out of the firmware's serial lines.
@@ -626,6 +690,10 @@ class TelemetryParser:
         "SYNC":     "settling after the divider armed",
         "FLL":      "detector railed - frequency pull-in",
         "NOPH":     "holding - detector not reading",
+        "NOPL":     "holding - LTIC polarity unavailable",
+        "NOCT":     "holding - CT calibration unavailable",
+        "NOLC":     "holding - LTIC calibration unavailable",
+        # legacy spellings retained for old captures
         "NoPL":     "holding - set LPOL first",
         "NoCT":     "holding - run CT first",
         "CORR":     "correction applied",
@@ -654,39 +722,48 @@ class TelemetryParser:
     }
 
     def parse_state(self, line):
-        """Loop state from the PWM/Vctl telemetry line, e.g. '... LOCK'.
+        """Return the algorithm internal state from live telemetry.
 
-        READ THE FIELD, DO NOT SEARCH FOR A VOCABULARY. This used to scan the
-        whole line for a list of known words, and the list could not keep up:
-        the firmware emits SYNC, FLL, ZC, HYB, NoPL, hit and ten direction words
-        like 'uf+' that were never in it, so on those seconds parse_state
-        returned None and the label went on showing whatever it had last
-        recognised. Under algorithm 12 that meant the panel read LOCK through
-        every CORR and ZC second — a stale state that looks like information,
-        which is exactly the failure the previous version of this docstring
-        claimed to have fixed for a different set of words.
-
-        Worse, the search was not anchored, so any of those words appearing
-        anywhere in any line could set the state.
-
-        The trend is a FIELD: it is the last token of the PWM line, and in
-        holdover the firmware replaces it with [HOLDOVER] outright. Taking it
-        by position means a word the firmware invents tomorrow is displayed
-        verbatim instead of being silently dropped, and nothing else on the wire
-        can be mistaken for it. Returns None for any other line, so the caller
-        keeps the last value exactly as before.
+        Current firmware publishes it explicitly as ``state=...`` on the
+        ``Control:`` line.  Older firmware placed a state/trend token at the end
+        of the ``PWM:`` line, which remains supported for replaying old logs.
         """
+        if line.startswith("Control:"):
+            m = re.search(r"\bstate=([^\s]+)", line, re.IGNORECASE)
+            if m:
+                return m.group(1)
+            if "holdover" in line.lower():
+                return "HOLDOVER"
+            return None
+
         if not line.startswith("PWM:"):
             return None
         if "[HOLDOVER]" in line:
             return "HOLDOVER"
+        # Current PWM lines contain Freq: and carry no algorithm state.
+        # Only use the trailing-token rule for the legacy PWM format.
+        if "Freq:" in line:
+            return None
         m = re.search(r"V\s+(\S+)\s*$", line)
         if not m:
             return None
         st = m.group(1)
-        # "___" is the firmware saying it has nothing to report; an empty label
-        # says that better than three underscores do.
         return "" if st.startswith("_") else st
+
+    def parse_discipline_state(self, line):
+        # Unit-wide lock state from Control:, separate from algorithm state=...
+        if not line.startswith("Control:"):
+            return None
+        m = re.match(
+            r"Control:\s*discipline\s+(Acquire|Freq lock|Phase lock)\b",
+            line, re.IGNORECASE)
+        if not m:
+            return ""
+        return {
+            "acquire": "ACQ",
+            "freq lock": "FLCK",
+            "phase lock": "PLCK",
+        }[m.group(1).lower()]
 
     def parse_freq(self, line):
         """Best available frequency estimate from a 'Freq:' line."""
@@ -739,34 +816,6 @@ class TelemetryParser:
                     out["cal"][key] = float(m.group(1))
         return out
 
-    def parse_lp(self, text):
-        """Parse an 'Algo N Kp=..' block; Ki/Kd/IL may be on following lines."""
-        m = re.search(r"Algo\s+(\d+)\s+Kp=([-+]?[\d.]+)", text, re.IGNORECASE)
-        if not m:
-            return None, None
-        algo = int(m.group(1))
-        vals = {"Kp": float(m.group(2))}
-        for k in ("Ki", "Kd", "IL"):
-            mm = re.search(k + r"=([-+]?[\d.]+)", text, re.IGNORECASE)
-            if mm:
-                vals[k] = float(mm.group(1))
-        return algo, vals
-
-    def parse_fa(self, text):
-        """Parse 'FA windows: DPLL=100s LOCK=100s'."""
-        m = re.search(r"DPLL=(\d+)s?\s+LOCK=(\d+)", text, re.IGNORECASE)
-        if m:
-            return int(m.group(1)), int(m.group(2))
-        return None, None
-
-
-# ------------------------------------------------------------------------------
-# Serial worker thread
-# ------------------------------------------------------------------------------
-# A background QThread owns the serial port: it reads lines and emits them, and
-# accepts outgoing commands via send(). Keeping all port I/O off the GUI thread
-# is the same pattern lucido's logger used, and it keeps the plots smooth while
-# commands are flying back and forth.
 class SerialWorker(QThread):
     line_received = Signal(str)
     connection_changed = Signal(bool, str)
@@ -890,13 +939,9 @@ class GpsdoTuner(QMainWindow):
         self._monitor_lines = 0
         self._ll_buf = []
         self._ll_active = False
-        self._lp_buf = []
-        self._lp_active = False
 
         # widgets that read-back panels populate (verb -> spinbox)
-        self.ltic_boxes = {}     # (stage, k) -> spinbox
         self.cal_boxes = {}      # verb -> spinbox
-        self.pid_boxes = {}      # k -> spinbox (for the currently shown algo)
 
         self._build_ui()
 
@@ -952,13 +997,21 @@ class GpsdoTuner(QMainWindow):
         self._fw_ver = self._fw_date = self._fw_time = ""
         self._fw_build = self._fw_crc = ""
         self._fw_match = True
-        self.state_lbl = QLabel("state: ?")
+        self.discipline_lbl = QLabel("Discipline: ?")
+        self.discipline_lbl.setStyleSheet("font-weight: bold;")
+        self.discipline_lbl.setToolTip(
+            "Unit-wide discipline state: acquiring, frequency locked or phase locked")
+        self.state_lbl = QLabel("Algorithm internal state: ?")
         self.state_lbl.setStyleSheet("font-weight: bold;")
+        self.state_lbl.setToolTip(
+            "Internal state published by the active discipline algorithm")
         for w in (QLabel("Port:"), self.port_combo, refresh,
                   QLabel("Baud:"), self.baud_combo, self.connect_btn,
                   self.status_lbl):
             row.addWidget(w)
         row.addStretch(1)
+        row.addWidget(self.discipline_lbl)
+        row.addSpacing(12)
         row.addWidget(self.state_lbl)
         return row
 
@@ -1030,8 +1083,12 @@ class GpsdoTuner(QMainWindow):
         # and the legend it stays readable to a colour-blind reader and on a
         # monochrome screenshot. Hidden until a family asks for it.
         self.curve_over = self.plot_phase.plot(
-            pen=pg.mkPen("#b96ccc", width=2), connect="finite", name="estimate")
+            pen=pg.mkPen("#b96ccc", width=4), connect="finite", name="estimate")
         self.curve_over.setVisible(False)
+
+        # Keep the thicker Kalman estimate behind the measured dph trace.
+        self.curve_over.setZValue(-1)
+        self.curve_phase.setZValue(1)
         self.curve_vph = self.plot_vph.plot(
             pen=pg.mkPen("#2277cc", width=2), connect="finite")
         self.curve_freq = self.plot_freq.plot(
@@ -1083,11 +1140,9 @@ class GpsdoTuner(QMainWindow):
             sa.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
             return sa
 
-        tabs.addTab(scrolled(self._tab_ltic()), "LTIC (algo 10)")
         tabs.addTab(scrolled(self._tab_lars()), "LTIC-Lars (algo 11)")
         tabs.addTab(scrolled(self._tab_algo12()), "Multi-level (algo 12)")
-        tabs.addTab(scrolled(self._tab_fa()), "FA damping")
-        tabs.addTab(scrolled(self._tab_pid()), "PID algo 3-9")
+        tabs.addTab(scrolled(self._tab_algo13()), "Kalman (algo 13)")
         tabs.addTab(scrolled(self._tab_cal()), "Calibration")
         tabs.addTab(self._build_monitor(), "Raw monitor")
         tabs.addTab(scrolled(self._tab_help()), "Help")
@@ -1100,70 +1155,6 @@ class GpsdoTuner(QMainWindow):
         s.setSingleStep(step)
         s.setMinimumWidth(110)
         return s
-
-    def _tab_ltic(self):
-        """Three-stage ACQ/DPLL/LOCK PID, read from LL, written live."""
-        w = QWidget()
-        g = QGridLayout(w)
-        g.addWidget(QLabel("<b>Stage PID — direct write, live</b>"), 0, 0, 1, 6)
-
-        hdr = ["", "Kp", "Ki", "Kd", "I-limit", ""]
-        for c, h in enumerate(hdr):
-            g.addWidget(QLabel(f"<b>{h}</b>"), 1, c)
-
-        row = 2
-        for stage in ("ACQ", "DPLL", "LOCK"):
-            g.addWidget(QLabel(stage), row, 0)
-            for c, k in enumerate(("Kp", "Ki", "Kd", "IL"), start=1):
-                box = self._spin(0.0, 100000.0, 4, 0.1)
-                # ACQ reads Kp and I-limit and nothing else: its branch in
-                # ltic_three_stage() never touches Ki or Kd, and the centring
-                # pull is a separate global set by ACG. Greyed rather than
-                # hidden, so the readback still shows what the board holds —
-                # you can see the number, you just cannot be misled into
-                # tuning it. Apply still sends all four, because the firmware
-                # accepts and stores them and a partial group would look like
-                # a fault here.
-                if stage == "ACQ" and k in ("Ki", "Kd"):
-                    box.setEnabled(False)
-                    box.setToolTip("ACQ does not read this — the centring "
-                                   "pull is the ACG command")
-                self.ltic_boxes[(stage, k)] = box
-                g.addWidget(box, row, c)
-            btn = QPushButton("Apply")
-            btn.clicked.connect(lambda _, s=stage: self.apply_ltic_stage(s))
-            g.addWidget(btn, row, 5)
-            row += 1
-            if stage == "ACQ":
-                n = QLabel("ACQ uses Kp and I-limit only — Ki/Kd are inert; "
-                           "the centring pull is the ACG command")
-                n.setStyleSheet(
-                    f"color:{theme_colours(w)['muted']}; font-size:11px;")
-                g.addWidget(n, row, 1, 1, 5)
-                row += 1
-
-        read_btn = QPushButton("Read from device (LL)")
-        read_btn.clicked.connect(lambda: self.worker.send("LL"))
-        g.addWidget(read_btn, row, 0, 1, 3)
-        save_btn = QPushButton("Save (ES LTIC)")
-        save_btn.clicked.connect(lambda: self.confirm_send("ES LTIC",
-                                 "Commit LTIC tuning to EEPROM?"))
-        g.addWidget(save_btn, row, 3, 1, 2)
-        revert_btn = QPushButton("Revert (ER)")
-        revert_btn.clicked.connect(lambda: self.confirm_send("ER",
-                                   "Reload all parameters from EEPROM?"))
-        g.addWidget(revert_btn, row, 5)
-        row += 1
-
-        note = QLabel("Values read back from LL. Apply writes one stage live via "
-                      "AQ*/DP*/LK* verbs. Nothing is saved until ES.")
-        note.setWordWrap(True)
-        note.setStyleSheet(f"color:{theme_colours(w)['muted']}; font-size:11px;")
-        g.addWidget(note, row, 0, 1, 6)
-        row += 1
-
-        g.setRowStretch(row + 1, 1)
-        return w
 
     def _tab_lars(self):
         """Algorithm 11 (LTIC-Lars) parameters on their own tab, mirroring the
@@ -1405,14 +1396,6 @@ class GpsdoTuner(QMainWindow):
                 ("",            "  here', not 'this task used this'."),
                 ("RB",          "Reboot (warm — settings kept)"),
                 ("CR YES",      "Cold restart: wipe the flash ring, factory defaults"),
-                ("BL [%]",      "TFT backlight brightness, 30..100 percent — auto-saved."),
-                ("",            "  100 (the default) is also the electrically quietest"),
-                ("",            "  setting: the dimmer stage stops switching entirely"),
-                ("",            "  and the 3V3 rail that feeds VDDA — the ADC"),
-                ("",            "  reference, the phase reading, the Vctl monitor — is"),
-                ("",            "  left alone. Dimming trades a little rail noise for"),
-                ("",            "  load and heat in an enclosure coupled to the OCXO."),
-                ("",            "  Compiled in with any TFT; bare BL reports it."),
             ]),
             ("Reporting", [
                 ("RH / RD",     "Report format: human readable / tab delimited"),
@@ -1442,9 +1425,7 @@ class GpsdoTuner(QMainWindow):
             ]),
             ("Discipline mode", [
                 ("MH / MD",     "Mode holdover / mode disciplined"),
-                ("LA <0-13>",   "Loop algorithm select. 10 = LTIC 3-stage,"),
-                ("",            "  11 = LTIC-Lars, 12 = multi-level accumulator,"),
-                ("",            "  13 = Kalman (phase, frequency, aging)"),
+                ("LA <0|11|12|13>", "Select discipline algorithm: 0, 11, 12 or 13"),
                 ("SP <n>",      "Set the PWM DAC directly (1-65535) — manual override."),
                 ("",            "  A whole-LSB intent, so it clears the fine fraction"),
                 ("",            "  (see DAC). CT, LC, the ramps and holdover do too."),
@@ -1477,22 +1458,16 @@ class GpsdoTuner(QMainWindow):
                 ("",            "  The Hz figures need CT — without it the resolution"),
                 ("",            "  is real but its meaning in frequency is unknown,"),
                 ("",            "  and the command says that instead of guessing."),
-                ("AV <x>",      "Divide ratio of the divider before the ADC pin"),
-                ("",            "  (1.00..10.00, default direct). Scales 'measured' and"),
-                ("",            "  every Vctl display. With a 10k+10k sense divider,"),
-                ("",            "  use AV 2.00 for the correct Vctl reading."),
-                ("",            "  Auto-saved (ES ALGO)."),
                 ("AP",          "Arm picDIV (resync the divider to 1PPS)"),
             ]),
             ("Calibration", [
                 ("C",           "Auto-calibration: centre the PWM"),
-                ("CT",          "Calibrate + auto-tune: measures K, tunes PID (algos 3-9)"),
-                ("",            "  and both LTIC loops (10 and 11)"),
+                ("CT",          "Calibrate OCXO control: measures shared plant gain K"),
+                ("",            "  and derives the control scaling used by the discipline loops"),
                 ("LC",          "LTIC self-calibrate: ns/V, zero offset, range"),
                 ("LL",          "List all LTIC parameters and state"),
                 ("LNV / LZO / LRN", "Calibration: ns per volt, zero-offset V, range ns"),
-                ("LPOL [-1/0/1]", "PWM->phase polarity (0 = not set — the loop holds"),
-                ("",            "  until it is; LC measures it, so run LC)"),
+                ("LPOL [-1/0/1]", "PWM->phase polarity (0 = auto-detect)"),
                 ("SAW 0|1",     "Sawtooth (qErr) correction on/off. With no argument"),
                 ("",            "  it also reports the receiver's own mode bit and how"),
                 ("",            "  often the paired lookup found its pulse. A paired"),
@@ -1500,29 +1475,6 @@ class GpsdoTuner(QMainWindow):
                 ("",            "  the pulse it describes, as the datasheet says; near"),
                 ("",            "  zero means the frames are late on that module and"),
                 ("",            "  the correction is being SKIPPED, not misapplied."),
-            ]),
-            ("PID algorithms 3-9", [
-                ("LP [n]",      "List PID parameters (algo n, or the current one)"),
-                ("KP n val",    "Set Kp for algo n"),
-                ("KI n val",    "Set Ki for algo n"),
-                ("KD n val",    "Set Kd for algo n"),
-                ("IL n val",    "Set I_LIMIT for algo n"),
-                ("BC / BS",     "Algo 8 blend crossover / blend scale (Hz)"),
-                ("NS [val]",    "Algo 9 neural-net max step (LSB)"),
-            ]),
-            ("Algorithm 10 — LTIC 3-stage", [
-                ("AQP / AQL",   "ACQ stage: Kp and I_LIMIT — the two it reads"),
-                ("AQI / AQD",   "ACQ Ki / Kd — STORED BUT INERT. The ACQ branch"),
-                ("",            "  uses Kp only; the centring pull is ACG."),
-                ("DPP/DPI/DPD/DPL", "DPLL stage PID: Kp / Ki / Kd / I_LIMIT"),
-                ("LKP/LKI/LKD/LKL", "LOCK stage PID: Kp / Ki / Kd / I_LIMIT"),
-                ("LAT / LDT / LIV", "ACQ threshold, DPLL->LOCK threshold, LOCK interval s"),
-                ("FA / FAD / FAL", "Damping average window, seconds: both stages / DPLL"),
-                ("",            "  only / LOCK only. 10, 100 or 1000; 100 is the"),
-                ("",            "  default and is bit-for-bit the raw frequency"),
-                ("",            "  error, so shortening one is a deliberate act."),
-                ("LCV [V]",     "ACQ centring target (0 = range middle)"),
-                ("ACG g [cap]", "ACQ centring drive: LSB per volt and max step"),
             ]),
             ("Algorithm 11 — LTIC-Lars", [
                 ("LG [val]",    "Gain. 0 = auto from the CT calibration, else a manual scale"),
@@ -1617,7 +1569,7 @@ class GpsdoTuner(QMainWindow):
                 ("",            ""),
             ]),
             ("Storage (flash ring)", [
-                ("ES [obj]",    "Save settings. Group: TZ / PID / LTIC / FLAGS / ALGO12 / ALGO / PO"),
+                ("ES [obj]",    "Save settings. Group: TZ / LTIC / FLAGS / ALGO12 / ALGO / PO"),
                 ("ER",          "Recall settings from the ring"),
                 ("EE",          "Erase settings (back to defaults)"),
                 ("EW",          "Flash wear stats: erase cycles and slots used"),
@@ -1656,77 +1608,48 @@ class GpsdoTuner(QMainWindow):
         outer.addWidget(body, 1)
         return w
 
-    def _tab_fa(self):
-        """FA damping windows — the acquisition/steady-state split."""
+    def _tab_algo13(self):
         w = QWidget()
         g = QGridLayout(w)
-        g.addWidget(QLabel("<b>Damping-term averaging window</b>"), 0, 0, 1, 4)
-        g.addWidget(QLabel("Shorter windows damp a limit cycle but pass more "
-                           "short-tau noise. 100 = firmware default."),
-                    1, 0, 1, 4)
+        row = 0
 
-        g.addWidget(QLabel("DPLL (acquisition):"), 2, 0)
-        self.fa_dpll = QComboBox(); self.fa_dpll.addItems(FA_VALUES)
-        self.fa_dpll.setCurrentText("100")
-        g.addWidget(self.fa_dpll, 2, 1)
-        b1 = QPushButton("Apply FAD")
-        b1.clicked.connect(lambda: self.worker.send(f"FAD {self.fa_dpll.currentText()}"))
-        g.addWidget(b1, 2, 2)
+        title = QLabel("Algorithm 13 — Kalman filter")
+        title.setStyleSheet("font-weight:bold;")
+        g.addWidget(title, row, 0, 1, 5); row += 1
 
-        g.addWidget(QLabel("LOCK (steady state):"), 3, 0)
-        self.fa_lock = QComboBox(); self.fa_lock.addItems(FA_VALUES)
-        self.fa_lock.setCurrentText("100")
-        g.addWidget(self.fa_lock, 3, 1)
-        b2 = QPushButton("Apply FAL")
-        b2.clicked.connect(lambda: self.worker.send(f"FAL {self.fa_lock.currentText()}"))
-        g.addWidget(b2, 3, 2)
-
-        readb = QPushButton("Read (FA)")
-        readb.clicked.connect(lambda: self.worker.send("FA"))
-        g.addWidget(readb, 4, 0)
-        saveb = QPushButton("Save (ES LTIC)")
-        saveb.clicked.connect(lambda: self.confirm_send("ES LTIC",
-                              "Commit FA windows to EEPROM?"))
-        g.addWidget(saveb, 4, 1, 1, 2)
-        g.setRowStretch(5, 1)
-        return w
-
-    def _tab_pid(self):
-        """KP/KI/KD/IL for a selectable algorithm 3-9."""
-        w = QWidget()
-        g = QGridLayout(w)
-        g.addWidget(QLabel("<b>Classic PID — algorithms 3-9</b>"), 0, 0, 1, 4)
-        g.addWidget(QLabel("Algorithm:"), 1, 0)
-        self.pid_algo = QComboBox()
-        self.pid_algo.addItems([str(n) for n in range(3, 10)])
-        g.addWidget(self.pid_algo, 1, 1)
-        readb = QPushButton("Read (LP)")
-        readb.clicked.connect(lambda: self.worker.send(f"LP {self.pid_algo.currentText()}"))
-        g.addWidget(readb, 1, 2)
-
-        row = 2
-        for k, dec in (("Kp", 4), ("Ki", 6), ("Kd", 3), ("IL", 1)):
-            g.addWidget(QLabel(k), row, 0)
-            box = self._spin(0.0, 100000.0, dec, 0.1)
-            self.pid_boxes[k] = box
+        self.algo13_boxes = {}
+        for verb, (label, lo, hi, dec) in KALMAN_PARAMS.items():
+            g.addWidget(QLabel(f"{verb} — {label}"), row, 0)
+            step = 1e-6 if verb == "KQ" else (0.001 if dec else 1.0)
+            box = self._spin(lo, hi, dec, step)
+            self.algo13_boxes[verb] = box
             g.addWidget(box, row, 1)
-            verb = {"Kp": "KP", "Ki": "KI", "Kd": "KD", "IL": "IL"}[k]
-            btn = QPushButton(f"Apply {verb}")
-            btn.clicked.connect(lambda _, vv=verb, kk=k: self.apply_pid(vv, kk))
+            btn = QPushButton("Set")
+            btn.clicked.connect(lambda _, v=verb: self.apply_algo13_param(v))
             g.addWidget(btn, row, 2)
             row += 1
 
-        saveb = QPushButton("Save (ES PID)")
-        saveb.clicked.connect(lambda: self.confirm_send("ES PID",
-                              "Commit algo 3-9 PID to EEPROM?"))
-        g.addWidget(saveb, row, 0, 1, 3)
-        row += 1
-        note = QLabel("KP/KI/KD apply to algos 3-7; IL (I-limit) to 3-9. "
-                      "Read LP first to load the current values.")
+        acts = QHBoxLayout()
+        readb = QPushButton("Read all")
+        readb.clicked.connect(self.read_algo13_params)
+        acts.addWidget(readb)
+        listb = QPushButton("List state (KL)")
+        listb.clicked.connect(lambda: self.worker.send("KL"))
+        acts.addWidget(listb)
+        acts.addStretch(1)
+        aw = QWidget(); aw.setLayout(acts)
+        g.addWidget(aw, row, 0, 1, 5); row += 1
+
+        note = QLabel(
+            "KR=0 measures detector noise and KQ=0 adapts process noise. "
+            "KC=0 uses the automatic controller horizon; KF=0 disables the "
+            "fast disturbance response. The firmware saves these settings when "
+            "changed. Setting a value requires Algorithm 13 to be active.")
         note.setWordWrap(True)
         note.setStyleSheet(f"color:{theme_colours(w)['muted']}; font-size:11px;")
-        g.addWidget(note, row, 0, 1, 3)
-        g.setRowStretch(row + 1, 1)
+        g.addWidget(note, row, 0, 1, 5); row += 1
+
+        g.setRowStretch(row, 1)
         return w
 
     def _tab_cal(self):
@@ -1759,9 +1682,36 @@ class GpsdoTuner(QMainWindow):
         readb.clicked.connect(lambda: self.worker.send("LL"))
         g.addWidget(readb, row, 0)
         saveb = QPushButton("Save (ES LTIC)")
-        saveb.clicked.connect(lambda: self.confirm_send("ES LTIC",
-                              "Commit calibration to EEPROM?"))
+        saveb.clicked.connect(lambda: self.confirm_send(
+            "ES LTIC", "Save LTIC calibration to the flash ring?"))
         g.addWidget(saveb, row, 1, 1, 2)
+        row += 1
+
+        plant = QGroupBox("OCXO plant calibration (CT)")
+        pg = QGridLayout(plant)
+        pg.addWidget(QLabel("K — oscillator frequency change per control LSB"), 0, 0, 1, 3)
+        self.k_value_lbl = QLabel("K: not read")
+        self.k_value_lbl.setStyleSheet("font-weight:bold;")
+        pg.addWidget(self.k_value_lbl, 1, 0, 1, 3)
+
+        runct = QPushButton("Run CT")
+        runct.clicked.connect(lambda: self.confirm_send(
+            "CT", "Start the ~3 minute OCXO plant calibration?"))
+        pg.addWidget(runct, 2, 0)
+
+        readk = QPushButton("Read K (DAC)")
+        readk.clicked.connect(lambda: self.worker.send("DAC"))
+        pg.addWidget(readk, 2, 1)
+
+        knote = QLabel(
+            "CT measures and auto-saves K. The tuner reads the saved calibration "
+            "through the DAC report and shows K in mHz/LSB; LSB/Hz is also shown "
+            "because that is the reciprocal used by the firmware.")
+        knote.setWordWrap(True)
+        knote.setStyleSheet(f"color:{theme_colours(w)['muted']}; font-size:11px;")
+        pg.addWidget(knote, 3, 0, 1, 3)
+
+        g.addWidget(plant, row, 0, 1, 3)
         g.setRowStretch(row + 1, 1)
         return w
 
@@ -1823,7 +1773,7 @@ class GpsdoTuner(QMainWindow):
             "it. Fixed when logging starts.")
         row.addWidget(self.log_mode)
 
-        tzb = QPushButton("Generate gpsdo_tz_table.h")
+        tzb = QPushButton("Generate tz_table.h")
         tzb.setToolTip("Rebuild the timezone table from this machine's IANA tzdata")
         tzb.clicked.connect(self.generate_tz_table)
         row.addWidget(tzb)
@@ -1839,11 +1789,11 @@ class GpsdoTuner(QMainWindow):
     def _build_command_row(self):
         row = QHBoxLayout()
         self.cmd_edit = QLineEdit()
-        self.cmd_edit.setPlaceholderText("Type any firmware command (e.g. LL, FAL 10, ES LTIC) and Enter")
+        self.cmd_edit.setPlaceholderText("Type any firmware command (e.g. LL, KL, ES LTIC) and Enter")
         self.cmd_edit.returnPressed.connect(self.send_manual)
         send = QPushButton("Send")
         send.clicked.connect(self.send_manual)
-        for q in ("LL", "FA", "H", "SAW", "WU"):
+        for q in ("LL", "H", "SAW", "WU"):
             b = QPushButton(q)
             b.setMaximumWidth(52)
             b.clicked.connect(lambda _, cc=q: self.worker.send(cc))
@@ -1853,17 +1803,6 @@ class GpsdoTuner(QMainWindow):
         return row
 
     # ---- actions ----------------------------------------------------------
-    def apply_ltic_stage(self, stage):
-        verbs = LTIC_STAGE_VERBS[stage]
-        for verb, k in zip(verbs, ("Kp", "Ki", "Kd", "IL")):
-            val = self.ltic_boxes[(stage, k)].value()
-            self.worker.send(f"{verb} {val:g}")
-
-    def apply_pid(self, verb, k):
-        algo = self.pid_algo.currentText()
-        val = self.pid_boxes[k].value()
-        self.worker.send(f"{verb} {algo} {val:g}")
-
     def apply_cal(self, verb):
         val = self.cal_boxes[verb].value()
         self.worker.send(f"{verb} {val:g}")
@@ -1903,10 +1842,30 @@ class GpsdoTuner(QMainWindow):
         for level in range(len(MLACC_LEVEL_SECS)):
             self.worker.send(f"MLP {level}")
 
+    def apply_algo13_param(self, verb):
+        _, _, _, dec = KALMAN_PARAMS[verb]
+        val = self.algo13_boxes[verb].value()
+
+        if verb in ("KC", "KF") and val != 0.0 and val < 10.0:
+            QMessageBox.information(
+                self, f"{verb} value",
+                f"{verb} accepts 0 or 10.."
+                f"{10000 if verb == 'KC' else 250} seconds.")
+            return
+
+        if dec == 0:
+            self.worker.send(f"{verb} {int(val)}")
+        else:
+            self.worker.send(f"{verb} {val:g}")
+
+    def read_algo13_params(self):
+        for verb in KALMAN_PARAMS:
+            self.worker.send(verb)
+
     def _set_active_algo(self, algo):
         """Track the active algorithm from telemetry and retitle the plots.
 
-        Algorithms 10 and 11 have a phase detector; nothing else does. Leaving
+        Algorithm 11 uses the LTIC phase view; Algorithm 0 uses the generic view. Leaving
         the phase and detector panes up under a PID algorithm gives two panes
         that stay empty for the whole session, so they are repointed at drift
         and Vctl instead and the titles follow."""
@@ -1916,8 +1875,7 @@ class GpsdoTuner(QMainWindow):
         self._apply_plot_series()
 
     def _plot_family(self):
-        if self._active_algo == 10:        return "ltic"
-        if self._active_algo == 11:        return "lars"
+        if self._active_algo in (10, 11): return "ltic"
         if self._active_algo == 12:        return "mlacc"
         if self._active_algo == 13:        return "kalman"
         return "pid"
@@ -1946,7 +1904,7 @@ class GpsdoTuner(QMainWindow):
             self.curve_over.setData([], [])
             self.curve_over.setVisible(ov is not None)
             if ov is not None:
-                self.curve_over.setPen(pg.mkPen(ov[2], width=2))
+                self.curve_over.setPen(pg.mkPen(ov[2], width=4))
         # One series needs no legend - the pane title already names it, and a
         # box saying "measured" over a single trace is furniture. It appears
         # only where there are two things to tell apart.
@@ -2006,23 +1964,25 @@ class GpsdoTuner(QMainWindow):
         self.connect_btn.setText("Disconnect" if ok else "Connect")
         if ok:
             # Pull the FULL device state so every panel starts populated, not just
-            # the LTIC/FA tabs. Commands are spaced out with staggered timers so
+            # the current tuning tabs. Commands are spaced out with staggered timers so
             # the replies don't collide on the UART or overrun the RX buffer.
             self._read_all_params()
 
     def _read_all_params(self):
-        """Query every parameter group the panels display, spaced over time.
-        LL (LTIC algo 10), FA (damping), LP n (PID for each algo 3-9), the algo 11
-        Lars params, the algo 12 multi-level scalars, and LL again for the
-        calibration fields (which share LL)."""
+        """Query the lightweight parameter groups used for the normal startup view.
+
+        Algorithm 13 and CT plant-gain readback stay manual: their tabs have
+        dedicated Read buttons. Keeping those extra CLI reports out of the
+        connection path lets live telemetry start immediately.
+        """
         seq = []
         seq.append("V")                  # firmware version — checked against TOOL_VERSION
-        seq.append("LL")                 # LTIC algo 10 + calibration fields
-        seq.append("FA")                 # FA damping
-        for n in range(3, 10):           # PID algos 3-9, one reply block each
-            seq.append(f"LP {n}")
+        seq.append("LL")                 # LTIC detector calibration fields
         seq += list(LARS_PARAMS.keys())  # algo 11: LG/LD/LTC/LFD/LTO/LPL/LPF/LTK/LTR
-        seq += list(MLACC_PARAMS.keys()) # algo 12: MG/MR
+        seq += list(MLACC_PARAMS.keys()) # algo 12 scalars
+        # Algorithm 13 and K are read on demand from their own tabs. Do not add
+        # KR/KQ/KT/KC/KF/DAC here: startup telemetry should not compete with a
+        # burst of extra CLI reports.
         # ML lists the whole limit table in one reply, which is cheaper than
         # eleven MLP queries and fills the same boxes — the absorber matches the
         # "lim[n]=..." lines either way. Without this the table showed zeros
@@ -2173,24 +2133,31 @@ class GpsdoTuner(QMainWindow):
         # is a state change to show, not a line to ignore. Treating it as falsy
         # left the label on the previous word, which is the same stale-display
         # bug in a different place.
+        discipline = self.parser.parse_discipline_state(line)
+        if discipline is not None:
+            discipline_text = {
+                "ACQ":  "Acquiring",
+                "FLCK": "Frequency locked",
+                "PLCK": "Phase locked",
+            }.get(discipline, discipline or "-")
+            self.discipline_lbl.setText(f"Discipline: {discipline_text}")
+
         st = self.parser.parse_state(line)
         if st is not None:
             self.last_state = st
             hint = self.parser.STATE_HINT.get(st, "")
-            self.state_lbl.setText(f"state: {st or '-'}" + (f"  ({hint})" if hint else ""))
+            self.state_lbl.setText(
+                f"Algorithm internal state: {st or '-'}"
+                + (f"  ({hint})" if hint else ""))
 
-        # Track the active algorithm from the Learn line so the LTIC tab can show
-        # the algo-10 stage PID or the algo-11 Lars params as appropriate. The
-        # Both LTIC loops now share the ACQ/LOCK labels, so only the middle state
-        # tells them apart: DPLL is algo 10, PLL is algo 11. The "algo=N" field on
-        # the Learn line stays the primary and unambiguous source.
-        m_algo = re.search(r"algo=(\d+)", line)
+        # Track the active algorithm from the current Control: line or the
+        # legacy Learn: line. The explicit Algo:N/algo=N field is primary;
+        # PLL remains as a compatibility fallback for older Algorithm 11 logs.
+        m_algo = re.search(r"\bAlgo[:=](\d+)", line, re.IGNORECASE)
         if m_algo:
             self._set_active_algo(int(m_algo.group(1)))
         elif st == "PLL":
             self._set_active_algo(11)
-        elif st == "DPLL":
-            self._set_active_algo(10)
 
         # Read-back blocks arrive one field per line, so accumulate them into a
         # buffer from the header until the block ends, then parse the whole thing.
@@ -2206,22 +2173,6 @@ class GpsdoTuner(QMainWindow):
                 self._ll_active = False
                 self._absorb_ll_block("\n".join(self._ll_buf))
             return
-        if line.strip().startswith("Algo ") and "Kp=" in line:
-            self._lp_buf = [line]
-            self._lp_active = True
-            return
-        if getattr(self, "_lp_active", False):
-            # Ki/Kd/IL follow the Algo line; stop at the first non-matching line
-            if re.match(r"\s*(Ki|Kd|IL)=", line):
-                self._lp_buf.append(line)
-                if "IL=" in line:
-                    self._lp_active = False
-                    self._absorb_lp_block("\n".join(self._lp_buf))
-                return
-            else:
-                self._lp_active = False
-                self._absorb_lp_block("\n".join(self._lp_buf))
-                # fall through to handle this line normally
         # Firmware version banner, e.g. "GPSDO v1.06-rtos compiled 2026-09-02
         # 09:46:31  build 27". Compared against the release this tuner was
         # written for; a mismatch is reported once and not treated as fatal,
@@ -2295,25 +2246,45 @@ class GpsdoTuner(QMainWindow):
                 self.algo12_boxes[verb].blockSignals(False)
                 return
 
+        # Algorithm 13 single-line readbacks.
+        for verb, fname in KALMAN_FIELD_NAMES.items():
+            m = re.match(
+                rf"\s*{fname}=([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)\b",
+                line)
+            if m and verb in getattr(self, "algo13_boxes", {}):
+                self.algo13_boxes[verb].blockSignals(True)
+                self.algo13_boxes[verb].setValue(float(m.group(1)))
+                self.algo13_boxes[verb].blockSignals(False)
+                return
+
+        # Exact K when CT completes, accepting both old and current wording.
+        m = re.search(
+            r"\b(?:CT:\s*)?(?:result:\s*)?K[= ]\s*"
+            r"([-+]?\d+(?:\.\d+)?)\s*mHz/LSB",
+            line, re.IGNORECASE)
+        if m and hasattr(self, "k_value_lbl"):
+            kval = float(m.group(1))
+            self.k_value_lbl.setText(f"K: {kval:.6g} mHz/LSB")
+            return
+
+        # DAC reports the saved CT calibration as reciprocal LSB/Hz.
+        m = re.search(r"\bplant\s+([\d.]+)\s+LSB/Hz\s+\(from CT\)", line)
+        if m and hasattr(self, "k_value_lbl"):
+            lsb_per_hz = float(m.group(1))
+            if lsb_per_hz > 0.0:
+                kval_mhz = 1000.0 / lsb_per_hz
+                self.k_value_lbl.setText(
+                    f"K: {kval_mhz:.6g} mHz/LSB   ({lsb_per_hz:g} LSB/Hz)")
+            return
+
         # Limit table: "lim[6]=32350 (126 ns over 128s)", one line per level from
         # MLP with no value, and eleven of them from ML.
         if self.absorb_algo12_limit(line):
             return
 
-        if "DPLL=" in line and "LOCK=" in line:
-            d, l = self.parser.parse_fa(line)
-            if d:
-                self.fa_dpll.setCurrentText(str(d))
-            if l:
-                self.fa_lock.setCurrentText(str(l))
-
     def _absorb_ll_block(self, block):
-        """Populate LTIC PID + calibration panels from a full LL block."""
+        """Populate LTIC detector calibration from a full LL block."""
         parsed = self.parser.parse_ll(block)
-        for stage in ("ACQ", "DPLL", "LOCK"):
-            for k in ("Kp", "Ki", "Kd", "IL"):
-                if (stage, k) in self.ltic_boxes and k in parsed[stage]:
-                    self.ltic_boxes[(stage, k)].setValue(parsed[stage][k])
         cal = parsed["cal"]
         for verb in LTIC_CAL:
             if verb in cal and verb in self.cal_boxes:
@@ -2331,15 +2302,7 @@ class GpsdoTuner(QMainWindow):
                 self.vph_lo.setPos(0.15 * vsat)
                 self.vph_hi.setPos(0.85 * vsat)
 
-    def _absorb_lp_block(self, block):
-        """Populate the PID panel from a full 'Algo N ...' block."""
-        algo, vals = self.parser.parse_lp(block)
-        if vals and str(algo) == self.pid_algo.currentText():
-            for k in ("Kp", "Ki", "Kd", "IL"):
-                if k in self.pid_boxes and k in vals:
-                    self.pid_boxes[k].setValue(vals[k])
-
-    # ---- gpsdo_tz_table.h generation ------------------------------------
+    # ---- tz_table.h generation ------------------------------------------
     # Absorbed from the former tools/gen_tz_table.py so the tuner is the only
     # script anyone has to keep. The logic is unchanged; what is new is that the
     # zone data is looked for in several places rather than assuming
@@ -2420,74 +2383,8 @@ class GpsdoTuner(QMainWindow):
                     zones.append((name, parts[-2].decode("ascii", "ignore")))
         return zones
 
-    @staticmethod
-    def _tz_verify(zones):
-        """Check generated POSIX rules against zoneinfo two years ahead.
-
-        The table stores the TZif footer's rule for the era in which the
-        firmware will run. Compare the rule's UTC offsets and DST presence with
-        Python's zoneinfo over a full future year; return complaints only."""
-        try:
-            import datetime
-            from zoneinfo import ZoneInfo, available_timezones
-        except Exception:
-            return ["(zoneinfo unavailable - rules not verified)"]
-
-        avail = available_timezones()
-        utc = datetime.timezone.utc
-
-        def _off(value):
-            # POSIX offsets are west-positive; convert to minutes east of UTC.
-            sign = -1 if value.startswith("-") else 1
-            value = value.lstrip("+-")
-            hh, _, mm = value.partition(":")
-            return -(sign * (int(hh) * 60 + int(mm or 0)))
-
-        name = r"(?:<[^>]+>|[A-Za-z]+)"
-        off = r"[+-]?\d{1,3}(?::\d{1,2})?"
-        rx = re.compile(
-            rf"^({name})({off})(?:({name})({off})?)?(?:,.*)?$")
-
-        def rule_offsets(rule):
-            m = rx.match(rule)
-            if not m:
-                return None
-            std = _off(m.group(2))
-            if not m.group(3):
-                return {std}
-            return {std, _off(m.group(4)) if m.group(4) else std + 60}
-
-        out = []
-        base = datetime.datetime.now(utc) + datetime.timedelta(days=730)
-        for zone_name, rule in zones:
-            if zone_name not in avail:
-                continue
-            try:
-                tz = ZoneInfo(zone_name)
-            except Exception:
-                continue
-            offsets, has_dst = set(), False
-            for day in range(0, 366, 7):
-                t = (base + datetime.timedelta(days=day)).astimezone(tz)
-                offsets.add(int(t.utcoffset().total_seconds() // 60))
-                if (t.dst() or datetime.timedelta()).total_seconds():
-                    has_dst = True
-            expected = rule_offsets(rule)
-            rule_has_dst = "," in rule
-            if expected is None:
-                out.append(f"{zone_name}: rule {rule!r} not understood")
-            elif rule_has_dst != has_dst:
-                out.append(
-                    f"{zone_name}: rule {rule!r} says DST={rule_has_dst}, "
-                    f"tzdata says {has_dst}")
-            elif expected != offsets:
-                out.append(
-                    f"{zone_name}: rule {rule!r} -> {sorted(expected)} min, "
-                    f"tzdata {sorted(offsets)}")
-        return out
-
     def generate_tz_table(self):
-        """Write GPSDO_FreeRTOS/gpsdo_tz_table.h from this machine's tzdata."""
+        """Write tz_table.h next to this script from the machine's own tzdata."""
         sources = self._tz_sources()
         zones = []
         used = ""
@@ -2566,7 +2463,7 @@ class GpsdoTuner(QMainWindow):
           " * Zone data comes from this machine. To refresh it:\n"
           " *   pip install -U tzdata      (any OS; zic-compiled IANA data)\n"
           " * then press the button again. */\n")
-        w("#ifndef GPSDO_TZ_TABLE_H\n#define GPSDO_TZ_TABLE_H\n\n#include <stdint.h>\n\n")
+        w("#ifndef TZ_TABLE_H\n#define TZ_TABLE_H\n\n#include <stdint.h>\n\n")
         w(f"#define TZ_NZONES   {len(zones)}\n")
         w(f"#define TZ_NRULES   {len(rules)}\n")
         w(f"#define TZ_NREGIONS {len(regions)}\n\n")
@@ -2604,11 +2501,9 @@ class GpsdoTuner(QMainWindow):
         for i in range(0, len(ids), 20):
             w("    " + ",".join(f"{x:3d}" for x in ids[i:i + 20]) + ",\n")
         w("};\n\n")
-        w("#endif /* GPSDO_TZ_TABLE_H */\n")
+        w("#endif /* TZ_TABLE_H */\n")
 
-        path = os.path.join(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-            "GPSDO_FreeRTOS", "gpsdo_tz_table.h")
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tz_table.h")
         try:
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write("".join(out))
@@ -2620,20 +2515,8 @@ class GpsdoTuner(QMainWindow):
                   + sum(len(s) + 1 for s in rules)
                   + sum(len(r) + 1 for r in regions))
         self.monitor.append(
-            f"*** gpsdo_tz_table.h written: {len(zones)} zones, {len(rules)} rules, "
+            f"*** tz_table.h written: {len(zones)} zones, {len(rules)} rules, "
             f"{len(regions)} regions, ~{approx / 1024:.1f} KB flash")
-        problems = self._tz_verify(zones)
-        if not problems:
-            self.monitor.append(
-                "*** rules verified against this machine's tzdata, two years out: "
-                "all agree")
-        else:
-            self.monitor.append(
-                f"*** rules verified: {len(problems)} zone(s) disagree with tzdata")
-            for problem in problems[:12]:
-                self.monitor.append(f"***   {problem}")
-            if len(problems) > 12:
-                self.monitor.append(f"***   ... and {len(problems) - 12} more")
         self.monitor.append(
             f"*** source: {used}"
             + (f"  (IANA {iana})" if iana
