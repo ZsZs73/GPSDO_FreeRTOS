@@ -25,6 +25,26 @@
 #define GPSDO_SERIAL2_LINE_GAP_MS 5u
 #endif
 
+/* USB CDC output.
+ *
+ * Serial2 is sent first and is the main output in parallel mode.
+ *
+ * USB sometimes reports that its transmit buffer is full for a very short
+ * time, even while the PC is reading normally. If we give up immediately,
+ * the rest of the current telemetry block is lost and characters disappear
+ * from lines such as "state=", "100s:" and "dph:".
+ *
+ * Send USB in 64-byte chunks and allow up to 10 ms for buffer space to become
+ * available. If USB still cannot accept the data after that, stop trying so a
+ * stalled USB connection can never hold up Serial2. */
+#ifndef GPSDO_USB_WRITE_CHUNK
+#define GPSDO_USB_WRITE_CHUNK 64u
+#endif
+
+#ifndef GPSDO_USB_MIRROR_BUDGET_MS
+#define GPSDO_USB_MIRROR_BUDGET_MS 10u
+#endif
+
 typedef struct {
     uint16_t len;
     uint8_t data[GPSDO_SERIAL_TX_CHUNK];
@@ -40,7 +60,8 @@ static bool scheduler_running(void)
     return xTaskGetSchedulerState() == taskSCHEDULER_RUNNING;
 }
 
-static void write_all(Stream &port, const uint8_t *buf, size_t len)
+static void write_all(Stream &port, const uint8_t *buf, size_t len,
+                      size_t max_chunk = 0u)
 {
     size_t off = 0u;
 
@@ -55,6 +76,8 @@ static void write_all(Stream &port, const uint8_t *buf, size_t len)
         size_t chunk = len - off;
         if (chunk > (size_t)room)
             chunk = (size_t)room;
+        if (max_chunk != 0u && chunk > max_chunk)
+            chunk = max_chunk;
 
         size_t n = port.write(buf + off, chunk);
         if (n == 0u) {
@@ -114,24 +137,44 @@ static void write_runtime_item(const serial_tx_item_t &item)
     write_serial2_paced(item.data, item.len);
 
     /*
-     * USB is a best-effort mirror in parallel mode. Never let an absent or
-     * stalled CDC host back-pressure the primary Serial2 transport.
-     * Write only the bytes that fit immediately; any remainder is not mirrored.
+     * USB is a bounded mirror in parallel mode. Serial2 has already received
+     * the item, so USB may wait briefly for CDC queue space but must not block
+     * the primary transport indefinitely.
      */
-    int room = Serial.availableForWrite();
-    if (room > 0) {
-        size_t n = item.len;
-        if (n > (size_t)room)
-            n = (size_t)room;
+    size_t off = 0u;
+    const uint32_t usb_t0 = millis();
 
-        Serial.write(item.data, n);
+    while (off < item.len) {
+        int room = Serial.availableForWrite();
+
+        if (room > 0) {
+            size_t n = (size_t)item.len - off;
+            if (n > (size_t)room)
+                n = (size_t)room;
+            if (n > GPSDO_USB_WRITE_CHUNK)
+                n = GPSDO_USB_WRITE_CHUNK;
+
+            size_t written = Serial.write(item.data + off, n);
+            if (written > 0u) {
+                off += written;
+                continue;
+            }
+        }
+
+        /* A draining CDC host can report zero room momentarily between USB
+         * packets. Retry within the bounded mirror budget instead of silently
+         * dropping the remainder of this queue item. */
+        if ((uint32_t)(millis() - usb_t0) >= GPSDO_USB_MIRROR_BUDGET_MS)
+            break;
+
+        taskYIELD();
     }
 #elif defined(GPSDO_BLUETOOTH)
     write_serial2_paced(item.data, item.len);
 
 #else
     /* USB-only build: USB is the primary transport, so apply backpressure. */
-    write_all(Serial, item.data, item.len);
+    write_all(Serial, item.data, item.len, GPSDO_USB_WRITE_CHUNK);
 #endif
 }
 
