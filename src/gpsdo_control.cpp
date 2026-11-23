@@ -1468,6 +1468,20 @@ static void do_warmup(void)
 }
 
 /* ---- Control task ----------------------------------------------------- */
+#ifdef GPSDO_PICDIV
+/* Automatic reference recovery normally preserves the running PPSUTC.
+ * Algorithm 0 has no phase loop, so after a recovered reference it gets
+ * one delayed picDIV re-arm, but only after frequency has re-qualified.
+ *
+ * Keep these two values identical to the ACQ -> FLCK entry rule in
+ * gpsdo_control_state.cpp. This recovery behavior is intentionally separate
+ * from lock-state semantics. */
+static bool     s_algo0_rearm_pending = false;
+static uint32_t s_algo0_freq_good_since_ms = 0u;
+static const double   ALGO0_REARM_FREQ_ERR_HZ = 0.02;
+static const uint32_t ALGO0_REARM_FREQ_GOOD_MS = 30000u;
+#endif
+
 void vControlTask(void *pvParameters)
 {
     (void)pvParameters;
@@ -1643,8 +1657,10 @@ void vControlTask(void *pvParameters)
             }
 
             bool auto_ho = false;
+            uint8_t active_algo = 0xFFu;
             if (xSemaphoreTake(xCtrlMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
                 auto_ho = gCtrl.holdover_auto;
+                active_algo = gCtrl.active_algo;
                 xSemaphoreGive(xCtrlMutex);
             }
 
@@ -1665,6 +1681,10 @@ void vControlTask(void *pvParameters)
                             gCtrl.holdover_auto = true;
                             xSemaphoreGive(xCtrlMutex);
                         }
+#ifdef GPSDO_PICDIV
+                        s_algo0_rearm_pending = false;
+                        s_algo0_freq_good_since_ms = 0u;
+#endif
 
                         gpsdo_log_event(GPSDO_LOG_WARN, "GPS",
                                         "GPS reference lost; automatic holdover engaged.");
@@ -1724,7 +1744,11 @@ void vControlTask(void *pvParameters)
                     }
 
 #ifdef GPSDO_PICDIV
-                    xEventGroupSetBits(xSysEvents, EVT_ARM_PICDIV);
+                    /* Preserve PPSUTC for phase-capable algorithms. Algorithm 0
+                     * cannot steer phase, so queue one re-arm after its frequency
+                     * has met the normal FLCK entry condition. */
+                    s_algo0_rearm_pending = (active_algo == 0u);
+                    s_algo0_freq_good_since_ms = 0u;
 #endif
 
                     gpsdo_log_event(GPSDO_LOG_INFO, "GPS",
@@ -1770,11 +1794,15 @@ void vControlTask(void *pvParameters)
             uint8_t  algo = 0;
             uint16_t old_pwm = 0;
             bool holdover = false;
+            bool full100 = false;
+            double avg100 = 0.0;
 
             if (xSemaphoreTake(xFreqMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
                 gpsdo_calc_averages(&gFreq);
-                adjust = gFreq.must_adjust && gFreq.full100;
-                pps    = gFreq.ppscount;
+                adjust  = gFreq.must_adjust && gFreq.full100;
+                pps     = gFreq.ppscount;
+                full100 = gFreq.full100;
+                avg100  = gFreq.avg100;
                 if (adjust) gFreq.must_adjust = false;
                 xSemaphoreGive(xFreqMutex);
             }
@@ -1784,6 +1812,62 @@ void vControlTask(void *pvParameters)
                 holdover = gCtrl.holdover_mode;
                 xSemaphoreGive(xCtrlMutex);
             }
+
+#ifdef GPSDO_PICDIV
+            /* Algorithm 0 post-recovery re-arm.
+             *
+             * Do not reset PPSUTC merely because GPS returned. First let the
+             * frequency-only controller recover the OCXO. Arm once only after:
+             *   - Algorithm 0 is still selected,
+             *   - holdover is no longer active,
+             *   - no calibration is running,
+             *   - a fresh 100 s average exists,
+             *   - GPS position + physical PPS are currently usable,
+             *   - |100 s frequency error| <= 0.02 Hz continuously for 30 s.
+             *
+             * Algorithms 11-13 never enter this path; their existing phase
+             * recovery logic decides whether picDIV ever needs re-arming. */
+            if (s_algo0_rearm_pending) {
+                if (algo != 0u) {
+                    s_algo0_rearm_pending = false;
+                    s_algo0_freq_good_since_ms = 0u;
+                } else if (holdover || g_calib_active || !full100) {
+                    s_algo0_freq_good_since_ms = 0u;
+                } else {
+                    bool pos_ok = false;
+                    if (xSemaphoreTake(xGpsMutex, pdMS_TO_TICKS(5)) == pdTRUE) {
+                        pos_ok = gGps.pos_valid;
+                        xSemaphoreGive(xGpsMutex);
+                    }
+
+                    const uint32_t now = millis();
+                    const uint32_t last_pps_ms = gUpPpsMs;
+                    const bool ref_ok =
+                        pos_ok &&
+                        last_pps_ms != 0u &&
+                        (uint32_t)(now - last_pps_ms) < PICDIV_PPS_FRESH_MS;
+
+                    const double ferr = fabs(avg100 - (double)BASE_FREQ);
+
+                    if (ref_ok && ferr <= ALGO0_REARM_FREQ_ERR_HZ) {
+                        if (s_algo0_freq_good_since_ms == 0u)
+                            s_algo0_freq_good_since_ms = now;
+
+                        if ((uint32_t)(now - s_algo0_freq_good_since_ms) >=
+                                ALGO0_REARM_FREQ_GOOD_MS) {
+                            xEventGroupSetBits(xSysEvents, EVT_ARM_PICDIV);
+                            s_algo0_rearm_pending = false;
+                            s_algo0_freq_good_since_ms = 0u;
+                            gpsdo_log_event(
+                                GPSDO_LOG_INFO, "PICDIV",
+                                "Algorithm 0 frequency recovered; re-synchronizing PPSUTC.");
+                        }
+                    } else {
+                        s_algo0_freq_good_since_ms = 0u;
+                    }
+                }
+            }
+#endif
 
             /* Do NOT run the discipline loop while an LTIC/OCXO calibration
              * is sweeping PWM: LC drives its own known offset and measures
