@@ -1482,6 +1482,82 @@ static const double   ALGO0_REARM_FREQ_ERR_HZ = 0.02;
 static const uint32_t ALGO0_REARM_FREQ_GOOD_MS = 30000u;
 #endif
 
+static bool s_reference_recovery_log_pending = false;
+
+static void log_reference_recovery_handoff(double avg100, uint8_t algo)
+{
+    const double freq_hz = avg100 - (double)BASE_FREQ;
+    const long freq_mhz =
+        (long)(freq_hz * 1000.0 + (freq_hz >= 0.0 ? 0.5 : -0.5));
+
+    const char freq_sign = (freq_mhz < 0) ? '-' : '+';
+    const unsigned long freq_abs_mhz =
+        (unsigned long)(freq_mhz < 0 ? -freq_mhz : freq_mhz);
+    const unsigned long freq_whole = freq_abs_mhz / 1000UL;
+    const unsigned long freq_frac  = freq_abs_mhz % 1000UL;
+
+#ifdef GPSDO_LTIC
+    switch (algo) {
+        case 11: {
+            const double ph = (double)g_lars_phase_filt;
+            const long ph_ns = (long)(ph + (ph >= 0.0 ? 0.5 : -0.5));
+
+            gpsdo_logf(
+                GPSDO_LOG_INFO, "GPS",
+                "Reference recovered; frequency %c%lu.%03lu Hz, "
+                "Algorithm 11 Ph %+ld ns; returning control.",
+                freq_sign, freq_whole, freq_frac, ph_ns);
+            return;
+        }
+
+        case 12: {
+            double ph = 0.0;
+            if (mlacc_phase_mean(&ph)) {
+                const long ph_ns =
+                    (long)(ph + (ph >= 0.0 ? 0.5 : -0.5));
+
+                gpsdo_logf(
+                    GPSDO_LOG_INFO, "GPS",
+                    "Reference recovered; frequency %c%lu.%03lu Hz, "
+                    "Algorithm 12 Ph %+ld ns; returning control.",
+                    freq_sign, freq_whole, freq_frac, ph_ns);
+            } else {
+                gpsdo_logf(
+                    GPSDO_LOG_INFO, "GPS",
+                    "Reference recovered; frequency %c%lu.%03lu Hz, "
+                    "Algorithm 12 Ph unavailable; returning control.",
+                    freq_sign, freq_whole, freq_frac);
+            }
+            return;
+        }
+
+        case 13: {
+            kf_stats_t k = {};
+            kf_get_stats(&k);
+
+            const double ph = (double)k.phase_ns;
+            const long ph_ns = (long)(ph + (ph >= 0.0 ? 0.5 : -0.5));
+
+            gpsdo_logf(
+                GPSDO_LOG_INFO, "GPS",
+                "Reference recovered; frequency %c%lu.%03lu Hz, "
+                "Algorithm 13 Ph %+ld ns; returning control.",
+                freq_sign, freq_whole, freq_frac, ph_ns);
+            return;
+        }
+
+        default:
+            break;
+    }
+#endif
+
+    gpsdo_logf(
+        GPSDO_LOG_INFO, "GPS",
+        "Reference recovered; frequency %c%lu.%03lu Hz; "
+        "returning control to Algorithm %u.",
+        freq_sign, freq_whole, freq_frac, (unsigned)algo);
+}
+
 void vControlTask(void *pvParameters)
 {
     (void)pvParameters;
@@ -1688,6 +1764,7 @@ void vControlTask(void *pvParameters)
 
                         gpsdo_log_event(GPSDO_LOG_WARN, "GPS",
                                         "GPS reference lost; automatic holdover engaged.");
+                        s_reference_recovery_log_pending = false;
                     }
                     /* Before first discipline this is acquisition loss, not
                      * holdover; control state falls back to WAIT_GPS/WAIT_PPS. */
@@ -1751,8 +1828,7 @@ void vControlTask(void *pvParameters)
                     s_algo0_freq_good_since_ms = 0u;
 #endif
 
-                    gpsdo_log_event(GPSDO_LOG_INFO, "GPS",
-                                    "GPS reference recovered; automatic holdover disengaged.");
+                    s_reference_recovery_log_pending = true;
 
                     prev_ref_valid       = true;
                     recovery_start_ms    = 0;
@@ -1883,6 +1959,10 @@ void vControlTask(void *pvParameters)
 
             if (adjust && !holdover && !g_calib_active && calibration_ok) {
                 uint16_t new_pwm = adjustVctlPWM(old_pwm, pps, algo);
+                if (s_reference_recovery_log_pending) {
+                    log_reference_recovery_handoff(avg100, algo);
+                    s_reference_recovery_log_pending = false;
+                }
                 if (g_vctl_fine_valid && gpsdo_dac_fine_available()) {
                     /* FINE PATH. The algorithm computed a target below one
                      * 16-bit step, so write it whole rather than rounding it
