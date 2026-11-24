@@ -57,60 +57,6 @@ extern "C" {
 //#define GPSDO_OLED_SSD1309       /* SSD1309 128x64 I2C (same init as 1306) */
 #define GPSDO_OLED_FLIP   1   /* 1 = rotate OLED 180°, 0 = normal orientation */
 
-/* ── TFT SPI display — select exactly one, or comment all out ─────────
- *
- * Cheap ILI9341 / ST7789 (320x240) or ILI9488 (480x320) modules driven by
- * the TFT_eSPI library over hardware SPI1.  Landscape orientation.
- * Independent of the I2C displays (OLED/LCD) — all can run simultaneously.
- * The operating screen + splash are authored for 320x240 and scaled up to
- * 480x320 automatically (see TFT_SX/TFT_SY/TFT_F below); the layout code is
- * shared across all three panels.
- *
- * Wiring (fixed, hardware SPI1):
- *   SCK  → PA5   (SPI1 SCLK)
- *   SDI  → PA7   (SPI1 MOSI)
- *   RES  → PB15
- *   D/C  → PB12
- *   CS   → PB13
- *
- * TFT_eSPI REQUIRES library-side configuration.  Edit User_Setup.h in
- * the TFT_eSPI library folder (Arduino/libraries/TFT_eSPI/).
- *
- *   For ILI9341 / ST7789 (320x240):
- *     #define ST7789_DRIVER          // or ILI9341_DRIVER
- *     #define TFT_WIDTH  240
- *     #define TFT_HEIGHT 320
- *   For ILI9488 (480x320):
- *     #define ILI9488_DRIVER
- *     #define TFT_WIDTH  320
- *     #define TFT_HEIGHT 480
- *   Common to all:
- *     #define TFT_MISO PA6      // required by TFT_eSPI on STM32 even write-only
- *     #define TFT_MOSI PA7
- *     #define TFT_SCLK PA5
- *     #define TFT_CS   PB13
- *     #define TFT_DC   PB12
- *     #define TFT_RST  PB15
- *     #define TFT_RGB_ORDER TFT_BGR   // colour order Blue-Green-Red
- *     #define TFT_INVERSION_OFF       // some ST7789 modules need this
- *     #define LOAD_GLCD               // font 1 — frequency (320) + splash credits
- *     #define LOAD_FONT2              // 320x240 only: header + data grid
- *     #define LOAD_FONT4              // status bar + splash subtitle
- *     #define LOAD_GFXFF              // 480x320 only: GFX free fonts
- *     #define SPI_FREQUENCY 40000000  // F411 SPI1 max 50 MHz; 40 MHz leaves headroom
- *
- * The defines below only gate the display code in gpsdo_tasks.cpp —
- * driver selection happens in the TFT_eSPI User_Setup.h.              */
-//#define GPSDO_TFT_ILI9341        /* ILI9341 240x320 SPI TFT */
-//#define GPSDO_TFT_ST7789         /* ST7789  240x320 SPI TFT */
-//#define GPSDO_TFT_ILI9488        /* ILI9488 320x480 SPI TFT (480x320 landscape)
-/* TFT control pins (documentation — actual config is in User_Setup.h) */
-#define PIN_TFT_SCK   PA5
-#define PIN_TFT_MOSI  PA7
-#define PIN_TFT_RST   PB15
-#define PIN_TFT_DC    PB12
-#define PIN_TFT_CS    PB13
-
 // Counter input select: HIGH = OCXO 10 MHz, LOW = external FCin
 #define PIN_FCSEL     PB2
 
@@ -244,154 +190,6 @@ extern "C" {
  * The DAC command can switch between those two modes at runtime when both are
  * compiled in.
  */
-/* exactly one TFT driver */
-#if (defined(GPSDO_TFT_ILI9341) + defined(GPSDO_TFT_ST7789) + defined(GPSDO_TFT_ILI9488)) > 1
-  #error "Select only one TFT type: GPSDO_TFT_ILI9341, GPSDO_TFT_ST7789 or GPSDO_TFT_ILI9488"
-#endif
-
-/* ── Convenience alias: any TFT defined ─────────────────────────────── */
-#if defined(GPSDO_TFT_ILI9341) || defined(GPSDO_TFT_ST7789) || defined(GPSDO_TFT_ILI9488)
-  #define GPSDO_TFT
-#endif
-
-/* ── TFT backlight dimming on PB5 (TIM3 CH2) ─────────────────────────────
- *
- * Enabled automatically with any TFT, because PB5 and TIM3 are otherwise idle
- * and a board without the MOSFET stage simply has a square wave on a spare
- * pin — inert. The `BL` command sets 30..100 % and auto-saves. See
- * gpsdo_backlight.h for the stage, and why 100 % is the quietest setting
- * rather than the loudest.
- *
- * IT YIELDS TO THE 2 kHz GENERATOR, not the other way round. Both want PB5,
- * and the generator is an explicit opt-in a person had to type; the backlight
- * is on by default. A default must never take a pin away from a deliberate
- * choice, so the deliberate one wins and nothing has to #error.
- */
-#if defined(GPSDO_TFT) && !defined(GPSDO_GEN_2kHz_PB5)
-  #define GPSDO_TFT_BL_PWM
-#endif
-
-/* ── TFT panel geometry & layout scaling ────────────────────────────────
- * The layout is authored for the 320x240 landscape panels. The ILI9488 is
- * 480x320 landscape. Note the axes scale by DIFFERENT factors:
- *   width  320 → 480  = 3/2  (1.50x)
- *   height 240 → 320  = 4/3  (1.33x)
- * so X and Y must scale independently, or the bottom status bar would run
- * off the screen. TFT_SX scales an X/width value, TFT_SY a Y/height value.
- * TFT_S (used where the original code mixed the two for padding/among small
- * deltas) uses the X factor. On the small panels everything is identity. */
-#if defined(GPSDO_TFT_ILI9488)
-  #define TFT_W         480
-  #define TFT_H         320
-  #define TFT_SX_N      3       /* width  3/2 */
-  #define TFT_SX_D      2
-  #define TFT_SY_N      4       /* height 4/3 */
-  #define TFT_SY_D      3
-#else
-  #define TFT_W         320
-  #define TFT_H         240
-  #define TFT_SX_N      1
-  #define TFT_SX_D      1
-  #define TFT_SY_N      1
-  #define TFT_SY_D      1
-#endif
-/* scale X (width/horizontal) and Y (height/vertical), integer rounded */
-#define TFT_SX(v)  (((int)(v) * TFT_SX_N + (TFT_SX_D/2)) / TFT_SX_D)
-#define TFT_SY(v)  (((int)(v) * TFT_SY_N + (TFT_SY_D/2)) / TFT_SY_D)
-/* generic scale for sizes/padding not tied to an axis — uses the X factor */
-#define TFT_S(v)   TFT_SX(v)
-
-/* ── GFX Free Fonts (GFXFF) ──────────────────────────────────────────────
- * The display text is drawn with the Adafruit GFX free fonts bundled with
- * TFT_eSPI (proportional FreeSans / monospace FreeMono, 9/12/18/24 pt). This
- * replaced the old numeric GLCD fonts (1,2,4,6,7,8): fonts 6/7/8 contain ONLY
- * the glyphs 0-9 . : - a p m, so any lettered string drawn in them collapsed
- * to whatever numeric-font glyph happened to exist — e.g. "GPS Disciplined
- * OCXO" in font 6 rendered as a lone "p". GFXFF has the full character set and
- * looks far cleaner on the big panel.
- *
- * `#define LOAD_GFXFF` in User_Setup.h is needed for the 480×320 build only.
- * The font structs are pulled in automatically by the library — do NOT
- * #include any Fonts/GFXFF/*.h yourself, that double-defines them. Both builds
- * need LOAD_GLCD (font 1); the 320×240 build also needs LOAD_FONT2 and
- * LOAD_FONT4, and nothing else.
- *
- * Fonts are chosen per ROLE. The layout is authored once and TFT_SX/TFT_SY
- * scale the coordinates for both panels — but the two panels do NOT use the
- * same faces. GFXFF is proportional and too wide for the 320×240 operating
- * screen: values overran their columns (tried in v0.92, reverted in v0.93),
- * and there is nothing smaller to fall back on (FreeSans starts at 9pt; below
- * it is only the unreadable 3×5 TomThumb). So the small panel keeps the
- * classic numeric fonts it was authored for, while the 480×320 panel — which
- * has the room — uses GFXFF throughout. The splash is classic on both, so that
- * upgrading from an older build needs no new User_Setup lines. TFT_FONT_*
- * (below) apply the choice; GF_* name the GFXFF faces.
- *
- *   Role        320×240            480×320            purpose
- *   ─────────   ────────────────   ────────────────   ────────────────────────
- *   data grid   classic font2      FreeSans    9pt    grid labels + values
- *   header      classic font2      FreeSans    9pt    header (name/ver + LMT)
- *   status bar  classic font4      FreeSansBold 12pt  bottom status bar (half-height)
- *   frequency   classic font1 ×3   FreeMonoBold 24pt  big frequency (both fixed-width)
- *   splash sub  classic font4      FreeSansBold 12pt  "GPS Disciplined OCXO"
- *   credits     classic font1      classic font1      splash credit lines
- *
- * FreeMono is used for the frequency on the big panel so the digits are
- * fixed-width and don't shuffle as the value changes (classic font 1 is
- * already fixed-width, so the small panel gets this for free). Grid values use
- * FreeSans but are right-datum anchored (see tft_val_r) so changing widths
- * stay pinned. */
-
-/* GFX free-font choices — 480×320 only. */
-#if defined(GPSDO_TFT_ILI9488)
-  #define GF_DATA    &FreeSans9pt7b
-  #define GF_HEAD    &FreeSans9pt7b
-  #define GF_STATUS  &FreeSansBold12pt7b
-  #define GF_FREQ    &FreeMonoBold24pt7b
-#endif
-
-/* ── Font application: GFX on the big panel, classic on the small one ─────
- * The GFX free fonts are proportional and comparatively wide. On the 480×320
- * panel they look good and there is room for them. On 320×240 the same layout
- * in FreeSans overflowed its columns — values ran into the neighbouring column
- * and the centre divider cut through the text — so the small panel goes back
- * to the classic numeric fonts it was authored for. The splash keeps GFX on
- * both panels (its layout has the room, and it reads well).
- *
- * TFT_FONT_DATA / _HEAD / _STATUS take a TFT_eSPI-ish object (the panel or a
- * sprite) and select the right font for this build. On the classic path they
- * set a plain font number; drawString() then needs no font argument because
- * setTextFont() has already applied it.
- *
- * The frequency is special: the classic path uses font 1 scaled ×3 (18×24),
- * which is fixed-width, so it needs setTextSize() too — see TFT_FONT_FREQ_ON
- * / TFT_FONT_FREQ_OFF, which must bracket the drawString. */
-#if defined(GPSDO_TFT_ILI9488)
-  #define TFT_FONT_DATA(o)    (o).setFreeFont(GF_DATA)
-  #define TFT_FONT_HEAD(o)    (o).setFreeFont(GF_HEAD)
-  #define TFT_FONT_STATUS(o)  (o).setFreeFont(GF_STATUS)
-  #define TFT_FONT_FREQ_ON(o)  (o).setFreeFont(GF_FREQ)
-  #define TFT_FONT_FREQ_OFF(o) do { } while (0)
-#else
-  #define TFT_FONT_DATA(o)    (o).setTextFont(2)
-  #define TFT_FONT_HEAD(o)    (o).setTextFont(2)
-  #define TFT_FONT_STATUS(o)  (o).setTextFont(4)
-  #define TFT_FONT_FREQ_ON(o)  do { (o).setTextFont(1); (o).setTextSize(3); } while (0)
-  #define TFT_FONT_FREQ_OFF(o) (o).setTextSize(1)
-#endif
-
-/* ── Freq-band sprite RAM budget ─────────────────────────────────────────
- * The frequency readout is drawn to a 4-bit TFT_eSprite (double buffer) then
- * pushed to the panel in one transfer — eliminates the per-second flicker
- * caused by setTextPadding erasing ~16 k px on the live panel before each
- * redraw. The sprite covers only the freq band (between the header separator
- * and the freq separator); the rest of the screen stays direct-draw.
- *   ILI9488 (480x320):  480 × 48 px × 0.5 B = 11.2 KB
- *   ILI9341/ST7789:     320 × 48 px × 0.5 B =  7.5 KB
- * Both well within the 128 KB RAM of the F411. If heap is too low at runtime
- * createSprite() returns nullptr and the code falls back to direct-draw
- * (flicker returns, but the screen still works). */
-
 /* ── Convenience alias: any OLED defined ────────────────────────────── */
 #if defined(GPSDO_OLED_SH1106) || defined(GPSDO_OLED_SSD1306) || defined(GPSDO_OLED_SSD1309)
   #define GPSDO_OLED
@@ -446,8 +244,6 @@ extern "C" {
 #define PIN_OCXO_ETR     PA15
 #define PIN_PPS_CAPTURE  PB10
 #define PIN_TEST_2KHZ    PB5
-#define PIN_TFT_BL       PB5   /* backlight PWM — THE SAME PIN as the 2 kHz   */
-                               /* generator; see the yield rule further up    */
 #define PIN_PICDIV_ARM   PB3
 #define PIN_BT_RX        PA3   /* Bluetooth UART (Serial2) RX — module TX  */
 #define PIN_BT_TX        PA2   /* Bluetooth UART (Serial2) TX — module RX  */
@@ -607,14 +403,7 @@ extern "C" {
  * head-room over the measured worst case; check with SW after any change. */
 #define STACK_CLI        768
 #define STACK_SENSORS    384
-#ifdef GPSDO_TFT
-  #define STACK_DISPLAY  1024   /* TFT_eSPI font rendering + scaled fonts + */
-                                /* OLED clear loop need generous headroom;
-                                * 768 was marginal and caused intermittent
-                                * boot hangs (no stack-overflow hook). */
-#else
-  #define STACK_DISPLAY  512
-#endif
+#define STACK_DISPLAY  512
 #define STACK_UPTIME     192
 
 #ifdef __cplusplus

@@ -31,7 +31,6 @@ extern bool     g_show_local_time;
 extern uint8_t  g_tz_mode;
 extern int16_t  g_tz_manual_min;
 extern char     g_tz_str[48];
-extern uint8_t  g_tft_bl_pct;
 
 
 static bool    s_saved_algo_valid = false;
@@ -418,8 +417,8 @@ static void log_misc_settings_values(void)
 
     gpsdo_logf(
         GPSDO_LOG_INFO, "CONFIG",
-        "Other: splash %s, backlight %u%%, pressure offset %s Pa, altitude offset %s m, %s.",
-        cfg_onoff(g_splash_enable), (unsigned)g_tft_bl_pct, po, ao, tz);
+        "Other: splash %s, pressure offset %s Pa, altitude offset %s m, %s.",
+        cfg_onoff(g_splash_enable), po, ao, tz);
 }
 
 

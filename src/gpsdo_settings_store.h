@@ -49,16 +49,15 @@ typedef struct {
     /* Control-voltage output path selected by the DAC command.
      * Zero means unset so recall can apply the default path. */
     uint8_t  dac_path;       /* 0=unset 1=PWM 2=DITH (g_dac_path+1) */
-    /* TFT backlight percentage (BL command). */
-    uint8_t  bl_pct;         /* g_tft_bl_pct, 30..100; 0 = unset            */
+    /* Legacy TFT backlight byte. Kept only to preserve the settings layout. */
+    uint8_t reserved0;       /* reserved; written as 0                       */
 } SettingsBlock_t;
 
 /* Which group of fields a partial save should update. Used by `ES <object>`. */
 typedef enum {
     SET_ALL    = 0,   /* full save from runtime (plain ES)                */
     SET_TZ     = 1,   /* tz_mode, tz_manual_min, tz_str                   */
-    SET_FLAGS  = 3,   /* warmup_en, splash_en, saw_en, svin_en,   */
-                      /* bl_pct — the display group                        */
+    SET_FLAGS  = 3,   /* warmup_en, splash_en, saw_en, svin_en          */
     SET_ALGO   = 4,   /* algo, dac_path                                   */
     SET_PO     = 5,   /* press_off, alt_off                               */
 } settings_partial_t;

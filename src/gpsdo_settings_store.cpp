@@ -15,7 +15,6 @@
 
 #include "gpsdo_settings_store.h"
 #include "gpsdo_dac.h"
-#include "gpsdo_backlight.h"
 #include "gpsdo_flash_ring.h"
 #include "gpsdo_state.h"
 #include "gpsdo_algorithms.h"
@@ -49,9 +48,9 @@ static void snapshot_full(SettingsBlock_t *s)
     s->ver = SETTINGS_VER;
     s->algo = gCtrl.active_algo;
     s->dac_path = (uint8_t)(g_dac_path + 1u);   /* +1 reserves 0 as unset */
-    s->bl_pct   = g_tft_bl_pct;
+    s->reserved0   = 0u;   /* reserved legacy TFT byte */
     s->press_off   = g_pressure_offset;
-    s->alt_off     = g_altitude_offset;
+    s->alt_off     = g_altitude_offset; 
     s->svin_en     = g_svin_enabled ? 1u : 0u;
     s->lt_local      = g_show_local_time ? 1u : 0u;
     s->warmup_en = g_warmup_enable ? 1u : 0u;
@@ -81,11 +80,6 @@ static void apply_full(const SettingsBlock_t *s)
     /* 0 = unset/default; 1 = PWM, 2 = DITH. */
     if (s->dac_path >= 1u && s->dac_path <= 2u)
         g_dac_path = gpsdo_dac_path_resolve((uint8_t)(s->dac_path - 1u));
-    /* Through the setter rather than straight into the variable: it is the one
-     * place the clamp lives, and on a board whose timer is already running it
-     * also puts the value on the pin. 0 = unset, so leave the default. */
-    if (s->bl_pct >= BL_PCT_MIN && s->bl_pct <= BL_PCT_MAX)
-        backlight_set(s->bl_pct);
     if (is_finite_pos(s->press_off, -5000.0f, 5000.0f)) g_pressure_offset = s->press_off;
     if (is_finite_pos(s->alt_off, -3000.0f, 3000.0f))   g_altitude_offset = s->alt_off;
 
@@ -193,10 +187,7 @@ bool settings_save_partial(settings_partial_t which)
         s.splash_en = g_splash_enable ? 1u : 0u;
         s.saw_en    = (g_qerr_mode == QERR_MODE_ON) ? 1u : 0u;
         s.svin_en   = g_svin_enabled ? 1u : 0u;
-        /* The backlight rides with the display flags: splash and brightness
-         * are one description of what the panel does, and `BL` should no more
-         * rewrite unrelated loop settings than `SP` should. */
-        s.bl_pct    = g_tft_bl_pct;
+        s.reserved0 = 0u;   /* reserved legacy TFT byte */
         break;
     case SET_ALGO:
         s.algo     = gCtrl.active_algo;

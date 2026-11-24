@@ -21,7 +21,6 @@
 #include "gpsdo_serial_tx.h"
 #include "gpsdo_build.h"
 #include "gpsdo_dac.h"
-#include "gpsdo_backlight.h"
 #ifdef GPSDO_PWM_DITHER
   #include "gpsdo_pwm24.h"    /* PWM24_N / PWM24_TBL, for the DAC report */
 #endif
@@ -322,9 +321,6 @@ static void print_help(void)
     cli_putln("  T [baud]    GPS tunnel on USB (300s; opt. GPS UART baud for u-center)");
     cli_putln("  SP <n>      Set PWM DAC directly (1-65535)");
     cli_putln("  DAC [PWM|DITH]  output path (no arg = report + Vctl check)");
-#if defined(GPSDO_TFT_BL_PWM)
-    cli_putln("  BL [%]      TFT backlight 30-100% (auto-saved; 100 = no switching)");
-#endif
     cli_putln("  -- Manual control --");
     cli_putln("  up1 / up10  Increase PWM by 1 / 10");
     cli_putln("  dp1 / dp10  Decrease PWM by 1 / 10");
@@ -815,43 +811,6 @@ static void dispatch(char *line)
         return;
     }
 
-#if defined(GPSDO_TFT_BL_PWM)
-    /* ---- BL: TFT backlight brightness ----
-     *
-     * Percent, not raw duty: the operator is setting how bright the screen is,
-     * not what the timer does, and the inversion the P-channel stage needs
-     * belongs in the driver rather than in the number a person types.
-     *
-     * The floor is 30 for a reason that is not electrical — see
-     * gpsdo_backlight.h. Below about a third the panel stops being readable
-     * instead of becoming usefully dim, so a mistyped 3 would leave someone
-     * looking at what could equally be a dead board. */
-    if (cli_ieq(verb, "BL")) {
-        char l[80];
-        if (arg == NULL) {
-            snprintf(l, sizeof(l), "BL: backlight %u%% (%u..%u, %u = default)",
-                     (unsigned)g_tft_bl_pct, (unsigned)BL_PCT_MIN,
-                     (unsigned)BL_PCT_MAX, (unsigned)BL_PCT_DEF);
-            cli_putln(l);
-            return;
-        }
-        long v = atol(arg);
-        if (v < (long)BL_PCT_MIN || v > (long)BL_PCT_MAX) {
-            snprintf(l, sizeof(l), "BL: %u..%u %% (below %u the panel is not "
-                     "readable, only dark)", (unsigned)BL_PCT_MIN,
-                     (unsigned)BL_PCT_MAX, (unsigned)BL_PCT_MIN);
-            cli_reject(l);
-            return;
-        }
-        backlight_set((uint8_t)v);
-        snprintf(l, sizeof(l), "BL: backlight %u%%%s", (unsigned)g_tft_bl_pct,
-                 (g_tft_bl_pct == BL_PCT_MAX)
-                   ? " - full, and the stage stops switching" : "");
-        cli_putln(l);
-        cli_autosaved(SET_FLAGS, "FLAGS: WU/SPL/SAW/SV/BL");
-        return;
-    }
-#endif /* GPSDO_TFT_BL_PWM */
 
     /* ---- help; "H TZ" for the one command that needs more than a line ---- */
     if (cli_ieq(verb, "H") || cli_ieq(verb, "?")) {

@@ -38,7 +38,6 @@
 
 #include "gpsdo_config.h"
 #include "gpsdo_dac.h"
-#include "gpsdo_backlight.h"
 #include "gpsdo_state.h"
 #include "gpsdo_health.h"
 #include "gpsdo_build.h"
@@ -285,8 +284,6 @@ void setup()
      * Early, and before the splash: the panel should be lit by the time
      * anything is drawn on it. Applies the compile-time default here; the
      * stored percentage arrives with gpsdo_config_load() below, which calls
-     * backlight_set() itself. */
-    backlight_begin();
 
     /* ---- 2 kHz test square wave on PB5 (TIM3 CH2) ---- */
 #ifdef GPSDO_GEN_2kHz_PB5
