@@ -4366,7 +4366,7 @@ void vDisplayTask(void *pvParameters)
             }
 
             /* ---- Row 7: algorithm phase + control/lock state (both pages) ----
-             * Columns 1..9  : |phase| from the active discipline algorithm
+             * Columns 1..9  : signed phase from the active discipline algorithm
              * Column 10     : separator space
              * Columns 11..16: fixed-position control/lock state
              *
@@ -4402,15 +4402,41 @@ void vDisplayTask(void *pvParameters)
                 }
 
                 if (ph_ok) {
-                    double a = fabs(ph_ns);
+                    const double a = fabs(ph_ns);
+                    const char sign = (ph_ns < 0.0) ? '-' : '+';
                     char num[8];
 
-                    if (a < 10.0)
+                    /* Keep the complete phase field inside columns 0..8.
+                     * Small offsets retain 0.1 ns resolution; larger ns values
+                     * use integers. Above 1000 ns switch to ASCII "us". */
+                    if (a < 9.95) {
                         dtostrf(a, -1, 1, num);
-                    else
-                        dtostrf(a, -1, 0, num);
+                        snprintf(phase_field, sizeof(phase_field),
+                                 "Ph:%c%sns", sign, num);
+                    } else if (a < 999.5) {
+                        const unsigned long ns =
+                            (unsigned long)(a + 0.5);
+                        snprintf(phase_field, sizeof(phase_field),
+                                 "Ph:%c%luns", sign, ns);
+                    } else {
+                        const double us = a / 1000.0;
 
-                    snprintf(phase_field, sizeof(phase_field), "Ph:%sns", num);
+                        if (us < 9.95) {
+                            dtostrf(us, -1, 1, num);
+                            snprintf(phase_field, sizeof(phase_field),
+                                     "Ph:%c%sus", sign, num);
+                        } else if (us < 999.5) {
+                            const unsigned long whole_us =
+                                (unsigned long)(us + 0.5);
+                            snprintf(phase_field, sizeof(phase_field),
+                                     "Ph:%c%luus", sign, whole_us);
+                        } else {
+                            /* Outside the useful display range; do not let a
+                             * long number overwrite the state field. */
+                            snprintf(phase_field, sizeof(phase_field),
+                                     "Ph:%cOVFus", sign);
+                        }
+                    }
                 }
 #endif
 
