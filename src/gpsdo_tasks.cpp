@@ -4014,7 +4014,8 @@ void vDisplayTask(void *pvParameters)
               int vcol = (16 - vlen) / 2; if (vcol < 0) vcol = 0;
               s_oled.drawString(vcol, 3, PROGRAM_VERSION); (void)vl; }
             s_oled.drawString(0, 5, "~~~~~~~~~~~~~~~~");
-            s_oled.drawString(1, 7, "jmnlabs+AI");   /* 10 ch, fits 16 col */
+            s_oled.drawString(1, 6, "jmnlabs zszs73");   /* 14 ch, fits 16 col */
+            s_oled.drawString(7, 7, "AI");
             /* Row 0 not cached → forced redraw to clock after splash */
         }
         xSemaphoreGive(xWireMutex);
@@ -4211,6 +4212,21 @@ void vDisplayTask(void *pvParameters)
         if (s_oled_ok && xSemaphoreTake(xWireMutex, pdMS_TO_TICKS(30)) == pdTRUE) {
             char line[18];
 
+            /* Keep the entire OLED on the boot splash until the timer expires.
+             * We already hold xWireMutex here, so cleanup must not take it again. */
+            if (!oled_splash_done &&
+                (millis() - oled_splash_ms) >= 4500UL) {
+                oled_splash_done = true;
+                s_oled.setFont(u8x8_font_chroma48medium8_r);
+                s_oled.clear();
+                for (uint8_t r = 0; r < 8; r++) {
+                    s_oled.setCursor(0, r);
+                    s_oled.print("                ");
+                }
+                memset(oled_prev, 0, sizeof(oled_prev));
+            }
+
+            if (oled_splash_done) {
             /* ---- Page switch ---- */
             if (++oled_page_counter >= OLED_PAGE_SWITCH_SECS) {
                 oled_page_counter = 0;
@@ -4219,35 +4235,11 @@ void vDisplayTask(void *pvParameters)
                 oled_invalidate_rows(2, 6);
             }
 
-            /* ---- Row 0: version splash (2 s) then LMT clock + day ----
-             * Splash: firmware version shown for 4500 ms after init.
+            /* ---- Row 0: LMT clock + day ----
+             * The 4.5 s boot splash is handled above and protects all 8 rows.
              * Normal: "LMT:hh:mm:ss DAY" — local time + 3-letter day name (16 chars).
              * Format: "LMT:" (4) + "hh:mm:ss" (8) + " " (1) + "DAY" (3) = 16. */
-            if (!oled_splash_done) {
-                if ((millis() - oled_splash_ms) >= 4500UL) {
-                    oled_splash_done = true;
-                    /* The splash used draw2x2String (a 2x tile-doubled font)
-                     * for the big GPSDO across rows 0-1, plus rows 3/5/7.
-                     * clear() alone sometimes leaves tile remnants, so:
-                     *   1. restore the normal 8x8 font (undo 2x2 state),
-                     *   2. clear the whole panel,
-                     *   3. blank every one of the 8 text rows explicitly,
-                     *   4. invalidate the full row cache so the operating
-                     *      screen redraws each row from scratch. */
-                    if (xSemaphoreTake(xWireMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-                        s_oled.setFont(u8x8_font_chroma48medium8_r);
-                        s_oled.clear();
-                        for (uint8_t r = 0; r < 8; r++) {
-                            s_oled.setCursor(0, r);
-                            s_oled.print("                ");  /* 16 spaces */
-                        }
-                        xSemaphoreGive(xWireMutex);
-                    }
-                    memset(oled_prev, 0, sizeof(oled_prev));
-                }
-                /* Still showing splash — don't touch row 0 */
-            } else {
-                /* LMT clock — computed every second */
+            {
                 char row0[17];
                 if (snap_g.valid) {
                     uint8_t lh, lm, ls, ld, lmo;
@@ -4451,6 +4443,8 @@ void vDisplayTask(void *pvParameters)
 
                 oled_set_line(7, phase_line);
             }
+
+            } /* oled_splash_done */
 
             xSemaphoreGive(xWireMutex);
         }
