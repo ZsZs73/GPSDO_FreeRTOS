@@ -1,7 +1,7 @@
 /*
  * gpsdo_build.h — which binary is actually running?
  *
- * Part of GPSDO FreeRTOS v1.07
+ * Part of GPSDO FreeRTOS
  *
  * WHY THIS EXISTS
  * ---------------
@@ -50,15 +50,14 @@ uint32_t fw_image_crc32(void);
  * stops the firmware from linking is a fault. */
 uint32_t fw_image_bytes(void);
 
-/* The compile stamp, "compiled YYYY-MM-DD HH:MM:SS  build N", filled once at
+/* The compile stamp, "compiled YYYY-MM-DD HH:MM:SS", filled once at
  * boot by the sketch and empty until then.
  *
- * IT HAS TO COME FROM THE SKETCH. __DATE__ and __TIME__ are baked into whichever
- * translation unit mentions them, and the sketch is the only one the builder is
- * forced to recompile (that is what gpsdo_build_id.h is for). Composing it there and
- * publishing it here gives the banner and the V command ONE string rather than
- * two that can drift apart - and lets the tuner ask for it on connect instead of
- * having to have caught the boot banner as it scrolled past. */
+ * __DATE__ and __TIME__ identify when the sketch was compiled, which may be
+ * earlier than the final firmware build when cached object files are reused.
+ * Composing the stamp once gives the banner and the V command one shared
+ * string, and lets the tuner request it on connect. The flash-image CRC is
+ * the identifier for the actual running binary. */
 #define FW_STAMP_MAX 48
 extern char g_fw_stamp[FW_STAMP_MAX];
 

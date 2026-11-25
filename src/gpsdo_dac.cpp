@@ -1,7 +1,7 @@
 /*
  * gpsdo_dac.cpp — control-voltage output: PWM or sigma-delta.
  *
- * Part of GPSDO FreeRTOS v1.07
+ * Part of GPSDO FreeRTOS
  * See gpsdo_dac.h for why this layer exists and what the two write widths mean.
  */
 #include <Arduino.h>

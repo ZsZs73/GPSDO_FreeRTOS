@@ -1,7 +1,7 @@
 /* ======================================================================
  * gpsdo_flash_ring.h  —  wear-levelled persistence ring
  *
- * Part of GPSDO FreeRTOS v1.07
+ * Part of GPSDO FreeRTOS
  *
  * Purpose
  * -------

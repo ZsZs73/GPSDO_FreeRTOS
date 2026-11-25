@@ -1,6 +1,6 @@
 /* ======================================================================
  * gpsdo_live_store.cpp  —  live-data persistence over the flash ring buffer
- * Part of GPSDO FreeRTOS v1.07
+ * Part of GPSDO FreeRTOS
  * See gpsdo_live_store.h for the design and payload layout.
  * ====================================================================== */
 

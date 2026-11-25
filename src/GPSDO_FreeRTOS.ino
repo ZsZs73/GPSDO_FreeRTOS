@@ -1,7 +1,7 @@
 /**
  * GPSDO_FreeRTOS.ino — Main entry point — hardware init and FreeRTOS scheduler start
  *
- * Part of GPSDO FreeRTOS v1.07
+ * Part of GPSDO FreeRTOS
  * Author:   J. M. Niewiński
  * GitHub:   https://github.com/jmnlabs/GPSDO_FreeRTOS
  * Based on: GPSDO v0.06c by André Balsa
@@ -41,11 +41,6 @@
 #include "gpsdo_state.h"
 #include "gpsdo_health.h"
 #include "gpsdo_build.h"
-/* Not used for anything except its own existence: including it is what
- * makes the Arduino builder recompile this file, so __DATE__ below is the
- * date of THIS build and not of whenever the sketch last changed. See
- * gpsdo_build_id.h — and the CRC in the banner, which cannot be stale either way. */
-#include "gpsdo_build_id.h"
 #include "gpsdo_log.h"
 #include "gpsdo_hw.h"
 #include "gpsdo_config_load.h"
@@ -198,7 +193,7 @@ void setup()
 #endif
 
     OUT_SERIAL.println("\r\n================================================");
-    /* Build stamp in the banner: GPSDO vX.YY-rtos compiled YYYY-MM-DD HH:MM:SS.
+    /* Build stamp in the banner: GPSDO vX.YYzz compiled YYYY-MM-DD HH:MM:SS.
      * __DATE__ is "Mmm dd yyyy" (day space-padded), __TIME__ "HH:MM:SS" — both
      * resolved at compile time, no RTC needed. Digits read by hand: sscanf is
      * not guaranteed under Newlib Nano without scanf support enabled. */
@@ -219,8 +214,8 @@ void setup()
         /* Composed once into the shared stamp so the banner here and the V
          * command print the same characters — see gpsdo_build.h. */
         snprintf(g_fw_stamp, sizeof(g_fw_stamp),
-                 "compiled %04d-%02d-%02d %02d:%02d:%02d  build %d",
-                 yr, mo, dy, hh, mi, ss, (int)BUILD_SERIAL);
+                 "compiled %04d-%02d-%02d %02d:%02d:%02d",
+                 yr, mo, dy, hh, mi, ss);
         OUT_SERIAL.print(PROGRAM_NAME " " PROGRAM_VERSION " ");
         OUT_SERIAL.println(g_fw_stamp);
     }
@@ -240,6 +235,8 @@ void setup()
                                  (unsigned long)n);
         else   OUT_SERIAL.println("image CRC32 unavailable (linker symbols absent)");
     }
+    OUT_SERIAL.println("Fork by ZsZs73, with ChatGPT (OpenAI)");
+    OUT_SERIAL.println("https://github.com/ZsZs73/GPSDO_FreeRTOS");
     OUT_SERIAL.println("FreeRTOS port by J. M. Niewinski  with Claude, GLM-5.3 Max & Qwen3.8-Max AI");
     OUT_SERIAL.println("https://github.com/jmnlabs/GPSDO_FreeRTOS");
     OUT_SERIAL.println("Inspired by GPSDO v0.06c by " ORIG_AUTHOR_NAME);

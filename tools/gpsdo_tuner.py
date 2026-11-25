@@ -55,7 +55,7 @@ import math
 # against newer firmware silently mis-parses telemetry and writes commands the
 # board no longer understands, which is a confusing way to lose an evening.
 # Bump this whenever the firmware version changes, even if nothing here moved.
-TOOL_VERSION = "1.07"
+TOOL_VERSION = "1.08zz"
 from collections import deque, defaultdict
 from array import array
 from bisect import bisect_left
@@ -1053,7 +1053,7 @@ class GpsdoTuner(QMainWindow):
         # Firmware identity, filled from the V reply. Kept as separate fields
         # so a board that answers only part of it still shows what it did answer.
         self._fw_ver = self._fw_date = self._fw_time = ""
-        self._fw_build = self._fw_crc = ""
+        self._fw_crc = ""
         self._fw_match = True
 
         # Unit-wide discipline state is deliberately separate from the active
@@ -2133,8 +2133,6 @@ class GpsdoTuner(QMainWindow):
         if not self._fw_ver:
             return
         bits = [f"firmware v{self._fw_ver}"]
-        if self._fw_build:
-            bits.append(f"build {self._fw_build}")
         if self._fw_date:
             # Seconds are noise at a glance; the CRC settles any real ambiguity.
             bits.append(f"{self._fw_date} {self._fw_time[:5]}".strip())
@@ -2153,7 +2151,7 @@ class GpsdoTuner(QMainWindow):
             # A new board may be a different binary; forget the old identity so
             # a stale build number cannot survive a reconnect.
             self._fw_ver = self._fw_date = self._fw_time = ""
-            self._fw_build = self._fw_crc = ""
+            self._fw_crc = ""
             self._fw_match = True
 
         if self._logfile is not None:
@@ -2277,25 +2275,23 @@ class GpsdoTuner(QMainWindow):
                 self._ll_active = False
                 self._absorb_ll_block("\n".join(self._ll_buf))
             return
-        # Firmware version banner, e.g. "GPSDO v1.06-rtos compiled 2026-09-02
-        # 09:46:31  build 27". Compared against the release this tuner was
+        # Firmware version banner, e.g. "GPSDO v1.08zz compiled 2026-11-25
+        # 13:00:00". Compared against the release this tuner was
         # written for; a mismatch is reported once and not treated as fatal,
         # because an older board is still worth talking to — the operator just
         # needs to know why something might read oddly.
         #
-        # The compile stamp and the build serial are optional on purpose: an
-        # older firmware answers V with the name and version alone, and this has
-        # to keep working against it. Everything past the version is captured
-        # only if the board offered it.
+        # The compile stamp is optional: older firmware may answer V with
+        # the name and version alone. Legacy build numbers are accepted but
+        # ignored. The image CRC identifies the actual running binary.
         m_ver = re.match(r"\s*GPSDO\s+v(\d+\.\d+)(\S*)"
                          r"(?:\s+compiled\s+(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2}))?"
-                         r"(?:\s+build\s+(\d+))?", line)
+                         r"(?:\s+(?:build\s+|b)\d+)?", line)
         if m_ver:
-            fw = m_ver.group(1)
-            self._fw_ver   = fw + (m_ver.group(2) or "")
+            fw = m_ver.group(1) + (m_ver.group(2) or "")
+            self._fw_ver   = fw
             self._fw_date  = m_ver.group(3) or ""
             self._fw_time  = m_ver.group(4) or ""
-            self._fw_build = m_ver.group(5) or ""
             self._fw_match = (fw == TOOL_VERSION)
             self._refresh_fw_status()
             if not self._fw_match:

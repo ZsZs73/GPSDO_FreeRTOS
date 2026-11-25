@@ -1,7 +1,7 @@
 /**
  * gpsdo_cli.cpp — vCliTask — Serial / Bluetooth command line interface
  *
- * Part of GPSDO FreeRTOS v1.07
+ * Part of GPSDO FreeRTOS
  * Author:   J. M. Niewiński
  * GitHub:   https://github.com/jmnlabs/GPSDO_FreeRTOS
  * Based on: GPSDO v0.06c by André Balsa
@@ -577,6 +577,8 @@ static void dispatch(char *line)
             else   snprintf(b, sizeof(b), "image CRC32 unavailable");
             cli_putln(b);
         }
+        cli_putln("Fork by ZsZs73, with ChatGPT (OpenAI)");
+        cli_putln("https://github.com/ZsZs73/GPSDO_FreeRTOS");
         cli_putln("FreeRTOS port & algorithms: J. M. Niewinski (jmnlabs)");
         cli_putln("https://github.com/jmnlabs/GPSDO_FreeRTOS");
         cli_putln("Programming assistants: Claude Opus 5, GLM-5.3 Max, Qwen3.8-Max");
