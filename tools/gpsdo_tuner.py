@@ -11,10 +11,10 @@ detector calibration as direct controls —
 so each builder can trim the loop to their own OCXO and phase detector instead of
 chasing a single set of compile-time defaults that can never suit every board.
 
-Every parameter is read back from the firmware before you touch it, written live
-with a single click, and can be reverted from EEPROM (`ER`) or committed with
-`ES`. The controls are deliberately direct: this is a bench tuning tool for people
-who know their hardware, not a guard-railed appliance.
+Read back parameters before editing. Accepted changes to the active algorithm
+are saved automatically by the firmware. Manual LTIC calibration edits have
+different persistence rules; see TUNER.md and prefer LC for calibration.
+The controls are deliberately direct: this is a bench tuning tool.
 
 Credits
 -------
@@ -41,7 +41,7 @@ Dependencies:  pip install pyserial pyqtgraph PySide6
 
 Usage:  python gpsdo_tuner.py
 
-Full docs: doc/gpsdo_tuner_EN.md (also PL, ES).
+Full docs: TUNER.md in the repository root.
 """
 
 import sys
@@ -118,18 +118,14 @@ def theme_colours(widget):
 # verb with no argument to READ (it prints the value), or with an argument to
 # WRITE. The GUI uses exactly the same grammar so the two never drift apart.
 #
-# LTIC calibration:        LNV/LZO/LRN <value>,  LPOL -1|0|1,  LCV <value>
-# LTIC thresholds:         LAT (acq ns), LIV (lock interval s)
+# LTIC calibration:        LNV/LZO/LRN <value>, LPOL -1|0|1
 # ------------------------------------------------------------------------------
 
 # LTIC calibration verbs and their sensible ranges (lo, hi, decimals)
 LTIC_CAL = {
     "LNV": ("ns_per_volt (ns/V)", 0.0, 1e6, 3),
     "LZO": ("zero_offset (V)", 0.0, 3.3, 4),
-    "LRN": ("range_ns (ns) — not self-learn", 0.0, 1e9, 2),
-    "LCV": ("centre_v (V)", 0.0, 3.3, 3),
-    "LAT": ("acq_thresh (ns)", 1.0, 5000.0, 2),
-    "LIV": ("lock_interval (s)", 1.0, 3600.0, 0),
+    "LRN": ("range_ns (ns)", 0.0, 1e9, 2),
 }
 
 # Visible span of the live plots, as (label, seconds); 0 means "everything held".
@@ -143,28 +139,19 @@ PLOT_SPANS = [("1 min", 60), ("5 min", 300), ("15 min", 900),
 PLOT_SPAN_DEFAULT = "5 min"
 
 # Which telemetry field feeds each of the two upper plots, per algorithm family.
-# Algorithm 11 uses the direct LTIC phase view; under Algorithm 0 those two panes would sit empty for the whole session. Drift
-# and Vctl are the informative pair there: drift is what the self-learning
-# feed-forward is doing, Vctl is the voltage actually reaching the OCXO. PWM was
-# the obvious alternative for the second pane but carries the same information as
-# Vctl — same signal either side of the RC — so it would waste a window.
+# Algorithm 0 disciplines frequency only, but the firmware still reports dph
+# when LTIC calibration and measurements are available. Plot it as a diagnostic
+# to observe initial PPS alignment and subsequent drift, not as loop feedback.
 PLOT_SERIES = {
     "ltic": [("dph",    "Phase  dph (ns)",                        "#22aa44"),
              ("Vphase", "Detector Vphase (V) — ramp position",    "#2277cc")],
-    "pid":  [("drift",  "Learned drift (LSB) — LRN feed-forward", "#22aa44"),
-             ("Vctl",   "Control voltage Vctl (V)",               "#2277cc")],
-    # Algorithm 12 does not use the self-learning feed-forward, and its phase
-    # comes straight from the detector rather than through a loop filter, so
-    # neither pair above describes it. The top pane shows the phase it is
-    # actually accumulating.
+    "primitive": [("dph", "Phase dph (ns) — diagnostic only",     "#22aa44"),
+                  ("Vctl", "Control voltage Vctl (V)",           "#2277cc")],
+    # Algorithm 12: the phase actually used by the accumulator, and Vctl.
     "mlacc": [("ph",     "Phase error (ns, LTIC detector)",        "#22aa44"),
               ("Vctl",   "Control voltage Vctl (V)",               "#2277cc")],
-    # Algorithm 13 fell through to "pid" and so showed the LRN feed-forward
-    # drift, a series it never emits: an empty pane labelled as if it meant
-    # something. What it has instead is an ESTIMATE of the phase, which is the
-    # one number the filter exists to produce. Vphase underneath it, with the
-    # band guides, because the question this loop most often raises is whether
-    # the detector is alive at all.
+    # Algorithm 13 shows measured phase and the Kalman estimate together,
+    # with detector voltage underneath to reveal invalid or railed readings.
     # ...and then showed ONLY the estimate, which is the opposite mistake and a
     # more flattering one. An estimate is what the filter believes after it has
     # removed the detector's white noise: on the 03/04.09 overnight capture it
@@ -208,19 +195,14 @@ PLOT_OVERLAY = {
 }
 
 # Algorithm 11 (LTIC-Lars) parameters: verb -> (label, lo, hi, decimals).
-# These share the LTIC tab, shown when algorithm 11 is active. Saved by ES LTIC
-# alongside the algo-10 block. gain is board-specific (see firmware note).
-# Every label carries its unit, or says plainly that the value has none. Half
-# of them used to leave it to the reader, and "LTO — tic_offset ADC" beside
-# "LZO — zero_offset V" is how the same physical point ended up held in two
-# units that disagreed by 37 ns. LTO and LTR are VOLTS now (the firmware still
-# stores ADC counts; only the face changed).
+# Writes require Algorithm 11 to be active and are saved automatically.
+# LTO remains a firmware command for a reserved, unused value; it is not
+# a tuning control. LTR takes volts (stored as ADC counts in the firmware).
 LARS_PARAMS = {
     "LG":  ("gain (LSB/ns)",   0.0, 10000.0, 3),
     "LD":  ("damping (ratio)", 0.0, 1000.0,  3),
     "LTC": ("time_const (s)",  1.0, 600.0,   0),
     "LFD": ("filter_div (x)",  1.0, 100.0,   0),
-    "LTO": ("tic_offset (V)",  0.0, 3.3,     4),
     "LPL": ("lock_ns_lim (ns)",1.0, 10000.0, 0),
     "LPF": ("lock_factor (x)", 1.0, 100.0,   0),
     "LTK": ("temp_coeff (LSB/ADC step)", -32000.0, 32000.0, 0),
@@ -235,7 +217,6 @@ LARS_FIELD_NAMES = {
     "LD":  "damping",
     "LTC": "time_const_s",
     "LFD": "filter_div",
-    "LTO": "tic_offset",
     "LPL": "lock_ns_lim",
     "LPF": "lock_factor",
     "LTK": "temp_coeff",
@@ -243,9 +224,8 @@ LARS_FIELD_NAMES = {
 }
 
 # Algorithm 12 (multi-level accumulator, after Alan Cashin) parameters:
-# verb -> (label, lo, hi, decimals). The per-level limit table (MLP/MLS) is
-# 22 values and is edited via CLI (ML lists it); only the scalar tuning is
-# exposed as spinboxes here. Saved by ES ALGO12. gain is board-specific.
+# verb -> (label, lo, hi, decimals). Eleven per-level limits are exposed
+# separately below (MLP; ML lists them). Accepted writes are saved automatically.
 MLACC_PARAMS = {
     "MG":  ("gain (LSB/ns)", 0.0, 10000.0, 3),
     "MR":  ("run level",     0.0,    10.0, 0),
@@ -679,10 +659,10 @@ class TelemetryParser:
     # have to know the firmware. Not a filter — see parse_state: a word missing
     # from this table is displayed without a hint, never dropped.
     STATE_HINT = {
-        # LTIC loops (algorithms 10 and 11)
+        # DPLL retained for older captures; PLL is also emitted by Algorithm 0.
         "ACQ":      "acquiring",
-        "DPLL":     "phase tracking (algo 10)",
-        "PLL":      "phase tracking (algo 11)",
+        "DPLL":     "phase tracking (legacy)",
+        "PLL":      "tracking",
         "LOCK":     "locked",
         # algorithm 12 holds in several distinct ways and saying which one
         # matters when nothing is moving
@@ -777,44 +757,18 @@ class TelemetryParser:
         return float(m.group(1)) if m else None
 
     def parse_ll(self, text):
-        """Parse an LL read-back block into {stage: {Kp,Ki,Kd,IL}, cal:{...}}.
+        """Extract the current shared LTIC calibration from LL output.
 
-        The firmware prints LL with one field per line — the ACQ/DPLL/LOCK label
-        appears with its Kp on one line, then Ki, Kd, IL each follow on their own
-        lines. So this scans line by line, tracking which stage the Kp most
-        recently named, and files the following Ki/Kd/IL under it. It also picks
-        up the cal fields (LNV/LZO/LRN/...) wherever they land.
+        The firmware may print one field per line or several on one line.
+        No algorithm-specific state or obsolete threshold fields are needed.
         """
-        out = {"ACQ": {}, "DPLL": {}, "LOCK": {}, "cal": {}}
-        current = None
-        for raw in text.splitlines():
-            line = raw.strip()
-            # a stage line names the stage and carries its Kp
-            m = re.match(r"(ACQ|DPLL|LOCK):\s*Kp=([-+]?[\d.]+)", line, re.IGNORECASE)
-            if m:
-                current = m.group(1).upper()
-                out[current]["Kp"] = float(m.group(2))
-                continue
-            # Ki/Kd/IL on their own lines belong to the current stage
-            if current:
-                m = re.match(r"(Ki|Kd|IL)=([-+]?[\d.]+)", line, re.IGNORECASE)
-                if m:
-                    out[current][m.group(1)] = float(m.group(2))
-                    if m.group(1).upper() == "IL":
-                        current = None   # IL is the last field of a stage
-                    continue
-            # cal / threshold / polarity fields, wherever they appear
-            for key, rx in (("LNV", r"LNV=([-+]?[\d.]+)"),
-                            ("LZO", r"LZO=([-+]?[\d.]+)"),
-                            ("LRN", r"LRN=([-+]?[\d.]+)"),
-                            ("LAT", r"LAT=([-+]?[\d.]+)"),
-                            ("LIV", r"LIV=([-+]?\d+)"),
-                            ("LPOL", r"LPOL=([-+]?\d+)"),
-                            ("LCV", r"LCV=([-+]?[\d.]+)")):
-                m = re.search(rx, line, re.IGNORECASE)
-                if m:
-                    out["cal"][key] = float(m.group(1))
-        return out
+        cal = {}
+        for key, val in re.findall(
+                r"\b(LNV|LZO|LRN|LPOL)\s*=\s*([-+]?\d+(?:\.\d+)?)",
+                text, re.IGNORECASE):
+            cal[key.upper()] = float(val)
+        return cal
+
 
 class SerialWorker(QThread):
     line_received = Signal(str)
@@ -967,8 +921,6 @@ class GpsdoTuner(QMainWindow):
         self._csv_rows = 0
         self._csv = CsvRowBuilder()
         self._monitor_lines = 0
-        self._ll_buf = []
-        self._ll_active = False
 
         # widgets that read-back panels populate (verb -> spinbox)
         self.cal_boxes = {}      # verb -> spinbox
@@ -1243,8 +1195,7 @@ class GpsdoTuner(QMainWindow):
         return s
 
     def _tab_lars(self):
-        """Algorithm 11 (LTIC-Lars) parameters on their own tab, mirroring the
-        algo-10 LTIC tab for a consistent view."""
+        """Algorithm 11 (LTIC-Lars) parameters."""
         w = QWidget()
         g = QGridLayout(w)
         row = 0
@@ -1271,15 +1222,12 @@ class GpsdoTuner(QMainWindow):
 
         read11 = QPushButton("Read all (LG/LD/…)")
         read11.clicked.connect(self.read_lars_params)
-        g.addWidget(read11, row, 0, 1, 2)
-        saveb = QPushButton("Save (ES LTIC)")
-        saveb.clicked.connect(lambda: self.confirm_send(
-            "ES LTIC", "Save LTIC + Lars params to the flash ring?"))
-        g.addWidget(saveb, row, 2, 1, 2); row += 1
+        g.addWidget(read11, row, 0, 1, 2); row += 1
 
         note = QLabel("gain=0 means auto from CT calibration; set a non-zero LG "
                       "for a manual scale. Trend: ACQ=freq-led, PLL=phase, "
-                      "LOCK=locked. Saved together with LTIC by ES LTIC.")
+                      "LOCK=locked. Select LA 11 before editing; accepted "
+                      "changes are saved automatically.")
         note.setWordWrap(True)
         note.setStyleSheet(f"color:{theme_colours(w)['muted']}; font-size:11px;")
         g.addWidget(note, row, 0, 1, 6); row += 1
@@ -1368,10 +1316,6 @@ class GpsdoTuner(QMainWindow):
         listb = QPushButton("List (ML)")
         listb.clicked.connect(lambda: self.worker.send("ML"))
         acts.addWidget(listb)
-        saveb = QPushButton("Save (ES ALGO12)")
-        saveb.clicked.connect(lambda: self.confirm_send(
-            "ES ALGO12", "Save algo-12 parameters to the flash ring?"))
-        acts.addWidget(saveb)
         acts.addStretch(1)
         actw = QWidget(); actw.setLayout(acts)
         g.addWidget(actw, row, 0, 1, 6); row += 1
@@ -1382,6 +1326,8 @@ class GpsdoTuner(QMainWindow):
             "takes the scale from the CT calibration. run level forces a "
             "correction when reached, whatever the limits say. There is no time "
             "constant to set: the error picks its own averaging time.\n"
+            "Select LA 12 before editing; accepted changes, including limits, "
+            "are saved automatically.\n"
             "UNTUNED — only the 128 s limit was ever derived (125 ns, from "
             "10 MHz +/-0.01 Hz); Alan describes the rest as arbitrary.")
         note.setWordWrap(True)
@@ -1452,7 +1398,8 @@ class GpsdoTuner(QMainWindow):
             "manual command box at the bottom of the window. Most parameter "
             "verbs READ when given no argument and WRITE when given one "
             "(e.g. <b>LG</b> shows the gain, <b>LG 0.3</b> sets it). "
-            "Nothing is persistent until you run <b>ES</b>.")
+            "Algorithm tuning changes are saved automatically when accepted. "
+            "Manual LTIC calibration edits have separate persistence rules.")
         intro.setWordWrap(True)
         intro.setTextFormat(Qt.RichText)
         intro.setStyleSheet(f"color:{theme_colours(w)['muted']}; font-size:11px;")
@@ -1486,10 +1433,8 @@ class GpsdoTuner(QMainWindow):
             ("Reporting", [
                 ("RH / RD",     "Report format: human readable / tab delimited"),
                 ("RP / RR",     "Report pause / resume"),
-                ("",            "  Same as RP / RR, but you do not have to get a"),
-                ("",            "  command in edgeways while reports scroll past."),
-                ("",            "  A bare ESC toggles; ESC followed by [ or O is"),
-                ("",            "  an arrow key and is ignored."),
+                ("",            "  Also available as quick buttons below. Pausing"),
+                ("",            "  reports does not stop discipline."),
                 ("TL 0|1",      "Per-task CPU load on the telemetry line, as a"),
                 ("",            "  TL: field at the end of the sensor row. Off at"),
                 ("",            "  every boot and never stored - it is a bench"),
@@ -1500,8 +1445,7 @@ class GpsdoTuner(QMainWindow):
                 ("CS",          "Correction statistics: RMS of the loop's own"),
                 ("",            "  corrections over the last 100 / 1k / 10k / 100k"),
                 ("",            "  CORRECTIONS - not seconds, because the rate"),
-                ("",            "  depends on the algorithm (algo 11 steers once a"),
-                ("",            "  second, algo 10 once per LIV). CS measures the"),
+                ("",            "  depends on the algorithm. CS measures the"),
                 ("",            "  interval and prints what the windows span."),
                 ("",            "  Also in fractional frequency once CT has run."),
                 ("",            "  Counted only while locked and not calibrating."),
@@ -1520,15 +1464,10 @@ class GpsdoTuner(QMainWindow):
                 ("",            "  and the flash ring use, the fraction between them,"),
                 ("",            "  one step in uHz and fractional frequency for both"),
                 ("",            "  widths, and the commanded Vctl beside the measured"),
-                ("",            "  one. They are compared: more than half a volt apart"),
-                ("",            "  and it says so, because that is the only evidence"),
-                ("",            "  the firmware has that the jumper and the setting"),
-                ("",            "  disagree. It cannot see the jumper."),
-                ("DAC PWM",     "Select the output path. All three are compiled in;"),
-                ("DAC DITH",    "  the JUMPERS switch the signal and this tells the"),
-                ("DAC EXT",     "  firmware which path it is steering, so the step"),
-                ("",            "  size, the telemetry and the fine path describe what"),
-                ("",            "  is actually connected. Auto-saved (ES ALGO)."),
+                ("",            "  one. The report warns when the difference exceeds"),
+                ("",            "  half a volt."),
+                ("DAC PWM",     "Select plain PWM or dithered PWM on PB9."),
+                ("DAC DITH",    "  Accepted changes are saved automatically."),
                 ("",            "  Unset defaults to DITH. PWM and DITH share PB9, so"),
                 ("",            "  choosing PWM does not tear the DMA down - it writes"),
                 ("",            "  the same code with the low 8 bits cleared, which is"),
@@ -1547,13 +1486,14 @@ class GpsdoTuner(QMainWindow):
                 ("AP",          "Arm picDIV (resync the divider to 1PPS)"),
             ]),
             ("Calibration", [
-                ("C",           "Auto-calibration: centre the PWM"),
                 ("CT",          "Calibrate OCXO control: measures shared plant gain K"),
                 ("",            "  and derives the control scaling used by the discipline loops"),
                 ("LC",          "LTIC self-calibrate: ns/V, zero offset, range"),
                 ("LL",          "List all LTIC parameters and state"),
                 ("LNV / LZO / LRN", "Calibration: ns per volt, zero-offset V, range ns"),
-                ("LPOL [-1/0/1]", "PWM->phase polarity (0 = auto-detect)"),
+                ("LPOL [-1/0/1]", "PWM->phase polarity (0 = not set; run LC)"),
+                ("",            "  LNV/LZO directly change RAM only. LRN/LPOL"),
+                ("",            "  request a hardware-calibration save. Prefer LC."),
                 ("SAW 0|1",     "Sawtooth (qErr) correction on/off. With no argument"),
                 ("",            "  it also reports the receiver's own mode bit and how"),
                 ("",            "  often the paired lookup found its pulse. A paired"),
@@ -1567,10 +1507,8 @@ class GpsdoTuner(QMainWindow):
                 ("LD [val]",    "Damping"),
                 ("LTC [s]",     "Loop time constant (1-600 s)"),
                 ("LFD [n]",     "Filter divisor — pre-filter constant = LTC / this"),
-                ("LTO [V]",     "TIC offset: phase target, in VOLTS. Stored as ADC"),
-                ("",            "  counts; the reply prints both. This is the same"),
-                ("",            "  physical point as LZO on algo 10 — if the two"),
-                ("",            "  disagree, the loops are aiming at different zeros."),
+                ("LTO [V]",     "Reserved stored offset, not used by the loop."),
+                ("",            "  The actual phase reference comes from LC/LZO."),
                 ("LPL [ns]",    "Lock phase limit — the window width"),
                 ("LPF [n]",     "Lock factor: window must hold for LPF x LTC seconds"),
                 ("LTK [val]",   "Temperature coefficient feed-forward (0 = off)"),
@@ -1601,7 +1539,7 @@ class GpsdoTuner(QMainWindow):
                 ("",            "  noise alone triggers. Every per-level"),
                 ("",            "  multiplier follows from it. Default 3600."),
                 ("ML",          "List gain, run level, limit source and limits"),
-                ("ES ALGO12",   "Save the algo-12 block to the flash ring"),
+                ("",            "  Accepted tuning changes are saved automatically."),
                 ("",            ""),
                 ("",  "After Alan Cashin (MIS42N). Input is phase in ns from"),
                 ("",  "the LTIC detector — about 1 ns, against 100 ns for the"),
@@ -1647,15 +1585,14 @@ class GpsdoTuner(QMainWindow):
                 ("",            "  GPS harder, longer leans on the oscillator."),
                 ("",            "  Also sets the patience of the stall check:"),
                 ("",            "  five horizons far out and the picDIV is re-armed."),
-                ("",            "  KR/KQ/KT are saved on entry, in their own flash"),
-                ("",            "  ring record — no ES needed."),
+                ("",            "  Accepted tuning changes are saved automatically."),
                 ("",            "Holdover needs no setting: with no phase the"),
                 ("",            "  filter stops updating and keeps steering from"),
                 ("",            "  frequency and aging. The trend shows HOLD."),
                 ("",            ""),
             ]),
             ("Storage (flash ring)", [
-                ("ES [obj]",    "Save settings. Group: TZ / LTIC / FLAGS / ALGO12 / ALGO / PO"),
+                ("ES [obj]",    "Save settings. Group: TZ / FLAGS / ALGO / PO"),
                 ("ER",          "Recall settings from the ring"),
                 ("EE",          "Erase settings (back to defaults)"),
                 ("EW",          "Flash wear stats: erase cycles and slots used"),
@@ -1767,10 +1704,16 @@ class GpsdoTuner(QMainWindow):
         readb = QPushButton("Read (LL)")
         readb.clicked.connect(lambda: self.worker.send("LL"))
         g.addWidget(readb, row, 0)
-        saveb = QPushButton("Save (ES LTIC)")
-        saveb.clicked.connect(lambda: self.confirm_send(
-            "ES LTIC", "Save LTIC calibration to the flash ring?"))
-        g.addWidget(saveb, row, 1, 1, 2)
+        row += 1
+
+        calnote = QLabel(
+            "Prefer LC (manual command) for measured, saved calibration. "
+            "LNV and LZO edits change RAM directly; LRN and LPOL request "
+            "a save of the shared hardware calibration record. "
+            "There is no separate LTIC save command.")
+        calnote.setWordWrap(True)
+        calnote.setStyleSheet(f"color:{theme_colours(w)['muted']}; font-size:11px;")
+        g.addWidget(calnote, row, 0, 1, 3)
         row += 1
 
         plant = QGroupBox("OCXO plant calibration (CT)")
@@ -1875,12 +1818,14 @@ class GpsdoTuner(QMainWindow):
     def _build_command_row(self):
         row = QHBoxLayout()
         self.cmd_edit = QLineEdit()
-        self.cmd_edit.setPlaceholderText("Type any firmware command (e.g. LL, KL, ES LTIC) and Enter")
+        self.cmd_edit.setPlaceholderText("Type any firmware command (e.g. LL, KL, RP) and Enter")
         self.cmd_edit.returnPressed.connect(self.send_manual)
         send = QPushButton("Send")
         send.clicked.connect(self.send_manual)
-        for q in ("LL", "H", "SAW", "WU"):
+        for q, tip in (("LL", "Read LTIC calibration"), ("H", "Firmware help"),
+                       ("RP", "Pause periodic reports"), ("RR", "Resume periodic reports")):
             b = QPushButton(q)
+            b.setToolTip(tip)
             b.setMaximumWidth(52)
             b.clicked.connect(lambda _, cc=q: self.worker.send(cc))
             row.addWidget(b)
@@ -1951,10 +1896,8 @@ class GpsdoTuner(QMainWindow):
     def _set_active_algo(self, algo):
         """Track the active algorithm from telemetry and retitle the plots.
 
-        Algorithm 11 uses the LTIC phase view; Algorithm 0 uses the generic view. Leaving
-        the phase and detector panes up under a PID algorithm gives two panes
-        that stay empty for the whole session, so they are repointed at drift
-        and Vctl instead and the titles follow."""
+        Algorithm 0 shows diagnostic LTIC phase and control voltage;
+        Algorithms 11–13 show the quantities relevant to their control loops."""
         if algo == self._active_algo:
             return
         self._active_algo = algo
@@ -1964,7 +1907,7 @@ class GpsdoTuner(QMainWindow):
         if self._active_algo in (10, 11): return "ltic"
         if self._active_algo == 12:        return "mlacc"
         if self._active_algo == 13:        return "kalman"
-        return "pid"
+        return "primitive"
 
     def _apply_plot_series(self):
         """Point the two upper curves at the fields that suit the active family
@@ -2082,7 +2025,7 @@ class GpsdoTuner(QMainWindow):
         seq = []
         seq.append("V")                  # firmware version — checked against TOOL_VERSION
         seq.append("LL")                 # LTIC detector calibration fields
-        seq += list(LARS_PARAMS.keys())  # algo 11: LG/LD/LTC/LFD/LTO/LPL/LPF/LTK/LTR
+        seq += list(LARS_PARAMS.keys())  # algo 11 tuning parameters
         seq += list(MLACC_PARAMS.keys()) # algo 12 scalars
         # Algorithm 13 and K are read on demand from their own tabs. Do not add
         # KR/KQ/KT/KC/KF/DAC here: startup telemetry should not compete with a
@@ -2255,25 +2198,16 @@ class GpsdoTuner(QMainWindow):
         # Track the active algorithm from the current Control: line or the
         # legacy Learn: line. The explicit Algo:N/algo=N field is primary;
         # PLL remains as a compatibility fallback for older Algorithm 11 logs.
-        m_algo = re.search(r"\bAlgo[:=](\d+)", line, re.IGNORECASE)
+        m_algo = re.search(r"\bAlgo[:=]\s*(\d+)", line, re.IGNORECASE)
         if m_algo:
             self._set_active_algo(int(m_algo.group(1)))
         elif st == "PLL":
             self._set_active_algo(11)
 
-        # Read-back blocks arrive one field per line, so accumulate them into a
-        # buffer from the header until the block ends, then parse the whole thing.
-        # The LL block starts at "LTIC ... parameters:" and ends at "state=";
-        # the LP block is the "Algo N" line plus its Ki/Kd/IL followers.
-        if "parameters:" in line and "LTIC" in line:
-            self._ll_buf = [line]
-            self._ll_active = True
-            return
-        if getattr(self, "_ll_active", False):
-            self._ll_buf.append(line)
-            if "state=" in line:               # end of the LL block
-                self._ll_active = False
-                self._absorb_ll_block("\n".join(self._ll_buf))
+        # LL now reports shared calibration only. Consume the fields as they
+        # arrive, without waiting for the removed algorithm-specific state= line.
+        if re.match(r"\s*(?:cal:\s*)?(?:LNV|LZO|LRN|LPOL)\s*=", line, re.IGNORECASE):
+            self._absorb_ll_block(line)
             return
         # Firmware version banner, e.g. "GPSDO v1.08zz compiled 2026-11-25
         # 13:00:00". Compared against the release this tuner was
@@ -2315,9 +2249,8 @@ class GpsdoTuner(QMainWindow):
         # "time_const_s=60", etc. Map the firmware field name back to its verb and
         # drop the value into the matching spinbox without echoing a write.
         # The pattern tolerates a trailing unit and a parenthesised gloss, for
-        # the reason spelled out under the algo-12 block below: LTO and LTR now
-        # answer "tic_offset=2.1104 V (2620 counts)" — volts at the face, ADC
-        # counts still in the settings block — and an end-anchored pattern would
+        # the reason spelled out under the algo-12 block below: LTR answers
+        # in volts with ADC counts in parentheses. An end-anchored pattern would
         # have dropped every one of those replies in silence, leaving the box
         # empty while the board was answering perfectly well.
         for verb, fname in LARS_FIELD_NAMES.items():
@@ -2383,9 +2316,8 @@ class GpsdoTuner(QMainWindow):
             return
 
     def _absorb_ll_block(self, block):
-        """Populate LTIC detector calibration from a full LL block."""
-        parsed = self.parser.parse_ll(block)
-        cal = parsed["cal"]
+        """Populate calibration fields from LL readback lines."""
+        cal = self.parser.parse_ll(block)
         for verb in LTIC_CAL:
             if verb in cal and verb in self.cal_boxes:
                 self.cal_boxes[verb].setValue(cal[verb])
