@@ -1097,11 +1097,15 @@ static bool ltic_display_phase(double *ns_out)
     double ns = ltic_phase_raw_ns(&valid, NULL);
 
     /* Do not present an uncalibrated fallback conversion as detector phase. */
-    if (g_ltic_cal.ns_per_volt <= 1.0f)
+    if (g_ltic_cal.ns_per_volt <= 1.0f ||
+        g_ltic_cal.zero_offset <= 0.001f)
         valid = false;
 
+    /* No correction when disabled or unavailable; never use a newer pulse's
+     * qErr to correct this accepted Vphase. */
+    const bool qerr_ok = g_qerr_enable && g_qerr_valid && s_ltic_qerr_valid;
     if (ns_out)
-        *ns_out = ns - (double)s_ltic_qerr_ns;
+        *ns_out = ns - (qerr_ok ? (double)s_ltic_qerr_ns : 0.0);
 
     return valid;
 }
@@ -1476,9 +1480,11 @@ buf[p++] = '\t';
 
 /* ---- Human-readable report ------------------------------------------- */
 
-static void control_progress_text(char *out, size_t n, const CtrlData_t *c)
+static void control_progress_text(char *out, size_t n, const CtrlData_t *c,
+                                  gpsdo_control_stage_t stage,
+                                  gpsdo_lock_state_t lock_state)
 {
-    switch (gpsdo_control_stage()) {
+    switch (stage) {
     case GPSDO_CONTROL_WARMUP:
         snprintf(out, n, "Control: OCXO warmup %us",
                  (unsigned)g_warmup_remaining);
@@ -1547,7 +1553,7 @@ static void control_progress_text(char *out, size_t n, const CtrlData_t *c)
 
     case GPSDO_CONTROL_DISCIPLINE:
     default:
-        switch (gpsdo_control_lock_state()) {
+        switch (lock_state) {
         case GPSDO_LOCK_PLCK:
             snprintf(out, n, "Control: discipline  Phase lock");
             break;
@@ -1563,9 +1569,11 @@ static void control_progress_text(char *out, size_t n, const CtrlData_t *c)
     }
 }
 
-static const char *control_status_short_text(const CtrlData_t *c)
+static const char *control_status_short_text(const CtrlData_t *c,
+                                             gpsdo_control_stage_t stage,
+                                             gpsdo_lock_state_t lock_state)
 {
-    switch (gpsdo_control_stage()) {
+    switch (stage) {
     case GPSDO_CONTROL_WAIT_GPS:
         return "WGPS";
     case GPSDO_CONTROL_WAIT_PPS:
@@ -1575,7 +1583,7 @@ static const char *control_status_short_text(const CtrlData_t *c)
     case GPSDO_CONTROL_HOLDOVER:
         return (c && c->holdover_auto) ? "AHOLD" : "MHOLD";
     case GPSDO_CONTROL_DISCIPLINE:
-        switch (gpsdo_control_lock_state()) {
+        switch (lock_state) {
         case GPSDO_LOCK_PLCK: return "D-PLCK";
         case GPSDO_LOCK_FLCK: return "D-FLCK";
         case GPSDO_LOCK_ACQ:
@@ -1591,7 +1599,10 @@ static const char *control_status_short_text(const CtrlData_t *c)
 }
 
 static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
-                                const CtrlData_t *c, const Uptime_t *u)
+                                const CtrlData_t *c, const Uptime_t *u,
+                                gpsdo_control_stage_t stage,
+                                gpsdo_lock_state_t lock_state,
+                                bool phase_valid, double phase_ns)
 {
     static char buf[SBUF_SIZE];
     int p = 0;
@@ -1624,7 +1635,7 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
      * once the selected algorithm actually owns the DAC. */
     {
         char ctl[64];
-        control_progress_text(ctl, sizeof(ctl), c);
+        control_progress_text(ctl, sizeof(ctl), c, stage, lock_state);
         p=sa(buf,p,ctl);
 
         if (g_calib_active) {
@@ -1636,7 +1647,7 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
             }
         }
     }
-    if (gpsdo_control_algorithm_active()) {
+    if (stage == GPSDO_CONTROL_DISCIPLINE) {
     if (c->active_algo >= 11 && c->active_algo <= 13) {
             /* algorithm number + short name, so the log says which loop is learning */
             const char *algo_name = "?";
@@ -1720,7 +1731,7 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
         ((c->avg_vdd_adc > 0) ? ((1.21 * 4096.0) / (double)c->avg_vdd_adc) : 3.3),
         3);
     p=sa(buf,p,"V  Freq:");
-    if (gpsdo_control_stage() == GPSDO_CONTROL_WARMUP) {
+    if (stage == GPSDO_CONTROL_WARMUP) {
         /* Warm-up measurements are intentionally hidden because they are
          * discarded at warm-up completion and are not valid qualification
          * data for the operator. */
@@ -1743,7 +1754,7 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
                         p=sd(buf,p,g_ocxo_volt,2); p=sa(buf,p,"V  ");
                         p=sd(buf,p,g_ocxo_curr,0); p=sa(buf,p,"mA");
 #ifdef GPSDO_LTIC
-    if (gpsdo_control_algorithm_active()) {
+    if (stage == GPSDO_CONTROL_DISCIPLINE) {
         p=sa(buf,p,"  Vphase:");
         p=sd(buf,p,(double)g_ltic_voltage,3);
         p=sa(buf,p,"V");
@@ -1751,7 +1762,7 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
         p=sa(buf,p," qErr:");
         if (!g_qerr_enable) {
             p=sa(buf,p,"off");
-        } else if (s_ltic_qerr_valid) {
+        } else if (g_qerr_valid && s_ltic_qerr_valid) {
             p=sd(buf,p,(double)s_ltic_qerr_ns,1);
             p=sa(buf,p,"ns");
         } else {
@@ -1759,13 +1770,10 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
         }
 
         {
-            double ph_ns = 0.0;
-            bool ok = ltic_display_phase(&ph_ns);
-
             if (g_ltic_cal.ns_per_volt > 1.0f) {
                 p=sa(buf,p," dph:");
-                if (ok) {
-                    p=sd(buf,p,ph_ns,1);
+                if (phase_valid) {
+                    p=sd(buf,p,phase_ns,1);
                     p=sa(buf,p,"ns");
                 } else {
                     p=sa(buf,p,"ovf");
@@ -1774,6 +1782,9 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
         }
         if (g_ltic_kept) p=sa(buf,p," LTIC:held");
     }
+#else
+    (void)phase_valid;
+    (void)phase_ns;
 #endif
     /* CPU load, appended LAST on purpose: every reader of this line — the
      * tuner, the log scrapers — searches for its field rather than anchoring at
@@ -2089,6 +2100,21 @@ void vDisplayTask(void *pvParameters)
         }
         uptime_snapshot(&snap_u);   /* pure function of the counter; no lock */
 
+        /* Qualify once per cycle, independently of serial/OLED output.
+         * In particular, observe non-discipline stages so holdover and
+         * calibration clear the qualification timers. Both outputs reuse
+         * the same lock state and the report reuses the same phase sample. */
+        const gpsdo_control_stage_t stage = gpsdo_control_stage();
+        double phase_ns = 0.0;
+        bool phase_valid = false;
+#ifdef GPSDO_LTIC
+        if (stage == GPSDO_CONTROL_DISCIPLINE)
+            phase_valid = ltic_display_phase(&phase_ns);
+#endif
+        const gpsdo_lock_state_t lock_state = gpsdo_control_lock_update(
+            stage, snap_c.active_algo, snap_f.full100, snap_f.avg100,
+            phase_valid, phase_ns);
+
         fast_led_active = snap_c.holdover_auto;
         /* ---- Alarm LED state machine ----
          *
@@ -2160,7 +2186,8 @@ void vDisplayTask(void *pvParameters)
                 if (bits & EVT_REPORT_TAB)
                     print_tab_report  (&snap_g, &snap_f, &snap_c, &snap_u);
                 else
-                    print_human_report(&snap_g, &snap_f, &snap_c, &snap_u);
+                    print_human_report(&snap_g, &snap_f, &snap_c, &snap_u,
+                                       stage, lock_state, phase_valid, phase_ns);
             }
         }
 
@@ -2338,7 +2365,7 @@ void vDisplayTask(void *pvParameters)
                 double ph_ns = 0.0;
                 bool ph_ok = false;
 
-                if (gpsdo_control_stage() == GPSDO_CONTROL_DISCIPLINE) {
+                if (stage == GPSDO_CONTROL_DISCIPLINE) {
                     if (snap_c.active_algo == 11) {
                         ph_ns = (double)g_lars_phase_filt;
                         ph_ok = true;
@@ -2395,7 +2422,7 @@ void vDisplayTask(void *pvParameters)
                 if (plen > 9) plen = 9;
                 memcpy(&phase_line[0], phase_field, plen);
 
-                const char *state = control_status_short_text(&snap_c);
+                const char *state = control_status_short_text(&snap_c, stage, lock_state);
                 size_t slen = strlen(state);
                 if (slen > 6) slen = 6;
                 memcpy(&phase_line[10], state, slen);

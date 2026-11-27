@@ -1,5 +1,7 @@
 #pragma once
 
+#include <stdint.h>
+
 /* User-facing control state.
  *
  * This is intentionally independent of Algorithm 11/12/13 internal states.
@@ -29,5 +31,10 @@ typedef enum {
     GPSDO_LOCK_PLCK
 } gpsdo_lock_state_t;
 gpsdo_control_stage_t gpsdo_control_stage(void);
-gpsdo_lock_state_t gpsdo_control_lock_state(void);
+/* Update once per display-task cycle, even outside active discipline.
+ * Inputs are the control/frequency snapshot and the accepted, corrected phase. */
+gpsdo_lock_state_t gpsdo_control_lock_update(gpsdo_control_stage_t stage,
+                                             uint8_t active_algo,
+                                             bool full100, double avg100,
+                                             bool phase_valid, double phase_ns);
 bool gpsdo_control_algorithm_active(void);

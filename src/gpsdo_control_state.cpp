@@ -67,12 +67,14 @@ gpsdo_control_stage_t gpsdo_control_stage(void)
 /* Generic lock quality.
  *
  * FLCK: the shared 100 s frequency estimate is within +/-0.02 Hz of nominal.
- * PLCK: FLCK plus calibrated LTIC phase within +/-100 ns, while the detector
- *       reading is inside the physical 15%..85% exponential band used for
- *       trustworthy phase measurements.
+ * PLCK: FLCK plus valid, corrected LTIC phase within +/-100 ns,
+ *       for Algorithms 11-13 only.
  *
  * No algorithm-private ARM/PLL/LOCK flag participates here. */
-gpsdo_lock_state_t gpsdo_control_lock_state(void)
+gpsdo_lock_state_t gpsdo_control_lock_update(gpsdo_control_stage_t stage,
+                                             uint8_t active_algo,
+                                             bool full100, double avg100,
+                                             bool phase_valid, double phase_ns)
 {
     /* Generic, persistent lock-quality state machine.
      *
@@ -101,7 +103,7 @@ gpsdo_lock_state_t gpsdo_control_lock_state(void)
 
     /* Leaving active discipline invalidates every qualification timer and
      * guarantees that the next entry begins visibly in ACQ. */
-    if (gpsdo_control_stage() != GPSDO_CONTROL_DISCIPLINE) {
+    if (stage != GPSDO_CONTROL_DISCIPLINE) {
         state = GPSDO_LOCK_ACQ;
         freq_good_since_ms = 0u;
         freq_bad_since_ms = 0u;
@@ -115,35 +117,32 @@ gpsdo_lock_state_t gpsdo_control_lock_state(void)
     bool freq_good_enter = false;
     bool freq_bad_leave  = true;
 
-    if (gFreqSnap.full100) {
-        const double ferr = fabs(gFreqSnap.avg100 - (double)BASE_FREQ);
+    if (full100 && isfinite(avg100)) {
+        const double ferr = fabs(avg100 - (double)BASE_FREQ);
         freq_good_enter = (ferr <= 0.02);
         freq_bad_leave  = (ferr > 0.03);
     }
 
-    bool phase_good_enter = false;
-    bool phase_bad_leave  = true;
-
+    bool phase_capable = false;
 #ifdef GPSDO_LTIC
-    if (g_ltic_cal.zero_offset > 0.001f &&
-        g_ltic_cal.ns_per_volt > 1.0f) {
-
-        const double v      = (double)g_ltic_voltage;
-        const double centre = (double)g_ltic_cal.zero_offset;
-        const double vsat   = centre / 0.63212;
-        const double lo     = 0.15 * vsat;
-        const double hi     = 0.85 * vsat;
-
-        if (v > lo && v < hi) {
-            const double phase_ns =
-                (v - centre) * (double)g_ltic_cal.ns_per_volt;
-
-            const double aphase = fabs(phase_ns);
-            phase_good_enter = (aphase <= 100.0);
-            phase_bad_leave  = (aphase > 150.0);
-        }
-    }
+    phase_capable = active_algo >= 11u && active_algo <= 13u;
+#else
+    (void)active_algo;
 #endif
+
+    /* Frequency-only operation cannot inherit PLCK from a phase algorithm.
+     * Keep frequency qualification and its loss timer intact. */
+    if (!phase_capable) {
+        if (state == GPSDO_LOCK_PLCK)
+            state = GPSDO_LOCK_FLCK;
+        phase_good_since_ms = 0u;
+        phase_bad_since_ms = 0u;
+    }
+
+    const bool phase_ok = phase_capable && phase_valid && isfinite(phase_ns);
+    const double aphase = fabs(phase_ns);
+    const bool phase_good_enter = phase_ok && aphase <= 100.0;
+    const bool phase_bad_leave = !phase_ok || aphase > 150.0;
 
     switch (state) {
     case GPSDO_LOCK_ACQ:
