@@ -2343,6 +2343,14 @@ void vControlTask(void *pvParameters)
                         gCtrl.holdover_mode = false;
                         gCtrl.holdover_auto = false;
                         xSemaphoreGive(xCtrlMutex);
+
+                        /* Report the qualified reference separately from the
+                         * later handoff to the disciplining algorithm. Some
+                         * frequency samples may already have been collected
+                         * during PPS qualification. */
+                        gpsdo_log_event(GPSDO_LOG_INFO, "GPS", freq_ready
+                            ? "GPS reference restored; frequency average available."
+                            : "GPS reference restored; rebuilding frequency average.");
                     }
 
 #ifdef GPSDO_PICDIV
