@@ -6,11 +6,42 @@ It complements:
 
 - `README.md` — project overview and quick start
 - `MANUAL.md` — operator-facing setup, calibration, states, telemetry and troubleshooting
-- `CHANGELOG.md` — changes over time
+- [TUNER.md](TUNER.md) — PC tuner installation and operation
 
-`REFERENCE.md` is intentionally implementation-oriented. It explains the signal path, measurement model, calibration model, control states, retained algorithms, persistence architecture, serial interfaces and PC tuner support in enough detail to understand how the firmware works and to compare future upstream changes against the fork.
+`REFERENCE.md` is intentionally implementation-oriented. It explains the signal path, measurement model, calibration model, control states, retained algorithms, persistence architecture and serial interfaces in enough detail to understand how the firmware works and to compare future upstream changes against the fork.
 
 The fork is selective rather than a wholesale mirror of upstream. Scientific, measurement, calibration and control-loop logic adopted from upstream is kept as close to upstream as practical, while features not used by this hardware are omitted.
+
+## Table of contents
+
+- [1. Scope](#1-scope)
+- [2. Hardware signal path](#2-hardware-signal-path)
+- [3. Firmware architecture](#3-firmware-architecture)
+- [4. Frequency measurement](#4-frequency-measurement)
+- [5. PPS and reference qualification](#5-pps-and-reference-qualification)
+- [6. LTIC phase measurement](#6-ltic-phase-measurement)
+- [7. Vphase acquisition methods](#7-vphase-acquisition-methods)
+- [8. picDIV and the `PPSUTC` output](#8-picdiv-and-the-ppsutc-output)
+- [9. UBX-TIM-TP sawtooth correction](#9-ubx-tim-tp-sawtooth-correction)
+- [10. Hardware calibration](#10-hardware-calibration)
+- [11. Control states](#11-control-states)
+- [12. Control-state flows](#12-control-state-flows)
+- [13. Lock states](#13-lock-states)
+- [14. Discipline algorithms](#14-discipline-algorithms)
+- [15. Control-output path](#15-control-output-path)
+- [16. Flash storage](#16-flash-storage)
+- [17. Factory reset](#17-factory-reset)
+- [18. LOG1 event logging](#18-log1-event-logging)
+- [19. Human-readable telemetry](#19-human-readable-telemetry)
+- [20. Machine-readable telemetry](#20-machine-readable-telemetry)
+- [21. Serial interfaces](#21-serial-interfaces)
+- [22. Firmware identification](#22-firmware-identification)
+- [23. OLED and alarm LED](#23-oled-and-alarm-led)
+- [24. Receiver compatibility](#24-receiver-compatibility)
+- [25. Compile-time feature policy](#25-compile-time-feature-policy)
+- [26. How upstream changes are adopted](#26-how-upstream-changes-are-adopted)
+- [27. Relationship to upstream documentation](#27-relationship-to-upstream-documentation)
+- [28. Source-of-truth rule](#28-source-of-truth-rule)
 
 ## 1. Scope
 
@@ -176,7 +207,7 @@ These names are used throughout this reference. `DISCIPLINE` means the selected 
 
 Lock state while in `DISCIPLINE` is reported separately as the **lock states** `ACQ`, `FLCK` and `PLCK`.
 
-All control states, including `DISCIPLINE`, are described in [Control states](#11-control-states). Their normal startup and recovery relationships are shown in [Control-state flow](#12-control-state-flow), and `ACQ`/`FLCK`/`PLCK` are described separately in [Lock states](#13-lock-states).
+All control states, including `DISCIPLINE`, are described in [Control states](#11-control-states). Their normal startup and recovery relationships are shown in [Control-state flows](#12-control-state-flows), and `ACQ`/`FLCK`/`PLCK` are described separately in [Lock states](#13-lock-states).
 
 ## 4. Frequency measurement
 
@@ -290,9 +321,24 @@ PPS recovery and the fresh 100-second frequency average are separate requirement
 
 When the PPS recovery test completes, automatic `HOLDOVER` is cleared. That means the returning GPS/PPS reference has been accepted as continuously usable again; it does **not** yet mean that the unit can immediately return to `DISCIPLINE`.
 
-The firmware then switches to the `WAIT_FREQ` control state until the required fresh 100-second frequency average is complete.
+The firmware then switches to the `WAIT_FREQ` control state if the required fresh 100-second frequency average is not yet complete. At qualified restoration it logs `GPS reference restored; rebuilding frequency average.` or, if already ready, `GPS reference restored; frequency average available.` This event is separate from the later control handoff, and is emitted even when periodic reports are paused.
 
 Frequency samples collected during the approximately 10-second PPS recovery interval already contribute to the fresh 100-second frequency average. Therefore `WAIT_FREQ` normally begins with less than the full 100 seconds remaining.
+
+### 5.4 PPSUTC handling after recovery
+
+The existing `PPSUTC` alignment is not handled the same way by all algorithms after reference recovery.
+
+For **Algorithms 11-13**, the running `PPSUTC` is preserved. Recovery does not immediately re-arm picDIV. These algorithms have a phase loop, so after the fresh frequency average is available they resume from the preserved phase relationship and steer it back toward the restored GPS reference.
+
+**Algorithm 0** is frequency-only and cannot correct PPS phase. It therefore queues one delayed picDIV re-arm after recovery. That re-arm occurs only after:
+
+- a fresh 100-second frequency average is valid; and
+- the absolute 100-second frequency error remains at or below **0.02 Hz continuously for 30 seconds**.
+
+This avoids throwing away useful phase continuity for Algorithms 11-13 while still allowing Algorithm 0 to re-establish UTC phase alignment after its frequency has recovered.
+
+When normal control resumes after reference recovery, the firmware logs the fresh 100-second frequency error. Algorithms 11-13 also report the signed stable phase value from the active algorithm when available; Algorithm 0 reports frequency only.
 
 ## 6. LTIC phase measurement
 
@@ -334,9 +380,9 @@ The LC conversion is conceptually:
 raw_phase_ns = (Vphase - zero_offset) * ns_per_volt
 ```
 
-with sign determined by the calibrated detector polarity.
+This is a linear approximation to the detector's exponential response around the calibrated operating point; it is not an exact conversion across the entire voltage ramp. The stored detector polarity is used by the control algorithms to choose the steering direction.
 
-The resulting raw LTIC phase is still referenced to the **physical GPS PPS rising edge**. The receiver's `qErr` correction, when available and enabled, moves that measurement toward the receiver's internally calculated ideal PPS epoch; see [UBX-TIM-TP sawtooth correction](#9-ubx-tim-tp-sawtooth-correction).
+The raw LTIC phase is an estimate of the timing relationship to the physical GPS PPS edge, expressed relative to `zero_offset`. The receiver's `qErr` correction, when available and enabled, compensates for the physical PPS edge's quantization error relative to the calculated ideal PPS epoch. It does not remove an error in the LTIC zero reference itself. See [UBX-TIM-TP sawtooth correction](#9-ubx-tim-tp-sawtooth-correction) and [zero_offset](#1022-zero_offset).
 
 ## 7. Vphase acquisition methods
 
@@ -437,7 +483,7 @@ For `LRM 1`, the software sequence is:
 7. After the PPS event wakes `vFreqRelayTask`, `ltic_read_fast()` passes the timed burst to `ltic_fit()`.
 8. If the fit and validation tests pass, the fitted edge level becomes the `LRM 1` candidate Vphase estimate.
 
-That candidate then enters the common acceptance path described in [Common Vphase acceptance and qErr pairing](#69-common-vphase-acceptance-and-qerr-pairing).
+That candidate then enters the common acceptance path described in [Common Vphase acceptance and qErr pairing](#73-common-vphase-acceptance-and-qerr-pairing).
 
 #### 7.2.3 What “robust line fit” means
 
@@ -669,7 +715,7 @@ picDIV divides the disciplined OCXO's **10 MHz output down to 1 PPS**. It produc
 PPSUTC
 ```
 
-The name is intentional: after synchronization, the rising edge of `PPSUTC` is aligned to the UTC second represented by the physical GPS PPS reference.
+The name describes the intended purpose of the signal: an OCXO-derived PPS referenced to the UTC second. Arming establishes the initial timing relative to physical GPS PPS; subsequent phase discipline uses the calibrated LTIC operating point. The name does not imply verified absolute UTC alignment.
 
 There is only one picDIV and one `PPSUTC` signal. That same signal is used in two places:
 
@@ -693,9 +739,11 @@ When synchronization is requested, the firmware asserts ARM for:
 PICDIV_ARM_MS = 1001 ms
 ```
 
-This is deliberately slightly longer than one nominal 1 PPS period so that at least one rising edge from the physical GPS PPS is expected to occur while picDIV is armed.
+The active-low ARM input is held longer than one nominal PPS period. With the normal 200 ms control-task polling interval, the actual LOW duration is approximately 1.0–1.2 s. The output is stopped during arming; after ARM is released, picDIV synchronizes to the next physical GPS PPS rising edge and resumes generating `PPSUTC` from the OCXO-derived 10 MHz clock.
 
-The arriving GPS PPS edge is the timing event that establishes the UTC alignment of the picDIV divider. The firmware then releases ARM and picDIV continues generating `PPSUTC` from the OCXO-derived 10 MHz clock.
+This establishes initial alignment independently of the discipline algorithm. The LC implementation assumes an initial landing within approximately ±100 ns of the GPS edge (one 10 MHz clock period), on either side of it. This is a design assumption, not an independently verified absolute timing specification for this hardware. The first valid LTIC measurement after synchronization cannot establish that accuracy: LC calibrates around a detector operating point that does not represent physical PPS edge coincidence.
+
+`AP` requests this same arm sequence manually. It causes an output interruption, and held or invalid LTIC readings during the transition must not be interpreted as a new phase measurement.
 
 Arming is requested only when the firmware has a usable, recent GPS PPS reference. The firmware does not try to re-synchronize picDIV from an absent or unqualified reference.
 
@@ -707,9 +755,26 @@ The LTIC compares two physical PPS edges:
 physical GPS PPS  <---->  PPSUTC from picDIV
 ```
 
-The resulting phase error tells the controller how far the OCXO-derived `PPSUTC` edge has moved relative to the GPS/UTC reference.
+The resulting phase estimate tells the controller how far the OCXO-derived `PPSUTC` edge has moved relative to the calibrated target. Algorithms 11-13 use this estimate for phase discipline; Algorithm 0 uses frequency measurements only.
 
-Because the front-panel BNC is only a buffered copy of this same `PPSUTC`, the external 1 PPS output has the same edge timing seen by the LTIC.
+The front-panel BNC carries a buffered copy of the same signal, not a separately corrected PPS. Any propagation delay through the output buffer and signal path also contributes to the timing at the connector.
+
+#### Example: phase lock versus absolute PPS timing
+
+Phase lock is relative to the calibrated LTIC operating point; it does not certify absolute UTC alignment of the PPS output. The LC conversion defines zero at `zero_offset`, which corresponds to a nonzero detector charging interval (see [zero_offset](#1022-zero_offset)). Sawtooth correction compensates for the receiver's reported PPS quantization error; it does not remove that detector offset.
+
+On the tested board, the local PPS was observed approximately **+1.2 µs** later than physical GPS PPS during Algorithm 11 phase lock, even though `dph` was close to zero. As an illustrative approximation, neglecting the receiver's instantaneous PPS error and differences in signal-path delay:
+
+```text
+Physical GPS PPS rising edge:       t = 0 ns
+Calibrated LTIC phase target:      t = +1200 ns
+Local PPSUTC at the target:        t = +1200 ns
+Reported phase error (dph):            0 ns
+```
+
+In this example, a further 10 ns of local PPS delay would produce approximately `dph = +10 ns`, not `+1210 ns`. The controller measures the small error around its operating point. The stable offset relative to GPS PPS is separate from that error and does not by itself imply a frequency error.
+
+The 1.2 µs value is a board-specific observation, not an absolute UTC measurement or a universal compensation constant. Absolute timing at the BNC additionally depends on the receiver's timing accuracy and signal-path delays. The current firmware does not compensate the LTIC operating-point timing offset for absolute PPS output alignment. That requires separate compensation and verification against an independent timing reference.
 
 ### 8.3 GPS reference loss and re-synchronization
 
@@ -729,9 +794,9 @@ OCXO 10 MHz
 
 The output therefore does **not** stop when the GPS reference disappears. Its timing then follows the free-running OCXO from the last established synchronization point rather than being actively corrected against GPS.
 
-When the physical GPS PPS returns, the firmware first applies the normal PPS recovery qualification. After that returning PPS has been re-qualified, the firmware requests another picDIV arm cycle. The next synchronization cycle re-aligns `PPSUTC` to the restored GPS/UTC reference.
+When the physical GPS PPS returns, the firmware first applies the normal PPS recovery qualification and requires a fresh 100-second frequency average before returning to `DISCIPLINE`.
 
-So the sequence is:
+Algorithms 11-13 preserve the running `PPSUTC` instead of re-arming picDIV simply because GPS has returned. Their phase loops resume from the preserved phase relationship and steer it toward the restored reference. Algorithm 0 has no phase loop, so it requests one delayed re-arm after a valid fresh 100-second average remains within **0.02 Hz of nominal for 30 continuous seconds**.
 
 ```text
 GPS/PPS available
@@ -747,13 +812,19 @@ PPSUTC synchronized to UTC
     v
 PPSUTC continues from local OCXO
     |
-    | GPS/PPS returns and passes recovery qualification
+    | GPS/PPS recovery qualified
+    | fresh 100-second frequency average complete
     v
-firmware arms picDIV again
+DISCIPLINE
     |
-    v
-PPSUTC re-synchronized to UTC
+    +-- Algorithms 11-13: preserve PPSUTC; resume phase control
+    |
+    +-- Algorithm 0: qualify frequency; request one delayed re-arm
 ```
+
+Preserving the running PPS avoids an unnecessary discontinuity at reference recovery. It does not imply that `PPSUTC` remains precisely aligned to UTC during holdover. Normal startup arming and algorithm-specific re-arming for genuine phase-detector recovery remain unchanged.
+
+See [PPSUTC handling after recovery](#54-ppsutc-handling-after-recovery).
 
 
 ### 8.4 Calibration effect on `PPSUTC`
@@ -838,7 +909,9 @@ dph   = corrected phase measured this second
 phase = algorithm's filtered or estimated view of phase over time
 ```
 
-`dph` is the newest per-second LTIC result after LC conversion and, when available, qErr correction. It can move visibly from one second to the next because it still contains ordinary measurement noise and short-term timing variation.
+`dph` is the accepted LTIC result relative to the calibrated zero after LC conversion and, when available and enabled, qErr correction. It can move visibly from one second to the next because it still contains ordinary measurement noise and short-term timing variation. `LTIC:held` marks a reused measurement rather than a new sample.
+
+This diagnostic is available with valid LTIC calibration even in Algorithm 0, which does not consume phase for control and has no algorithm phase estimate.
 
 `phase` is maintained by the selected discipline algorithm. It normally moves more smoothly because the algorithm combines the current measurement with prior state according to its own filtering or estimation method. It is not necessarily a fixed-length average of `dph`.
 
@@ -850,9 +923,9 @@ The current fork normally runs with sawtooth correction enabled:
 SAW=1
 ```
 
-`SAW=0` disables qErr subtraction completely and is mainly useful for diagnostics or corrected-versus-uncorrected comparison.
+`SAW=0` disables qErr correction in the normal phase path and in LC calibration. It is mainly useful for diagnostics or corrected-versus-uncorrected comparison. See [LC execution model](#1025-lc-execution-model) for the calibration-specific use of paired qErr.
 
-The human report may show `HDOP:TIME` on a timing receiver operating in fixed-position/time mode. Machine telemetry retains a numeric HDOP field.
+The human report may show `HDOP:TIME` when a timing-capable receiver is operating in **fixed-position timing mode**: the receiver uses a surveyed/fixed position for timing instead of continuously solving a moving navigation position. Machine telemetry retains a numeric HDOP field.
 
 ## 10. Hardware calibration
 
@@ -936,15 +1009,23 @@ polarity
 
 #### 10.2.1 `ns_per_volt`
 
-`Vphase` is a voltage, but the control loop needs a phase error in nanoseconds. `ns_per_volt` is the measured scale factor used to convert a change in detector voltage into a change in phase.
+`Vphase` is a voltage, but the control loop needs a phase error in nanoseconds. LC normally estimates `ns_per_volt` from the local slope of the RC detector response around the chosen operating point. The fit uses samples within ±0.20 V of the anchor and the verified phase sweep rate. It requires at least five samples, including at least two on each side and coverage extending at least 0.05 V on both sides. A valid local slope is required to save calibration; a whole-ramp average may be reported for diagnostics but is not saved as a replacement.
 
-For example, if the calibrated value were `1000 ns/V`, a 1 mV change in `Vphase` would represent a 1 ns phase change.
+For example, with `1000 ns/V`, a 1 mV change near the operating point represents approximately 1 ns of phase change. Because the RC response is exponential, the same scale factor is not equally accurate across the full ramp.
 
 #### 10.2.2 `zero_offset`
 
-`zero_offset` is the `Vphase` voltage that the calibration identifies as the detector's zero-phase reference.
+`zero_offset` is the detector operating-point voltage that the firmware treats as zero phase error before qErr correction. It is not zero volts or necessarily mid-ADC.
 
-The firmware subtracts this reference before converting the voltage difference into phase. Zero phase therefore does not have to occur at mid-ADC or at 1.65 V; it occurs at the voltage measured for this particular detector.
+LC fits the exponential charging response `V = Vsat * (1 - exp(-t/tau))`, where `t` is the detector charging interval and `tau` its time constant. The preferred anchor is the voltage at `t = tau`:
+
+```text
+anchor = Vsat * (1 - 1/e) = 0.63212 * Vsat
+```
+
+This model-derived anchor is used for the first calibration and when `LC R` explicitly requests a new anchor. Ordinary `LC` instead retains the previously valid `zero_offset` and fits the local sensitivity at that same voltage. Both the accepted-only and expanded fits must use the retained voltage when recalibrating. If the selected operating point or local slope cannot be validated, LC fails without overwriting the previous valid calibration. No midpoint fallback is saved.
+
+The anchor is persisted in the existing hardware-calibration record; the storage format is unchanged. The retained anchor avoids moving the phase-control target between calibrations. Its corresponding detector charging interval is not zero, and it does not independently establish absolute PPS edge coincidence. On the tested hardware, a phase-locked output offset of approximately 1.2 µs relative to physical GPS PPS was observed. This is a board-specific observation, not an absolute UTC timing specification. Absolute PPS output compensation remains separate future work.
 
 #### 10.2.3 `range_ns`
 
@@ -963,6 +1044,22 @@ Depending on detector wiring, increasing `Vphase` may mean increasing phase or d
 LC is adaptive rather than a single fixed-duration delay.
 
 Its phases include detector-rate measurement, controlled steering, waiting for the ramp to reach a useful region, transit observation and model validation.
+
+**Sweep-rate validation.** The preliminary frequency average is used to steer the PWM and establish a useful sweep; it is not sufficient to calibrate the detector. LC collects cumulative counter deviations against the PPS count throughout the transit. The trace must have coherent endpoints, at least 95% observation coverage, no observation gap greater than three PPS intervals, and a PPS span consistent with the measured transit. Linear regression of cumulative count deviation versus PPS index reduces the effect of the 100 ns counter resolution. Additional regression checks include residuals, sign and agreement with the endpoint rate and first/second-half rates. If regression is unsuitable but the endpoint measurement is validated, LC can use that endpoint rate; otherwise it fails without saving.
+
+**Sample quality.** The primary fit uses fresh, valid detector estimates and excludes held, fallback and repeated PPS readings. The existing voltage-change deduplication remains. LC checks the observed ramp span and 10–90% transit, including whether the initial 10% crossing is properly bracketed.
+
+**Sawtooth correction in LC.** The logarithmic fit still searches for `Vsat` and fits `-ln(1 - V/Vsat)` against the sweep time. With SAW enabled and at least 90% of the primary samples having fresh, paired qErr, the corrected fit uses the effective time
+
+```text
+t_corrected = t + qErr_ns / signed_raw_phase_rate_ns_per_s
+```
+
+The rate magnitude comes from the verified counter measurement; its sign follows the observed voltage sweep direction (positive for rising, negative for falling). This follows the existing convention `dph = raw_phase - qErr`. The corrected and uncorrected candidates are compared on the same paired subset in the original voltage domain. The corrected fit is selected only when valid and no worse in voltage RMS; otherwise the uncorrected fit remains available. The final sensitivity is still the measured local slope, not the derivative of a new voltage-domain regression.
+
+**Expanded fit.** LC first establishes a valid accepted-only fit. Eligible bend-rejected estimates may be added in a second candidate fit if they are fresh, timed, synchronized, within ADC limits, and pass the normal one-step voltage-jump bound. The expanded fit must agree with the accepted-only fit in sensitivity, saturation voltage, time constant, transit range and voltage residuals, with adequate local coverage and consistent sawtooth handling. Key relative limits are 5% for sensitivity and fitted time constant, 3% for saturation voltage and 10% for range; the expanded fit must also satisfy the local/model consistency and residual guards. If any check fails, LC keeps the accepted-only fit. These recovered estimates are calibration-only and do not bypass the normal discipline measurement rejection logic.
+
+The log identifies the selected rate source, sample counts, sawtooth comparison, selected sample population, voltage RMS, anchor and final local slope. The measured fit residual is a quality indicator, not an absolute phase-accuracy specification. A local/model sensitivity discrepancy greater than 15% produces a warning; the warning alone does not change the selected sensitivity.
 
 For this reason, the LC countdown shown in telemetry is the time remaining in the **current LC phase**, not a guaranteed total ETA.
 
@@ -1141,6 +1238,8 @@ WAIT_FREQ
 DISCIPLINE
 ```
 
+The control-state flow is the same for all supported algorithms. The handling of `PPSUTC` differs: Algorithms 11-13 preserve it on reference recovery, while Algorithm 0 qualifies frequency before one delayed re-arm. See [PPSUTC handling after recovery](#54-ppsutc-handling-after-recovery).
+
 If the reference disappears before the unit has ever reached `DISCIPLINE`, the unit remains in or returns to the appropriate startup waiting state rather than entering automatic holdover.
 
 Before the unit has reached `DISCIPLINE`, loss or absence of the reference is represented by `WAIT_GPS` or `WAIT_PPS` as appropriate. After `DISCIPLINE` has been reached, qualified loss of the established reference is represented by `HOLDOVER`.
@@ -1165,15 +1264,26 @@ If another prerequisite is no longer satisfied when manual holdover is released,
 
 ## 13. Lock states
 
-The lock state represents the quality of the signals provided at the GPSDO outputs while the unit is in `DISCIPLINE`: the 10 MHz frequency output and the phase alignment of the OCXO-derived `PPSUTC` output to the physical GPS PPS reference.
+The lock state qualifies measured frequency and, for phase algorithms, phase relative to the calibrated LTIC target while the unit is in `DISCIPLINE`. It does not independently qualify absolute PPSUTC alignment. The classifier is evaluated once per display-task cycle independently of serial reporting or OLED output, using the existing reported LTIC phase measurement. Both outputs consume the same lock state.
 
-Lock state is evaluated and reported only while the control state is `DISCIPLINE`. The three lock states and their short display labels are:
+Lock state is evaluated and reported only while the control state is `DISCIPLINE`. The three lock-state names and their short display labels are:
 
 | Lock state | Short display label |
 |---|---|
 | `ACQ` | `D-ACQ` |
 | `FLCK` | `D-FLCK` |
 | `PLCK` | `D-PLCK` |
+
+Not every algorithm can reach every lock state:
+
+| Algorithm | `ACQ` | `FLCK` | `PLCK` |
+|---|:---:|:---:|:---:|
+| 0 — frequency-only | yes | yes | **no** |
+| 11 — LTIC-Lars | yes | yes | yes |
+| 12 — multi-level accumulator | yes | yes | yes |
+| 13 — Kalman | yes | yes | yes |
+
+Algorithm 0 has no phase input, so it can qualify frequency lock but can never qualify phase lock. With Algorithm 0 selected, `D-PLCK` is therefore never reported.
 
 Outside `DISCIPLINE`, the lock classifier is reset to `ACQ`, its qualification timers are cleared, and the display shows the short label of the current control state instead.
 
@@ -1189,11 +1299,15 @@ Frequency lock is lost when the absolute 100-second frequency error remains abov
 
 ### 13.3 FLCK -> PLCK
 
-Phase lock is entered when the **absolute phase error between the physical `PPSUTC` signal and the qErr-corrected physical GPS PPS reference** remains at or below **100 ns continuously for 30 seconds**.
+For Algorithms 11-13, phase lock is entered when the **absolute measured LTIC phase error (`dph`, with paired qErr correction when enabled and valid)** remains at or below **100 ns continuously for 30 seconds**.
+
+The 100 ns threshold applies to the error relative to the LTIC target, not to absolute UTC. See [Example: phase lock versus absolute PPS timing](#example-phase-lock-versus-absolute-pps-timing).
+
+Algorithm 0 never enters `PLCK`; `FLCK` is its highest possible lock state.
 
 ### 13.4 PLCK -> FLCK
 
-Phase lock falls back to frequency lock when the **absolute phase error between the physical `PPSUTC` signal and the qErr-corrected physical GPS PPS reference** remains above **150 ns**, or valid corrected phase remains unavailable, for **5 seconds**.
+Phase lock falls back to frequency lock when the **absolute measured LTIC phase error (`dph`, with paired qErr correction when enabled and valid)** remains above **150 ns**, or valid corrected phase remains unavailable, for **5 seconds**.
 
 The frequency-loss rule has priority, so sustained frequency loss can return the unit directly from `PLCK` to `ACQ`.
 
@@ -1223,7 +1337,7 @@ It uses the GPS-referenced frequency averages and deliberately ignores LTIC phas
 
 The controller runs slowly and conservatively. It looks first for a usable long average and applies progressively smaller PWM steps as the measured frequency approaches nominal. Coarser corrections are made from the shorter average; once the oscillator is already close, the longer average is used to make very small steps or to leave the PWM unchanged.
 
-Because Algorithm 0 has no phase input, it cannot intentionally align `PPSUTC` to GPS PPS. A unit can therefore be frequency-accurate under Algorithm 0 while still having an arbitrary phase offset.
+picDIV arming provides the initial `PPSUTC` alignment to GPS PPS even in Algorithm 0. Because the algorithm has no phase input, it cannot actively correct subsequent phase drift. A unit can therefore be frequency-accurate under Algorithm 0 while having a substantial phase offset. Its unit-wide lock state is consequently capped at `FLCK`; it never reports `PLCK`.
 
 Its role in this fork is deliberately conservative:
 
@@ -1278,7 +1392,7 @@ The upstream-derived parameter family includes:
 | `LD` | Damping |
 | `LTC` | Loop time constant |
 | `LFD` | Pre-filter divisor |
-| `LTO` | TIC target/offset |
+| `LTO` | Reserved upstream TIC offset parameter; not an exposed tuning command or used by the current Algorithm 11 loop |
 | `LPL` | Phase lock limit |
 | `LPF` | Lock qualification factor |
 | `LTK` | Temperature feed-forward coefficient |
@@ -1457,7 +1571,7 @@ The flash layout is:
 | 3 | 16 KiB | Firmware |
 | 4 | 64 KiB | Firmware |
 | 5 | 128 KiB | Firmware |
-| 6 | 128 KiB | Reserved for future firmware growth |
+| 6 | 128 KiB | Available for firmware growth |
 | 7 | 128 KiB | Saved GPSDO configuration and learned data |
 
 In simple terms:
@@ -1467,14 +1581,18 @@ In simple terms:
 |
 +-- sectors 0-5   firmware
 |
-+-- sector 6      spare space for future firmware growth
++-- sector 6      available for firmware growth
 |
 +-- sector 7      settings, calibration and learned data
 ```
 
-Sector 7 is kept separate from the firmware so normal firmware updates do not overwrite the saved GPSDO configuration.
+The firmware can occupy sectors 0–6 (`0x08000000`–`0x0805FFFF`, 384 KiB). Sector 7 (`0x08060000`–`0x0807FFFF`, 128 KiB) is reserved for persistent data.
+
+`board_upload.maximum_size = 393216` in `platformio.ini` limits the linker to the first 384 KiB of flash. The linker map confirms this boundary. The limit prevents firmware overlap with sector 7, but does not protect it against a programmer's full-chip erase.
 
 The firmware uses sector 7 as a circular list of small **512-byte records**. New records are added as settings or operating data change. Older records remain in flash until the sector eventually fills and is recycled.
+
+The firmware manages the flash ring automatically. No manual initialization or configuration is required. On startup, valid saved data is restored. If sector 7 is blank, the firmware initializes the ring and uses defaults for missing settings.
 
 ### 16.1 What is stored
 
@@ -1496,7 +1614,6 @@ Keeping these records separate means that changing one type of information does 
 Each saved record contains a CRC, which is used to check whether the data is still valid.
 
 If the newest copy of a record is damaged or only partly written, for example because power was removed during a flash write, the firmware ignores it and can use an older valid copy instead.
-ils validation and is skipped.
 
 ### 16.3 What happens when sector 7 fills up
 
@@ -1513,6 +1630,22 @@ When there is no free record slot left, the firmware:
 This allows sector 7 to be reused without losing the latest settings, calibration and learned values.
 
 Because sector 7 must be erased as one complete block, there is a short period during this cleanup where a sudden power loss could interrupt the rebuild. Under normal operation this rollover happens only after the flash ring has filled.
+
+### 16.4 Firmware updates and diagnostics
+
+| Operation | Effect on saved GPSDO data |
+|---|---|
+| `pio run` | Builds locally; does not access device flash. |
+| `pio run -t clean` | Removes local build files only. |
+| `pio run -t upload` | Normal ST-Link or USB DFU programming preserves sector 7 if only the firmware sectors are erased. |
+| Full-chip erase (mass erase) | Erases the firmware and all saved GPSDO data. |
+| `CR YES` | Clears saved GPSDO data without erasing the firmware. |
+
+For routine updates, do not select a full-chip erase in a programming tool (for example, **Full chip erase** in STM32CubeProgrammer). This applies to both ST-Link and USB DFU. The project has no dedicated PlatformIO erase target. USB DFU has not yet been tested on this fork.
+
+Before destructive servicing, back up the flash with a suitable programmer. A full backup covers 512 KiB starting at `0x08000000` and includes sector 7.
+
+`EW` reports flash-ring usage and erase cycles. To check persistence, save a setting using its documented save procedure, power-cycle the GPSDO and check that the setting was restored. This is an optional diagnostic test, not an installation step.
 
 
 ## 17. Factory reset
@@ -1687,156 +1820,233 @@ The STM32 also provides a second hardware serial port, referred to as `Serial2`.
 The two serial interfaces are separate, so USB can remain connected to a PC while `Serial2` is used by another device.
 
 
-## 22. PC tuner
+## 22. Firmware identification
 
-A Python-based PC tuner is available for monitoring, tuning, calibration and diagnostics.
+The boot banner and `V` command report the firmware identity:
 
-The tuner is a desktop front end to the same telemetry and command interface used by a serial terminal. It does not introduce a separate firmware protocol: received lines are parsed from the normal firmware output, and commands are sent through the normal CLI path.
+- **Release version** (for example `v1.08zz`) — identifies the fork release and its upstream baseline, not feature equivalence with upstream.
+- **Compile timestamp** — records when the sketch was compiled. It may be older than the final firmware build if cached object files are reused.
+- **Image CRC32** — calculated at boot from the running firmware image, excluding the persistent settings ring. It identifies the binary for diagnostic comparison, even when the timestamp has not changed. It is not a Git commit identifier or a cryptographic signature.
 
-### 22.1 Installation and startup on Linux
+The fork no longer maintains a manual build counter. See [TUNER.md](TUNER.md) for PC tuner version matching.
 
-On Linux, it is recommended to run the tuner inside a Python virtual environment so its dependencies remain separate from the system Python installation.
+## 23. OLED and alarm LED
 
-From the project directory, create the virtual environment once:
+The 128×64 OLED and the enclosure-visible red `ALARM` LED are the unit's local operator indicators.
 
-```bash
-python3 -m venv .venv
-```
-
-Activate it:
-
-```bash
-source .venv/bin/activate
-```
-
-Install the required packages:
-
-```bash
-python -m pip install --upgrade pip
-python -m pip install pyserial pyqtgraph PySide6
-```
-
-Start the tuner with:
-
-```bash
-python3 tools/gpsdo_tuner.py
-```
-
-When finished, leave the virtual environment with:
-
-```bash
-deactivate
-```
-
-### 22.2 Connection modes
-
-The tuner supports two transport modes.
-
-#### Serial
-
-`Serial` opens a local serial device. The operator selects the device and baud rate in the connection row.
-
-This is the normal choice when the GPSDO is attached directly to the computer over USB serial or another locally visible serial adapter.
-
-#### ser2net
-
-`ser2net` connects to a raw TCP serial bridge. The operator supplies:
-
-- the gateway host name or IP address;
-- the TCP listening port.
-
-The tuner opens the connection through pySerial's raw socket transport:
-
-```text
-socket://host:port
-```
-
-The default TCP port shown by the tuner is `8888`, but this is only a convenient initial value. The actual port must match the listening port configured on the gateway.
-
-The tuner does not configure the remote UART baud rate. The serial-to-TCP gateway must already be configured for the serial settings required by the GPSDO port to which it is connected.
-
-Once either transport has been opened, the same `SerialWorker` read/write path is used. Telemetry parsing, commands, plots, calibration controls and logging therefore do not depend on whether the byte stream came from a local serial device or a TCP serial bridge.
-
-The `ser2net` mode is intentionally generic. It works with raw TCP-to-serial gateways that present a transparent byte stream; no vendor-specific protocol is required.
-
-The GPS receiver tunnel described in §21.1 remains a USB-only firmware feature. A TCP bridge attached to `Serial2` does not turn that firmware tunnel into a remote feature.
-
-### 22.3 Tuner control surface
-
-The tuner is aligned with the discipline algorithms exposed by the current firmware:
-
-- Algorithm 0 remains available as the firmware's frequency-only fallback, but it does not require a dedicated tuning panel;
-- Algorithm 11 exposes its LTIC-Lars control parameters;
-- Algorithm 12 exposes its multi-level accumulator parameters and limits;
-- Algorithm 13 exposes the Kalman controls `KR`, `KQ`, `KT`, `KC` and `KF`, plus the `KL` state/parameter listing.
-
-The Calibration tab provides access to the shared hardware calibration path, including CT and LC service controls and a read-only view of the CT-derived OCXO plant gain `K`.
-
-The tuner deliberately distinguishes two different kinds of state:
-
-- **Discipline** — the unit-wide lock state, shown in human-readable form as `Acquiring`, `Frequency locked` or `Phase locked`;
-- **Algorithm internal state** — the private state published by the active discipline algorithm.
-
-These must not be interpreted as the same thing. An algorithm can report one of its internal working states while the unit-wide lock state independently describes the delivered frequency/phase lock condition.
-
-For Algorithm 13, the phase plot can show the measured phase together with the Kalman estimate. The estimate is drawn as a thicker trace behind the measured phase so the actual measurements remain visible.
-
-The tuner also provides:
-
-- live plots;
-- raw serial monitoring;
-- manual command entry;
-- logging;
-- firmware/version identification;
-- calibration and diagnostic controls.
-
-Controls and startup queries are limited to commands present in the current firmware command surface; the tuner should not advertise or automatically query removed command families.
-
-### 22.4 Version matching and diagnostics
-
-The tuner reads the normal firmware telemetry and sends ordinary CLI commands, so firmware and tuner versions should be kept reasonably close.
-
-A modest mismatch is not necessarily fatal, but a changed telemetry field or command can leave a display unpopulated or cause a command to be rejected until the tuner is updated.
-
-For troubleshooting, the raw monitor and saved log files remain authoritative views of what the firmware actually emitted. A plotting or parser problem in the tuner does not change the underlying serial data.
-
-
-## 24. OLED and alarm LED
-
-The fork keeps the OLED and the enclosure-visible alarm LED as the important local operator indicators.
+The OLED is a character display with **16 characters × 8 rows**. After a short boot splash it alternates between a GPS-focused page and a sensor-focused page. Rows 0, 1 and 7 are common to both pages; rows 2–6 change with the page.
 
 The built-in BlackPill LED is not treated as an enclosure/operator indicator.
 
-### 24.1 OLED short states
+### 23.1 Boot splash
 
-The OLED uses compact control-state labels. While the unit is in `DISCIPLINE`, the display prefixes the lock state with `D-` so it is visually distinct from the top-level control states:
+For approximately 4.5 seconds after OLED initialization, the display shows a startup splash containing:
+
+- a large `GPSDO` title;
+- the firmware version;
+- a decorative separator line;
+- `jmnlabs zszs73` on row 6;
+- `AI` on the final row.
+
+After the splash, the normal eight-row operating display replaces it.
+
+### 23.2 Common rows
+
+Rows 0, 1 and 7 appear on both operating pages.
+
+#### Row 0 — local time
+
+Normal form:
 
 ```text
-WARMUP
-CALIB
-WGPS
-WPPS
-WFREQ
-D-ACQ
-D-FLCK
-D-PLCK
-MHOLD
-AHOLD
+LMT:hh:mm:ss DAY
 ```
 
-The bottom OLED row shows the **absolute corrected phase offset** on the left and the control/lock-state label on the right. The state field always begins at character 11:
+`LMT` is the local-time display derived from valid GPS UTC time plus the configured time offset. `DAY` is the three-letter day of week.
+
+If valid GPS time is not available:
+
+```text
+LMT:--:--:-- ---
+```
+
+#### Row 1 — frequency or active startup/calibration activity
+
+Under normal operation, row 1 shows the best available frequency value:
+
+```text
+F 9999999.9999Hz
+```
+
+The firmware uses the longest complete frequency average currently available:
+
+| Available average | Display precision |
+|---|---:|
+| 10,000 s | 4 decimal places |
+| 1,000 s | 3 decimal places |
+| 100 s | 2 decimal places |
+| 10 s | 1 decimal place |
+| no completed average yet | current integer-Hz measurement |
+
+If no frequency measurement is available, the row shows:
+
+```text
+F  no signal
+```
+
+During activities where a frequency number would be less useful, the same row becomes a progress/status line:
+
+```text
+F SVIN123s  5m
+F WARMUP 118s
+F  CAL  34s
+```
+
+The fields mean:
+
+- `SVIN` — receiver survey-in is active; the first number is elapsed survey time in seconds and the value in metres is the receiver's current position-accuracy estimate;
+- `WARMUP` — OCXO warm-up is active; the value is the remaining warm-up time in seconds;
+- `CAL` — CT or LC calibration is active; the value is the current calibration countdown in seconds.
+
+For LC, that countdown belongs to the current LC phase; it is not a prediction of total time until the complete LC procedure finishes.
+
+#### Row 7 — algorithm phase and control/lock state
+
+The bottom row is fixed at 16 characters. The phase field occupies the left side and the state begins at character 11.
+
+Examples:
 
 ```text
 1234567890123456
-P:12.3ns  D-PLCK
-P:123.4ns D-FLCK
-P:1234ns  D-ACQ
-P:---ns   WGPS
+Ph:-1.2ns D-PLCK
+Ph:+123ns D-FLCK
+Ph:+1.2us D-ACQ
+Ph:---ns  WGPS
 ```
 
-The compact OLED phase value is unsigned because it is intended as an at-a-glance stability indicator. Signed phase remains available in the detailed telemetry and PC tuner. If the LTIC phase reading is unavailable or invalid, the OLED shows `P:---ns`.
+`Ph` is the **signed stable phase estimate** displayed for the operator. It is intentionally different from the instantaneous LTIC phase sample `dph`, which can move noticeably from one one-second measurement to the next because it contains detector and GPS timing noise.
 
-### 24.2 Alarm LED
+The sign describes the timing offset of the local `PPSUTC` edge relative to the calibrated phase target:
+
+- positive `Ph` — local `PPSUTC` is later than the target;
+- negative `Ph` — local `PPSUTC` is earlier than the target;
+- zero — the local PPS is aligned with the calibrated phase target.
+
+A negative phase value by itself does not mean that the OCXO is slow, and a positive value does not mean that it is fast. Frequency error is indicated by how phase changes over time, not by the sign of one stable phase offset.
+
+The purpose of `Ph` is to show the slower underlying phase relationship rather than the second-to-second scatter. The exact processing depends on the active discipline algorithm: Algorithm 11 filters phase, Algorithm 12 averages the phase history it is currently using, and Algorithm 13 estimates phase with its Kalman model.
+
+Its source is therefore:
+
+| Algorithm | OLED `Ph` source |
+|---|---|
+| 0 | no phase value; `Ph:---ns` |
+| 11 | Algorithm 11 filtered PI-loop phase |
+| 12 | mean phase of the current multi-level accumulator history |
+| 13 | Kalman phase estimate |
+
+The sign is always shown when a phase value is available. To keep the state field fixed in position, the phase field uses compact units:
+
+- below about 10 ns: signed value with one decimal place;
+- below about 1000 ns: signed whole nanoseconds;
+- from about 1000 ns upward: microseconds (`us`), with one decimal place only while it still fits;
+- extremely large values that cannot fit the field are shown as signed `OVFus`.
+
+`Ph:---ns` is shown outside `DISCIPLINE` or whenever the active algorithm does not provide a usable stable phase estimate.
+
+The state field uses:
+
+| Label | Meaning |
+|---|---|
+| `WARMUP` | OCXO warm-up |
+| `CALIB` | hardware calibration |
+| `WGPS` | waiting for a usable GPS reference |
+| `WPPS` | waiting for usable PPS |
+| `WFREQ` | building the fresh 100-second frequency average |
+| `D-ACQ` | `DISCIPLINE`, acquiring |
+| `D-FLCK` | `DISCIPLINE`, frequency lock |
+| `D-PLCK` | `DISCIPLINE`, phase lock |
+| `MHOLD` | manual holdover |
+| `AHOLD` | automatic holdover after reference loss |
+| `----` | no recognized control-state label is available |
+
+The `D-` prefix makes unit-wide discipline lock states visibly distinct from top-level control states and from the active algorithm's own private internal state.
+
+### 23.3 GPS page
+
+The GPS page uses rows 2–6 for position, uptime and date.
+
+When a valid position is available:
+
+| Row | Example | Meaning |
+|---|---|---|
+| 2 | `La  48.xxx25` | latitude in decimal degrees |
+| 3 | `Lo  11.xxx23` | longitude in decimal degrees |
+| 4 | `Al  481m Sat: 9` | altitude in metres and satellites used/reported |
+| 5 | `Up 000d 01:23:45` | MCU uptime in days and `hh:mm:ss` |
+| 6 | `23/11/2026` | UTC calendar date |
+
+Latitude and longitude are shown to five decimal places. Altitude is shown to whole metres.
+
+If a valid position is not yet available, the position rows change to acquisition-oriented information:
+
+```text
+GPS: acquiring
+Sat:  7
+EN:23.4C 1013hPa
+```
+
+In that fallback:
+
+- row 2 states that GPS position is still being acquired;
+- row 3 shows the current satellite count;
+- row 4 uses the otherwise-unused space to show enclosure temperature and pressure.
+
+The uptime and UTC-date rows remain in their normal positions. If valid GPS date/time is unavailable, the date row shows:
+
+```text
+--/--/----
+```
+
+### 23.4 Sensor page
+
+The sensor page uses rows 2–6 for enclosure, OCXO and GPS-quality information.
+
+| Row | Example | Meaning |
+|---|---|---|
+| 2 | `EN:23.4C 1013hPa` | enclosure temperature and atmospheric pressure |
+| 3 | `EN: 45.3%rH` | enclosure relative humidity |
+| 4 | `OX:55.0C4.95V100` | OCXO temperature, OCXO supply voltage and OCXO current |
+| 5 | `Sat: 9 HDOP:0.90` | satellite count and numeric HDOP |
+| 6 | `UTC:12:34:56 Mon` | UTC time and three-letter UTC day of week |
+
+The `EN` prefix denotes enclosure/environment measurements.
+
+The `OX` prefix denotes OCXO measurements. Its three values are, in order:
+
+1. temperature in °C;
+2. supply voltage in V;
+3. current in mA.
+
+The current has no printed `mA` suffix because the complete row must fit in 16 characters.
+
+`HDOP` is the receiver's horizontal dilution-of-precision value when the receiver is operating in a normal navigation mode.
+
+When the receiver is operating in **fixed-position timing mode**, row 5 instead shows:
+
+```text
+Sat: 9 HDOP:TIME
+```
+
+`TIME` is a mode indication, not a numeric HDOP value.
+
+If valid GPS UTC time is unavailable, row 6 shows:
+
+```text
+UTC:--:--:-- ---
+```
+
+### 23.5 Alarm LED
 
 The enclosure red alarm LED is intentionally coarse:
 
@@ -1847,21 +2057,70 @@ The enclosure red alarm LED is intentionally coarse:
 | Slow pulse | Manual holdover |
 | Fast pulse | Automatic holdover after reference loss |
 
-It is not a duplicate of the exact DISCIPLINE lock state.
+The LED is not a duplicate of the exact `DISCIPLINE` lock state. The OLED state field is the more precise local indication of the current control/lock state.
 
-## 25. Receiver compatibility
+## 24. Receiver compatibility
 
-The GPS layer supports u-blox-style receivers and configures features opportunistically.
+The GPS code is written to work with receivers that provide different levels of functionality. It does **not** require every receiver to support the full u-blox timing feature set.
 
-Not every receiver accepts every UBX configuration command.
+At startup, the firmware first listens for a checksum-valid NMEA stream at the supported serial speeds. This passive check is deliberately done before sending configuration commands, so even simple or unusual receivers can be detected without disturbing them.
 
-A receiver can still be useful when some optional commands are rejected.
+If valid NMEA is found, the receiver is already considered present. The firmware then uses UBX only when the receiver supports it: first for identification and capability checks, then for optional configuration. Unsupported or rejected UBX commands normally remove only the feature that depended on that command; they do not automatically make the receiver unusable.
 
-Startup diagnostics therefore distinguish unsupported/rejected configuration from failures that prevent normal timing operation.
+For normal GPSDO discipline, the practical minimum is:
 
-Timing receivers may enter fixed-position/time-only mode after survey-in. In this state the operator report uses `HDOP:TIME`.
+- usable NMEA data for GPS fix/time information;
+- a physical 1 PPS output connected to the GPSDO.
 
-## 26. Compile-time feature policy
+A receiver that provides NMEA but no physical PPS can still supply position and time information, but the unit cannot qualify the timing reference and will remain waiting for PPS.
+
+### 24.1 Capability ladder
+
+The firmware uses the best features a receiver provides and falls back when they are absent.
+
+| Receiver data / capability | What the firmware uses it for | What is lost if it is unavailable |
+|---|---|---|
+| **NMEA fix, time and status data** | Receiver detection, GPS fix state, UTC date/time, position, satellite count and HDOP. GGA + RMC provide the main fields the firmware needs. | Without usable NMEA data the normal GPS status cannot be established and the unit remains waiting for a usable GPS reference. |
+| **Physical 1 PPS output** | Frequency measurement, picDIV synchronization, LTIC phase measurement and the GPS timing reference used for discipline. | The receiver may still report NMEA position/time, but the GPSDO cannot enter normal disciplined operation and remains in `WAIT_PPS`. |
+| **UBX-MON-VER identity data** | Reports receiver model, firmware/hardware version, protocol information and advertised GNSS capabilities. | Only detailed identification/diagnostics are lost. Discipline does not depend on MON-VER. |
+| **UBX configuration support** | Lets the firmware reduce unnecessary NMEA traffic, request stationary operation and make other receiver-side setup changes. | Rejected configuration is non-fatal. The receiver keeps its own/default settings and the GPSDO continues using the data and PPS it provides. |
+| **Survey-in / fixed-position timing support** (`TIM-SVIN` or `NAV-SVIN` plus the receiver's timing-mode support) | Allows a timing receiver to determine a fixed antenna position and then operate in fixed-position timing mode. | The receiver remains in normal navigation mode instead of fixed-position timing mode. GPSDO discipline can still work from its PPS, but the timing-specific fixed-position optimization is unavailable. |
+| **UBX-TIM-TP / `qErr`** | Supplies the per-pulse quantization error used for sawtooth correction of the LTIC phase sample. | Frequency discipline and LTIC phase measurement still work, but the physical PPS quantization error remains in the short-term phase measurement. |
+| **38400-baud switching** | Reduces latency for later UBX communication. | No control function is lost; the receiver simply stays at the detected working baud rate. |
+| **Extra GNSS/firmware capability information** | Improves startup diagnostics and tells the operator what the receiver reports supporting. | No control function is lost; the information is diagnostic only. |
+
+This means a fully featured timing receiver gives the firmware the most information and the cleanest timing options, but it is not a hard requirement. A basic receiver that provides valid NMEA plus a usable 1 PPS output can still provide the essential reference needed by the GPSDO.
+
+### 24.2 How receiver detection scales down
+
+The startup sequence is intentionally conservative:
+
+1. Listen passively for valid NMEA at the candidate baud rates.
+2. If NMEA is present, accept that as proof that a receiver is connected.
+3. Try UBX identification as a best-effort enhancement.
+4. Probe timing capabilities such as `TIM-TP`, `TIM-SVIN` and `NAV-SVIN` when UBX communication is available.
+5. Attempt optional receiver configuration.
+6. Continue with the capabilities that actually worked.
+
+If no valid NMEA stream is found during the passive scan, the firmware **then actively sends a UBX identity request at each candidate baud rate**. A valid UBX response is accepted as receiver detection and identifies the working baud rate. If neither NMEA nor UBX detection succeeds, the firmware falls back to 9600 baud and continues listening rather than treating receiver configuration as an immediate fatal error.
+
+The important distinction is that **receiver configuration and receiver usability are separate questions**. A receiver can reject configuration commands yet still provide perfectly usable NMEA and PPS signals.
+
+### 24.3 Fixed-position timing mode
+
+After a successful survey-in, a timing-capable receiver can operate in **fixed-position timing mode**.
+
+In this mode, the surveyed antenna coordinates are held fixed and the receiver concentrates on timing rather than continuously solving a moving navigation position. The GPSDO reports:
+
+```text
+HDOP:TIME
+```
+
+to show that the receiver is in this timing mode. `TIME` is therefore a mode indication, not a numeric HDOP value.
+
+A receiver without survey-in or timing-mode support simply stays in normal navigation mode. That does not by itself prevent GPSDO discipline.
+
+## 25. Compile-time feature policy
 
 This fork intentionally keeps the build aligned with the hardware actually fitted.
 
@@ -1885,57 +2144,65 @@ Intentionally omitted feature areas include:
 - SPAN hardware
 - discipline algorithm implementations outside 0, 11, 12 and 13
 
-Future ports should not reintroduce omitted upstream subsystems merely for parity.
+Future ports should not reintroduce omitted upstream subsystems only to make this fork look more like upstream.
 
-## 27. Upstream adoption policy
+## 26. How upstream changes are adopted
 
-When evaluating an upstream change, classify it before porting it.
+This fork is not intended to copy every upstream change. When upstream adds a fix or improvement, the useful part is selected and brought into this firmware only when it fits the current hardware and design.
 
-### 27.1 Prefer close adoption
+The main rule is simple: **keep the measurement and control science close to upstream, but adapt the surrounding code to this firmware where necessary.**
 
-Keep upstream implementation close when the change affects:
+### 26.1 Keep measurement and control logic close to upstream
 
-- mathematics;
-- calibration;
+When an upstream change affects the actual behaviour of the GPSDO, preserve the upstream implementation as closely as practical.
+
+This especially applies to:
+
+- mathematical calculations;
+- calibration procedures;
 - control-loop behaviour;
-- filtering;
-- timing;
-- LTIC measurement;
-- rejection logic;
-- estimator behaviour;
-- scientific constants.
+- filters and estimators;
+- timing calculations;
+- LTIC measurement and validation;
+- rejection tests;
+- scientific constants and thresholds.
 
-This makes later upstream fixes easier to compare and reduces accidental divergence.
+Keeping these parts close to upstream reduces the chance of accidentally changing the intended behaviour and makes later fixes easier to compare and adopt.
 
-### 27.2 Adapt at the boundary
+### 26.2 Change only what is needed to fit this firmware
 
-Change only what the fork requires for:
+Some surrounding code must be different because this fork has its own hardware and firmware structure.
 
-- task/state integration;
-- hardware pin mapping;
-- persistence ownership;
-- logging;
-- CLI exposure;
-- removed features.
+Changes are appropriate when needed to:
 
-### 27.3 Do not port for parity alone
+- connect the code to the current FreeRTOS tasks and control states;
+- use this board's actual pins and peripherals;
+- use this fork's flash/settings storage;
+- use the current logging and CLI;
+- connect to the PWM control path used by this hardware;
+- remove calls to hardware or features that this fork does not include.
 
-Do not reintroduce:
+These integration changes should not be used as a reason to rewrite working measurement, calibration or control logic.
 
-- unsupported displays;
-- unused algorithms;
-- SPAN;
-- external DAC;
-- other upstream subsystems that do not serve the current hardware.
+### 26.3 Do not add unused features just to match upstream
 
-## 28. Relationship to upstream documentation
+An upstream feature is not automatically useful to this project.
+
+Do not reintroduce features that are not used by the current hardware or firmware, such as:
+
+- unsupported display types;
+- unused discipline algorithms;
+- SPAN hardware support;
+- external DAC support;
+- other upstream subsystems that provide no benefit to this build.
+
+The goal is a smaller, understandable firmware that keeps the useful upstream science without carrying unrelated features.
+
+## 27. Relationship to upstream documentation
 
 The main upstream technical source for this reference is:
 
-```text
-jmnlabs/GPSDO_FreeRTOS
-doc/README_EN.md
-```
+[Upstream GPSDO_FreeRTOS repository](https://github.com/jmnlabs/GPSDO_FreeRTOS), English technical README (`doc/README_EN.md` in the upstream repository).
 
 The upstream document contains many features not present in this fork and evolves independently.
 
@@ -1952,57 +2219,7 @@ For operator behaviour, `MANUAL.md` is authoritative.
 
 For implementation details, the current fork source is authoritative.
 
-## 29. Terminology
-
-### Control state
-
-The high-level operating condition that determines whether steering is allowed:
-
-```text
-WARMUP
-CALIBRATION
-WAIT_GPS
-WAIT_PPS
-WAIT_FREQ
-DISCIPLINE
-HOLDOVER
-```
-
-### Lock state
-
-The measured quality of discipline while in normal control:
-
-```text
-ACQ
-FLCK
-PLCK
-```
-
-### LTIC
-
-The hardware time-interval/phase detector whose Vphase output is calibrated to nanoseconds.
-
-### CT
-
-OCXO/control-path calibration.
-
-### LC
-
-LTIC detector calibration.
-
-### qErr
-
-The per-pulse quantization error reported in UBX-TIM-TP.
-
-### picDIV
-
-The low-jitter divider that derives an OCXO-coherent 1 PPS for phase comparison.
-
-### Holdover
-
-Operation after a previously established timing reference is lost, with the last valid control output preserved.
-
-## 30. Source-of-truth rule
+## 28. Source-of-truth rule
 
 When this reference and the firmware disagree, the firmware wins.
 

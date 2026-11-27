@@ -1,12 +1,35 @@
 # GPSDO FreeRTOS — User Manual
 
+## Table of contents
+
+- [1. Project overview](#1-project-overview)
+- [Terminology](#terminology)
+- [2. Building and flashing](#2-building-and-flashing)
+- [3. First startup](#3-first-startup)
+- [4. Calibration](#4-calibration)
+- [5. Control states in normal operation](#5-control-states-in-normal-operation)
+- [6. Lock states](#6-lock-states)
+- [7. Supported algorithms](#7-supported-algorithms)
+- [8. Telemetry](#8-telemetry)
+- [9. Operator indicators](#9-operator-indicators)
+- [10. Phase measurements](#10-phase-measurements)
+- [11. Reference loss and holdover](#11-reference-loss-and-holdover)
+- [12. GPS receiver behavior](#12-gps-receiver-behavior)
+- [13. Persistence](#13-persistence)
+- [14. Factory reset](#14-factory-reset)
+- [15. Useful commands](#15-useful-commands)
+- [16. Normal daily operation](#16-normal-daily-operation)
+- [17. Troubleshooting](#17-troubleshooting)
+- [18. Expected automatic behavior](#18-expected-automatic-behavior)
+- [19. PC tuner](#19-pc-tuner)
+
 ## 1. Project overview
 
 A GPS-disciplined oscillator (GPSDO) is a precision 10 MHz frequency source in which an oven-controlled crystal oscillator (OCXO) provides the short-term frequency stability while GPS provides the long-term frequency and time reference.
 
 This firmware runs on an STM32F411 BlackPill and disciplines the OCXO using frequency measurements referenced to GPS 1PPS together with phase measurements from the LTIC detector.
 
-The OCXO's 10 MHz output is also divided by picDIV to produce a single `PPSUTC` signal. The firmware arms picDIV, and an arriving physical GPS PPS edge synchronizes the `PPSUTC` rising edge to the UTC second. That same signal is used by the LTIC as the local PPS reference and is buffered to the front-panel BNC. After synchronization, `PPSUTC` continues from the local OCXO even if the GPS reference is later lost.
+The OCXO's 10 MHz output is also divided by picDIV to produce a single `PPSUTC` signal. The firmware arms picDIV, and an arriving physical GPS PPS edge establishes the initial timing of `PPSUTC` relative to the UTC second. The name `PPSUTC` does not mean that the output has been calibrated for absolute UTC alignment; see [Phase measurements](#10-phase-measurements). That same signal is used by the LTIC as the local PPS reference and is buffered to the front-panel BNC. After synchronization, `PPSUTC` continues from the local OCXO even if the GPS reference is later lost.
 
 Once calibrated, the GPSDO is designed to operate largely automatically. Startup progress, control state, lock state and faults are reported through the serial interface and OLED display.
 
@@ -16,7 +39,8 @@ Once calibrated, the GPSDO is designed to operate largely automatically. Startup
 | Term | Meaning |
 |---|---|
 | `CT` | OCXO control calibration; centres PWM and measures plant gain `K` |
-| `LC` | LTIC detector calibration |
+| `LC` | LTIC detector calibration; retains an existing calibrated anchor |
+| `LC R` | LTIC detector calibration; explicitly determines a new anchor |
 | `LTIC` | phase/time-interval detector path |
 | `PWM` | digital control value used to tune the OCXO |
 | `Vctl` | measured OCXO control voltage |
@@ -74,7 +98,7 @@ To upload using the programmer configured in PlatformIO:
 pio run -t upload
 ```
 
-The STM32F411 can also be programmed using ST-Link or its built-in DFU bootloader.
+ST-Link is the configured default. The STM32F411 also provides a built-in USB DFU bootloader as an alternative programming method; USB DFU has not yet been tested on this fork.
 
 With ST-Link V2, the board normally resets automatically after programming and the new firmware starts immediately. Depending on the programming method, a manual reset is required before the new firmware starts.
 
@@ -291,7 +315,7 @@ Lock state is reported separately, and the corresponding short display label cha
 | frequency lock | `Control: discipline  Freq lock` | `D-FLCK` |
 | phase lock | `Control: discipline  Phase lock` | `D-PLCK` |
 
-The normal progression is:
+For Algorithms 11-13, the normal lock-state progression is:
 
 ```text
 DISCIPLINE / ACQ
@@ -303,7 +327,7 @@ DISCIPLINE / ACQ
        PLCK
 ```
 
-The exact qualification thresholds and transitions are described in [Lock states](#6-lock-states).
+Algorithm 0 is frequency-only and stops at `FLCK`. The exact qualification thresholds and transitions are described in [Lock states](#6-lock-states).
 
 ## 4. Calibration
 
@@ -368,9 +392,9 @@ The firmware:
 2. measures and adjusts the phase sweep rate;
 3. waits for the detector output to enter the usable ramp;
 4. records the detector transit;
-5. refines the actual sweep rate from the frequency counter;
-6. calculates detector scale, offset, range and polarity;
-7. validates the result;
+5. checks how quickly the phase changed using the frequency-counter readings;
+6. uses fresh detector readings, corrects known GPS timing errors when this helps, and checks whether additional readings can safely be used;
+7. calculates detector sensitivity, operating-point voltage, range and polarity, and checks that enough suitable readings cover the operating point;
 8. saves a passing calibration.
 
 Live progress is shown in telemetry, for example:
@@ -389,16 +413,26 @@ Control: LTIC cal 5s | transit 295s: V=1.742, samples=228
 
 Because LC is adaptive, the displayed countdown represents the remaining time in the **current LC phase**, not a prediction of the total time until LC completes. When a new LC phase starts, the countdown is rebased for that phase.
 
-A passing calibration produces result messages similar to:
+A passing calibration produces result messages similar to this hardware test:
 
 ```text
-LOG1 ... lvl=INFO [CAL] LTIC refined sweep rate: -7.333 ns/s over 300 PPS.
-LOG1 ... lvl=INFO [CAL] LTIC detector model: Vsat 3.081 V, anchor 1.948 V.
-LOG1 ... lvl=INFO [CAL] LTIC transit: 15 s to 230 s at -7.33 ns/s.
-LOG1 ... lvl=INFO [CAL] LTIC result: 1082.354 ns/V, zero 1.9476 V, span 1.844 V, range 1970.8 ns.
+LOG1 ... lvl=INFO [CAL] LTIC sweep rate: -6.6159 ns/s over 300 PPS (counter regression).
+LOG1 ... lvl=INFO [CAL] LTIC transit collected 211 fit samples; skipped 51 held, 3 invalid and 0 repeated readings.
+LOG1 ... lvl=INFO [CAL] LTIC sawtooth correction applied to 211 samples (RMS 7.31 to 4.34 mV).
+LOG1 ... lvl=INFO [CAL] LTIC expanded fit: 211 accepted and 54 recovered bend-rejected samples.
+LOG1 ... lvl=INFO [CAL] LTIC voltage fit RMS: 4.10 mV; 57 local slope samples.
+LOG1 ... lvl=INFO [CAL] LTIC detector model: Vsat 3.071 V, anchor 1.9343 V (retained).
+LOG1 ... lvl=INFO [CAL] LTIC transit: 15 s to 238 s at -6.62 ns/s.
+LOG1 ... lvl=INFO [CAL] LTIC result: 1037.303 ns/V, zero 1.9343 V, span 1.682 V, range 1844.2 ns (local anchor slope).
 LOG1 ... lvl=INFO [CAL] LTIC detector polarity: -1.
 LOG1 ... lvl=INFO [CAL] LTIC calibration passed and was saved.
 ```
+
+The `zero` value is the calibrated operating-point voltage (anchor), not the voltage at coincident PPS edges. The first successful calibration determines the anchor automatically. Ordinary LC keeps it fixed while recalculating the sensitivity and range. This avoids moving the phase-lock target simply because another calibration was run.
+
+A successful LC result need not have identical sensitivity or range to a previous run. Small differences are normal because the measurements contain noise and the conditions during each calibration vary. The `RMS` value in the calibration log tells you how closely the measured voltages follow the calculated calibration curve, in millivolts (mV). A smaller value means less scatter, but it does not by itself establish the absolute timing accuracy of the PPS output.
+
+After reboot, the `[CONFIG] LTIC calibration` message shows the restored sensitivity, zero, range and polarity. The zero is printed to three decimal places at boot (for example `1.934 V` for `1.9343 V` in LC).
 
 ### 4.4 Manual calibration
 
@@ -407,7 +441,12 @@ The commands remain available for service and troubleshooting:
 ```text
 CT
 LC
+LC R
 ```
+
+Use `LC` for routine service recalibration; it retains the existing anchor. Use `LC R` when deliberately establishing a new operating point, for example after detector hardware changes. Both require valid calibration measurements before saving. An unsuccessful attempt to choose a new anchor also leaves the previous valid calibration untouched.
+
+Allow the OCXO to warm up and ensure the GPS/PPS reference is stable before manually starting calibration. Calibration interrupts normal discipline and disturbs PPSUTC timing.
 
 Normal operation does not require manual CT or LC; missing calibration is started automatically.
 
@@ -426,6 +465,8 @@ is rejected if LC calibration is not valid.
 If CT fails, the firmware does not proceed into normal disciplined control because the OCXO tuning response is not known reliably.
 
 If LC fails and no valid LTIC calibration existed before the attempt, phase algorithms 11-13 cannot be used. The firmware falls back at runtime to algorithm 0, which is frequency-only.
+
+An unverified sweep rate or insufficient usable samples around the anchor causes LC to fail rather than save a preliminary sweep-rate estimate or a whole-ramp fallback slope.
 
 If a manual LC recalibration fails when a valid LTIC calibration already exists, the firmware restores the previous calibration and continues using it. The failed recalibration does not overwrite the saved LC calibration or force a fallback to algorithm 0.
 
@@ -455,14 +496,14 @@ Short label: `WGPS`
 
 `WAIT_PPS` means GPS navigation data is usable but a recent PPS reference has not yet been accepted.
 
-PPS presence uses hysteresis so a brief interruption does not immediately change the control state:
+After a previously working reference is lost, PPS presence uses hysteresis so a brief interruption does not immediately change the control state:
 
 - PPS must be absent continuously for about **10 seconds** before it is declared lost;
 - PPS must then be present continuously for about **10 seconds** before it is declared usable again.
 
 Because the reference is nominally 1 PPS, this corresponds to roughly ten missing or ten good pulses, but the qualification is based on continuous elapsed time.
 
-The firmware does not begin rebuilding the fresh 100-second frequency average until PPS is available again.
+During reference recovery, accepted frequency samples collected while the returning PPS is being qualified already contribute to the fresh 100-second frequency average. The first valid PPS during initial startup does not require the 10-second recovery qualification.
 
 Short label: `WPPS`
 
@@ -502,15 +543,19 @@ While `HOLDOVER` is active, the discipline loop stops updating PWM; steering of 
 
 When GPS/PPS returns, the unit re-qualifies the reference and rebuilds the fresh 100-second frequency average before returning to `DISCIPLINE`.
 
-After returning to `DISCIPLINE`, the lock state is acquired again according to the thresholds in [Lock states](#6-lock-states).
+For phase-capable Algorithms 11-13, the existing `PPSUTC` alignment is preserved across the outage. GPS recovery does not immediately re-arm picDIV; the phase loop resumes from the preserved phase relationship and steers it back toward the restored reference.
 
-A typical recovery is:
+Algorithm 0 is frequency-only and cannot repair phase itself. After recovery it performs one delayed picDIV re-arm only after a fresh 100-second frequency average is valid and the absolute frequency error has remained within **0.02 Hz for 30 continuous seconds**.
+
+After returning to `DISCIPLINE`, the lock state is acquired again according to the thresholds in [Lock states](#6-lock-states). Algorithms 11-13 can progress through `ACQ -> FLCK -> PLCK`; Algorithm 0 stops at `FLCK`.
+
+A typical recovery for Algorithms 11-13 is:
 
 ```text
 HOLDOVER
    |
    v
-WAIT_PPS / WAIT_FREQ
+WAIT_FREQ
    |
    v
 DISCIPLINE / ACQ
@@ -523,15 +568,26 @@ Short labels: `MHOLD` for manual holdover, `AHOLD` for automatic holdover
 
 ## 6. Lock states
 
-Inside `DISCIPLINE`, lock state is reported separately from the control state. It represents the quality of the signals provided at the GPSDO outputs: the 10 MHz frequency output and the phase alignment of the OCXO-derived `PPSUTC` output to the physical GPS PPS reference.
+Inside `DISCIPLINE`, lock state is reported separately from the control state. It qualifies the measured frequency and, for phase algorithms, the measured phase relative to the calibrated LTIC target. It is not an independent test of absolute output timing. The lock state is evaluated once per display-task cycle even when reports are paused; the OLED and serial reports use the same result.
 
-The three lock states are `ACQ`, `FLCK`, and `PLCK`. While the unit is in `DISCIPLINE`, their short display labels use a `D-` prefix so they are visually distinct from top-level control states:
+The lock-state names are `ACQ`, `FLCK`, and `PLCK`. While the unit is in `DISCIPLINE`, their short display labels use a `D-` prefix so they are visually distinct from top-level control states:
 
 | Lock state | Meaning | Short display label |
 |---|---|---|
 | Acquire | steering is active but lock is not yet qualified | `D-ACQ` |
 | Frequency lock | frequency criterion is qualified | `D-FLCK` |
 | Phase lock | frequency and phase criteria are qualified | `D-PLCK` |
+
+The capabilities and highest possible lock state depend on the selected algorithm:
+
+| Algorithm | Frequency discipline | Initial PPS alignment by arming | Continuous phase discipline | Highest lock state |
+|---|:---:|:---:|:---:|:---:|
+| 0 — frequency-only | Yes | Yes | No | `FLCK` |
+| 11 — LTIC-Lars | Yes | Yes | Yes | `PLCK` |
+| 12 — multi-level accumulator | Yes | Yes | Yes | `PLCK` |
+| 13 — Kalman | Yes | Yes | Yes | `PLCK` |
+
+Initial PPS alignment is provided by picDIV, not by the discipline algorithm (see [Phase measurements](#10-phase-measurements)). Algorithm 0 does not use phase for steering, so `D-PLCK` is never shown while Algorithm 0 is selected.
 
 ### 6.1 Acquire
 
@@ -567,7 +623,7 @@ for 5 continuous seconds.
 
 ### 6.3 Phase lock
 
-From frequency lock, the unit enters phase lock when the **absolute phase error between the physical `PPSUTC` signal and the qErr-corrected physical GPS PPS reference** remains within approximately:
+For Algorithms 11-13, the unit enters phase lock from frequency lock when the **absolute measured LTIC phase error (`dph`)** remains within approximately:
 
 ```text
 ±100 ns
@@ -581,7 +637,7 @@ The displayed state becomes:
 Control: discipline  Phase lock
 ```
 
-Phase lock falls back to frequency lock if the **absolute phase error between the physical `PPSUTC` signal and the qErr-corrected physical GPS PPS reference** exceeds approximately:
+Phase lock falls back to frequency lock if the **absolute measured LTIC phase error (`dph`)** exceeds approximately:
 
 ```text
 ±150 ns
@@ -589,7 +645,7 @@ Phase lock falls back to frequency lock if the **absolute phase error between th
 
 or valid corrected phase becomes unavailable for 5 continuous seconds.
 
-A sustained frequency failure has priority and returns the lock state to `ACQ`.
+A sustained frequency failure has priority and returns the lock state to `ACQ`. Phase lock means the PPS is being held close to the calibrated LTIC target. The ±100 ns entry threshold is relative to that target, not to absolute UTC. See [What PPSUTC means in practice](#what-ppsutc-means-in-practice) for an example.
 
 The qualification timers are reset when the GPSDO is outside `DISCIPLINE`.
 
@@ -607,7 +663,7 @@ LA 0
 
 Algorithm 0 disciplines the OCXO from GPS-referenced frequency measurements only.
 
-It does not use the LTIC phase detector, so it can operate without LC calibration. It still requires valid CT calibration because the firmware must know the OCXO tuning gain and centered control point.
+It does not use LTIC phase for control, so it can operate without LC calibration. It still requires valid CT calibration because the firmware must know the OCXO tuning gain and centered control point.
 
 Algorithm 0 is useful as:
 
@@ -615,7 +671,7 @@ Algorithm 0 is useful as:
 - a diagnostic mode when checking whether a problem belongs to the frequency path or phase path;
 - the normal controller on hardware without an LTIC detector.
 
-Because it has no phase input, it can maintain long-term frequency accuracy but cannot intentionally align the local PPS phase to GPS in the way algorithms 11-13 can.
+Algorithm 0 maintains frequency accuracy. Initial `PPSUTC` alignment is established by picDIV arming, but subsequent phase drift is not actively corrected. Algorithms 11-13 maintain both frequency accuracy and phase alignment to the calibrated target.
 
 ### 7.2 Algorithm 11 — LTIC-Lars
 
@@ -712,13 +768,13 @@ Shows:
 
 `HDOP` means **Horizontal Dilution of Precision**. It describes the satellite geometry of the receiver's position solution; lower values correspond to more favorable geometry.
 
-On timing receivers that have entered **time-only mode**, the position is intentionally fixed and normal navigation HDOP is no longer meaningful. In that case the human-readable report shows:
+After a successful survey-in, a timing-capable receiver can operate in **fixed-position timing mode**. The receiver then uses the surveyed fixed position for timing instead of continuously solving a moving navigation position, so normal navigation HDOP is no longer a useful operator indicator. In that case the human-readable report shows:
 
 ```text
 HDOP:TIME
 ```
 
-instead of displaying the receiver's deliberately large HDOP value. `TIME` therefore means the receiver is operating in its fixed-position timing mode, not that HDOP itself has been renamed.
+instead of displaying the receiver's deliberately large HDOP value. `TIME` therefore means the receiver is operating in fixed-position timing mode; it is a mode indication, not a renamed HDOP value.
 
 Normal telemetry does not include latitude, longitude or altitude.
 
@@ -823,69 +879,63 @@ Together they provide the main at-a-glance indication of the GPSDO's current ope
 
 ### 9.1 OLED display
 
-The OLED alternates between two pages. Both pages show the measured frequency. The bottom row shows the **absolute corrected phase offset** together with the current control or lock-state label.
+The OLED alternates between a GPS page and a sensor page. Both pages keep the most useful operating information in fixed places:
 
-The bottom line uses these short status labels:
+- the top row shows local time;
+- the second row shows the best available frequency, or warm-up/calibration/survey progress when one of those activities is active;
+- the bottom row shows the **signed stable algorithm phase** (`Ph`) together with the current short control/lock-state label.
 
-| Label | Meaning |
-|---|---|
-| `WARMUP` | OCXO warm-up |
-| `CALIB` | hardware calibration |
-| `WGPS` | waiting for a usable GPS reference |
-| `WPPS` | waiting for usable PPS |
-| `WFREQ` | building the fresh 100-second frequency average |
-| `D-ACQ` | `DISCIPLINE`, acquiring |
-| `D-FLCK` | `DISCIPLINE`, frequency lock |
-| `D-PLCK` | `DISCIPLINE`, phase lock |
-| `MHOLD` | manual holdover |
-| `AHOLD` | auto holdover after reference loss |
-
-These labels correspond directly to the control and lock states described earlier in this manual. Holdover is shown explicitly as `MHOLD` for manual holdover or `AHOLD` for auto holdover following reference loss.
-
-The bottom row is fixed at 16 characters. Characters 1-9 contain the absolute corrected phase offset, character 10 is a separator, and the state begins at character 11:
+Typical bottom rows are:
 
 ```text
-1234567890123456
-P:12.3ns  D-PLCK
-P:123.4ns D-FLCK
-P:1234ns  D-ACQ
-P:---ns   WGPS
+Ph:-1.2ns D-PLCK
+Ph:+123ns D-FLCK
+Ph:+1.2us D-ACQ
+Ph:---ns  WGPS
 ```
 
-The OLED deliberately shows the **absolute** phase offset because this compact line is intended as an at-a-glance stability indication. The signed phase remains available in detailed telemetry and in the PC tuner. If the LTIC phase reading is unavailable or invalid, the OLED shows `P:---ns`.
+`Ph` is the stable phase estimate used by the active phase algorithm, not the instantaneous one-second `dph` sample. Algorithm 11 shows its filtered PI-loop phase, Algorithm 12 shows the mean of its current accumulator phase history, and Algorithm 13 shows its Kalman phase estimate. Algorithm 0 has no phase value and therefore shows `Ph:---ns`.
 
-#### GPS page
+The sign describes timing offset, not oscillator speed:
 
-The GPS-focused page shows:
+- positive `Ph` means local `PPSUTC` is later than the calibrated phase target;
+- negative `Ph` means local `PPSUTC` is earlier than the calibrated phase target;
+- zero means the local PPS is aligned with the calibrated phase target.
 
-- local time and day;
-- measured frequency;
-- GPS position or acquisition information;
-- altitude and satellite information;
-- uptime;
-- UTC time and enclosure temperature;
-- absolute corrected phase offset and current control or lock state.
+A negative phase value by itself does not mean that the OCXO is slow. Frequency error is indicated by how phase changes over time.
 
-#### Sensor page
+Small values are shown in nanoseconds. At about 1000 ns the display switches to `us` so the state field can remain fixed in position.
 
-The sensor-focused page shows:
+`Ph:---ns` means no stable phase estimate is currently available.
 
-- local time and day;
-- measured frequency;
-- enclosure temperature and pressure;
-- enclosure humidity;
-- OCXO temperature, supply voltage and current;
-- satellite count and HDOP;
-- UTC time and day;
-- absolute corrected phase offset and current control or lock state.
+The GPS page is useful for checking position, satellite count, uptime and UTC date. The sensor page is useful for checking enclosure conditions, OCXO temperature/supply/current, satellite count and HDOP.
 
-When the receiver is operating in timing mode, the GPS-quality line shows:
+When the receiver is in **fixed-position timing mode**, the sensor page shows:
 
 ```text
 HDOP:TIME
 ```
 
 instead of a numeric HDOP value.
+
+The bottom-row state label tells the operator what the unit is doing:
+
+| Label | Meaning |
+|---|---|
+| `WARMUP` | OCXO is warming up |
+| `CALIB` | hardware calibration is running |
+| `WGPS` | waiting for a usable GPS fix |
+| `WPPS` | waiting for a usable PPS reference |
+| `WFREQ` | building the fresh 100-second frequency average |
+| `D-ACQ` | discipline is active and lock is being acquired |
+| `D-FLCK` | frequency lock is qualified |
+| `D-PLCK` | phase lock is qualified |
+| `MHOLD` | manual holdover |
+| `AHOLD` | automatic holdover after reference loss |
+
+The `D-` labels are used only while the unit is in `DISCIPLINE`. They describe the unit-wide lock state, not the active algorithm's private internal state.
+
+The detailed qualification rules and transitions are described in the control- and lock-state sections of this manual.
 
 ### 9.2 RED ALARM LED
 
@@ -923,18 +973,43 @@ The normal telemetry exposes several values from the phase-control path. For day
 |---|---|
 | `Vphase` | analog output of the LTIC phase detector |
 | `qErr` | receiver-reported timing error of the physical GPS PPS edge |
-| `dph` | corrected instantaneous phase measurement for the current second |
+| `dph` | measured phase offset from the calibrated LTIC zero, with qErr correction when available and enabled |
 | `phase` | the selected algorithm's filtered or estimated phase used for control |
 | `PWM` | digital OCXO steering command |
 | `Vctl` | filtered analog control voltage applied to the OCXO EFC input |
 
 `dph` can move noticeably from one second to the next because it is an instantaneous measurement. `phase` is the discipline algorithm's filtered or estimated view and normally changes more smoothly. The exact relationship depends on the selected algorithm.
 
-picDIV divides the OCXO's 10 MHz output to produce one `PPSUTC` signal. The firmware asserts the picDIV ARM input for slightly more than one second so that a physical GPS PPS rising edge arrives while picDIV is armed. That GPS PPS edge establishes the UTC alignment of the `PPSUTC` rising edge.
+picDIV divides the OCXO's 10 MHz output to produce one `PPSUTC` signal. Arming temporarily stops this output. The firmware holds the ARM input active for slightly more than one second, then releases it so picDIV can synchronize to the next GPS PPS rising edge.
+
+After successful arming, the two PPS edges should be closely aligned. This initial alignment is available with all four algorithms, including Algorithm 0. Only Algorithms 11-13 actively correct subsequent phase drift.
+
+With valid LC calibration, `dph` is also available in Algorithm 0 as a diagnostic measurement; it is not used for steering. The calibrated LTIC anchor represents a nonzero detector charging interval, so a fresh `dph` reading after arming need not be near zero.
+
+#### What PPSUTC means in practice
+
+A GPSDO can produce a very stable 10 MHz frequency and a stable one-pulse-per-second output without the PPS rising edge occurring exactly at the UTC second. In the current firmware, Algorithms 11-13 steer the OCXO to keep the local PPS close to the calibrated LTIC operating point, not to make the two physical PPS edges coincide.
+
+For example, on the tested board, the local PPS rising edge was observed about **1.2 µs (1200 ns) later** than the GPS receiver's physical PPS while Algorithm 11 was phase-locked and `dph` was close to zero. A simplified view of that situation is:
+
+```text
+GPS receiver PPS:  rising edge at       0 ns  (reference)
+Local PPSUTC:      rising edge at   +1200 ns
+Reported dph:                       about 0 ns
+Lock status:                       Phase lock
+```
+
+This is not a contradiction: `dph` measures the error relative to the calibrated target, and that target itself corresponds to a delay. The ±100 ns phase-lock entry threshold therefore does not mean that the external PPS is within 100 ns of UTC.
+
+The front-panel `PPSUTC` is the OCXO-derived PPS intended to represent the UTC second. It is not yet a calibrated absolute UTC timing output. The example is specific to the tested hardware; it is not a guaranteed delay or a correction value for every board. Receiver timing errors and signal-path delays must also be considered. If an application requires accurate absolute UTC timing, measure and verify the external PPS against an independent timing reference. Compensation of the fixed timing offset is planned future work.
+
+Use `AP` to request manual synchronization when GPS PPS is available. This interrupts `PPSUTC` temporarily. Allow several PPS periods for synchronization and a fresh detector reading; `LTIC:held` indicates a reused reading and `dph:ovf` indicates an out-of-range or invalid measurement. Neither confirms the new phase alignment.
 
 The LTIC uses that same `PPSUTC` signal directly as the local PPS reference, while a buffered copy is available on the front-panel BNC. The BNC output is therefore the same signal, not a separately generated PPS.
 
-If the GPS PPS reference is later lost, `PPSUTC` does **not** stop. It continues from the local OCXO using the last established synchronization. When GPS PPS returns and passes the normal recovery qualification, the firmware arms picDIV again and `PPSUTC` is re-synchronized to the restored GPS/UTC reference.
+If the GPS PPS reference is later lost, `PPSUTC` does **not** stop. It continues from the local OCXO using the last established synchronization.
+
+When GPS PPS returns and passes the normal recovery qualification, Algorithms 11-13 preserve that running `PPSUTC` instead of immediately re-arming picDIV. Their phase loops resume from the preserved phase relationship. Algorithm 0 cannot steer phase, so it performs one delayed re-arm only after a fresh 100-second frequency average is valid and the absolute frequency error has remained within **0.02 Hz for 30 continuous seconds**.
 
 During CT or LC calibration, however, the OCXO is deliberately steered away from normal operation. `PPSUTC` therefore also moves in frequency and/or phase during calibration. The present hardware still exposes that signal on the BNC, so it must not be used as an external UTC timing reference while calibration is active.
 
@@ -965,13 +1040,25 @@ When GPS/PPS returns, the reference is not accepted immediately. The firmware fi
 
 Frequency samples collected during the PPS recovery qualification already contribute to the fresh 100-second frequency average, so `WAIT_FREQ` begins with less than the full 100 seconds remaining.
 
-A typical recovery is:
+For Algorithms 11-13, the previous `PPSUTC` alignment is preserved throughout recovery and the phase loop resumes from that preserved state. Algorithm 0 instead waits for a valid fresh 100-second average and an absolute frequency error within **0.02 Hz for 30 continuous seconds**, then performs one delayed picDIV re-arm because it cannot correct phase itself.
+
+`LOG1` distinguishes the three recovery events, even when periodic reports are paused:
+
+```text
+WARN [GPS] GPS reference lost; automatic holdover engaged.
+INFO [GPS] GPS reference restored; rebuilding frequency average.
+INFO [GPS] Reference recovered; frequency +0.000 Hz, Algorithm 11 Ph +2 ns; returning control.
+```
+
+The restoration message appears when the returning reference qualifies. If the frequency average is already ready, it instead says `GPS reference restored; frequency average available.` The later recovery message marks return to active control and reports the fresh frequency error and, for Algorithms 11-13, signed stable phase when available. The phase value is relative to the calibrated anchor.
+
+A typical recovery with Algorithms 11-13 is:
 
 ```text
 HOLDOVER
    |
    v
-WAIT_PPS / WAIT_FREQ
+WAIT_FREQ
    |
    v
 DISCIPLINE
@@ -979,6 +1066,8 @@ DISCIPLINE
    v
 ACQ -> FLCK -> PLCK
 ```
+
+With Algorithm 0, the final lock progression stops at `FLCK`.
 
 ## 12. GPS receiver behavior
 
@@ -1057,7 +1146,7 @@ H
 
 ```text
 H / ?       Help
-V           Version, authors and build information
+V           Firmware version, compile timestamp, image CRC32 and authors
 SW          Stack/runtime diagnostics
 ```
 
@@ -1076,7 +1165,8 @@ Calibration does not silently alter the operator's report pause/resume setting.
 
 ```text
 CT          Run CT manually
-LC          Run LC manually
+LC          Run LC; retain existing anchor
+LC R        Run LC; determine a new anchor
 ```
 
 These are service commands; missing calibration is handled automatically.
@@ -1095,6 +1185,7 @@ Algorithms 11-13 are rejected if LTIC calibration is not valid.
 ### 15.5 Manual control
 
 ```text
+AP          Request picDIV synchronization (temporarily interrupts PPSUTC)
 F           Flush frequency averaging data
 SP <n>      Set PWM directly
 up1 / up10  Increase PWM
@@ -1114,7 +1205,7 @@ MD          Return to disciplined operation
 
 Required calibration is started automatically, and successful CT and LC results are saved automatically. Normal startup requires no operator intervention.
 
-A typical warm start is:
+A typical warm start with Algorithms 11-13 is:
 
 ```text
 WARMUP
@@ -1123,6 +1214,8 @@ WARMUP
   -> FLCK
   -> PLCK
 ```
+
+With Algorithm 0, the lock-state progression stops at `FLCK`.
 
 If GPS is still being acquired when warm-up finishes, the firmware inserts the required GPS/PPS waiting states automatically.
 
@@ -1182,7 +1275,7 @@ If the countdown does not progress, check the PPS/frequency measurement path.
 CT needs:
 
 - stable GPS/PPS
-- a working PWM/DAC control path
+- a working PWM control path
 - a measurable Vctl response
 - an OCXO EFC input with a plausible tuning range
 
@@ -1241,7 +1334,7 @@ The unit requalifies automatically when the reference returns.
 
 ## 18. Expected automatic behavior
 
-For normal operation, normal automatic operation is:
+The normal automatic sequence is:
 
 ```text
 power on
@@ -1253,7 +1346,7 @@ power on
 -> build fresh 100-second frequency average
 -> enter DISCIPLINE
 -> acquire frequency lock
--> acquire phase lock
+-> acquire phase lock (Algorithms 11-13 only)
 ```
 
 Manual commands are primarily for diagnostics, development and hardware service.
@@ -1262,58 +1355,6 @@ A correctly assembled and calibrated GPSDO operates without routine operator int
 
 ## 19. PC tuner
 
-The PC tuner is an optional desktop interface for monitoring and servicing the GPSDO. Normal automatic operation does not require it.
+The optional PC tuner provides a graphical interface for monitoring, plotting, calibration, logging and algorithm tuning. Normal GPSDO operation does not require it.
 
-### 19.1 Starting the tuner
-
-On Linux, a Python virtual environment is recommended:
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install pyserial pyqtgraph PySide6
-python3 tools/gpsdo_tuner.py
-```
-
-After the packages have been installed once, later sessions normally require only activation of the virtual environment and starting `tools/gpsdo_tuner.py`.
-
-### 19.2 Connection modes
-
-The connection selector provides two choices.
-
-**Serial** connects to a local serial device. Select the device and baud rate, then press **Connect**.
-
-**ser2net** connects through a raw TCP serial bridge. Enter the gateway host/IP address and TCP listening port, then press **Connect**.
-
-The tuner initially shows TCP port `8888`, but the correct value is whatever port the gateway has been configured to listen on.
-
-In `ser2net` mode, the gateway owns the physical UART configuration. Set the gateway's serial baud rate and framing to match the GPSDO port; the tuner supplies only the TCP host and port.
-
-The TCP mode is generic and works with transparent raw TCP-to-serial gateways. It is not tied to a specific gateway vendor.
-
-### 19.3 What the tuner shows
-
-The tuner provides:
-
-- live plots and telemetry;
-- raw serial monitoring and manual command entry;
-- logging;
-- CT/LC calibration controls and the CT-derived OCXO plant gain `K`;
-- Algorithm 11 controls;
-- Algorithm 12 controls;
-- Algorithm 13 Kalman controls and state listing.
-
-The top status area deliberately separates:
-
-- **Discipline** — the unit-wide state, shown as `Acquiring`, `Frequency locked` or `Phase locked`;
-- **Algorithm internal state** — the private working state reported by the active algorithm.
-
-These are different indicators and should not be interpreted as interchangeable lock states.
-
-When Algorithm 13 is active, the phase plot can show both the measured phase and the Kalman-estimated phase. The measured trace remains visible on top of the thicker estimate trace.
-
-The raw monitor and saved logs show the actual firmware output. If a tuner field is missing or looks wrong, check the raw output before assuming the firmware stopped reporting the value.
-
-The tuner and firmware should be kept reasonably close in version because the tuner depends on the firmware's current telemetry fields and command set.
-
+See [TUNER.md](TUNER.md) for installation, connection and operating instructions.
