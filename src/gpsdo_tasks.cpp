@@ -72,6 +72,26 @@ float         g_ltic_voltage   = 0.0f;
 static float  s_ltic_qerr_ns   = 0.0f;
 static bool   s_ltic_qerr_valid = false; /* validity of the qErr captured with Vphase */
 volatile bool g_ltic_kept        = false; /* true when the previous accepted Vphase is reused */
+static bool s_ltic_lc_qerr_ok = false;
+static bool s_ltic_lc_voltage_ok = false;
+static uint32_t s_ltic_lc_sequence = 0;
+static uint32_t s_ltic_lc_last_frame = 0;
+static float s_ltic_lc_bend_voltage = 0.0f, s_ltic_lc_bend_qerr_ns = 0.0f;
+static bool s_ltic_lc_bend_ok = false, s_ltic_lc_bend_qerr_ok = false;
+
+ltic_cal_sample_t ltic_cal_sample()
+{
+    taskENTER_CRITICAL();
+    const ltic_cal_sample_t sample = {
+        g_ltic_voltage, s_ltic_qerr_ns, s_ltic_lc_sequence,
+        s_ltic_lc_voltage_ok, s_ltic_lc_qerr_ok && g_qerr_enable,
+        g_ltic_kept,
+        s_ltic_lc_bend_voltage, s_ltic_lc_bend_qerr_ns,
+        s_ltic_lc_bend_ok, s_ltic_lc_bend_qerr_ok && g_qerr_enable
+    };
+    taskEXIT_CRITICAL();
+    return sample;
+}
 
 /* ltic_read_fast — read PA1 (the TIC ramp) ~50 µs after the PPS edge, from
  * vFreqRelayTask (which is woken directly by the GPS-PPS ISR). Oversamples
@@ -861,6 +881,9 @@ void ltic_read_fast(bool synced)
 
     float est = 0.0f;
     bool hold = false;
+    bool lc_estimate_ok = false;
+    bool lc_bend_ok = false;
+    float lc_bend_level = 0.0f;
 
     static uint8_t s_hold = 0u;
     static float s_last_slope_per_tick = 0.0f;
@@ -881,6 +904,7 @@ void ltic_read_fast(bool synced)
         xTaskResumeAll();
 
         est = (float)med;
+        lc_estimate_ok = fresh;  /* preserve explicitly selected median mode */
         synced = false;
     } else {
         int32_t lag = 0;
@@ -937,6 +961,16 @@ void ltic_read_fast(bool synced)
                               &bend_err, &bend_sig,
                               &third, &third_off,
                               &level, &slope, &fit_why);
+        lc_estimate_ok = timed && synced && fit_ok;
+        /* The bend gate returns before the final ADC-range check. Repeat
+         * that check for the expanded-fit candidate, without rerunning the fit. */
+        if (fresh && g_calib_active && g_calib_kind == CALIB_LC &&
+            timed && synced && !fit_ok && bend_rejected &&
+            fit_why == LTIC_WHY_BEND && isfinite(level) &&
+            level > -0.5f && level < 4095.5f) {
+            lc_bend_level = level;
+            lc_bend_ok = true;
+        }
 
         if (third > 0) {
             ++g_ltic_third_rejects;
@@ -1019,6 +1053,12 @@ void ltic_read_fast(bool synced)
         if (thr > 400) thr = 400;
     }
 
+    /* Do not bypass the independent voltage-jump guard in the shadow fit.
+     * Only admit candidates inside the normal one-step acceptance band;
+     * do not simulate/modify pending, last_ok, or hold state. */
+    lc_bend_ok = lc_bend_ok && last_ok >= 0.0f &&
+                 fabsf(lc_bend_level - last_ok) <= (float)thr;
+
     float accepted;
     bool kept = false;
 
@@ -1042,6 +1082,7 @@ void ltic_read_fast(bool synced)
 
     last_ok = accepted;
     g_ltic_adc_avg = (int16_t)lroundf(accepted);
+    taskENTER_CRITICAL();
     g_ltic_kept    = kept;
     g_ltic_voltage = (accepted / 4096.0f) * 3.3f;
 
@@ -1054,6 +1095,25 @@ void ltic_read_fast(bool synced)
         s_ltic_qerr_ns = ubx_timtp_correction_ns();
         ubx_timtp_latch(gFreqSnap.ppscount);
     }
+    /* LC consumes only new, accepted estimates, not held or fallback
+     * voltages. Keep voltage and qErr validity independent. Normal discipline
+     * still uses exactly the same published voltage and correction as before. */
+    const uint32_t frame = g_qerr_count;
+    s_ltic_lc_voltage_ok = fresh && !kept && lc_estimate_ok;
+    s_ltic_lc_qerr_ok = s_ltic_lc_voltage_ok && s_ltic_qerr_valid &&
+                        frame != s_ltic_lc_last_frame;
+    s_ltic_lc_bend_ok = lc_bend_ok;
+    s_ltic_lc_bend_voltage = lc_bend_ok ? lc_bend_level * (3.3f / 4096.0f) : 0.0f;
+    /* Current PPS qErr, not the retained correction for a held voltage.
+     * Same frame freshness test as the primary LC snapshot; no latch update. */
+    s_ltic_lc_bend_qerr_ok = lc_bend_ok && g_qerr_enable && g_qerr_valid &&
+                             frame != s_ltic_lc_last_frame;
+    s_ltic_lc_bend_qerr_ns = s_ltic_lc_bend_qerr_ok ? ubx_timtp_correction_ns() : 0.0f;
+    if (fresh) {
+        ++s_ltic_lc_sequence;
+        s_ltic_lc_last_frame = frame;
+    }
+    taskEXIT_CRITICAL();
 
 #ifdef GPSDO_LTIC_ACTIVE_RESET
     pinMode(PIN_LTIC_VPHASE, OUTPUT);

@@ -195,6 +195,7 @@ void uptime_snapshot(Uptime_t *out);     /* format the counter, no locking     *
 #define EVT_REPORT_TAB        (1u << 4)
 #define EVT_NEED_CT           (1u << 6)   /* CT: centre PWM + measure plant K */
 #define EVT_NEED_LTIC_CAL     (1u << 7)   /* LC: LTIC self-calibration       */
+#define EVT_LTIC_REANCHOR     (1u << 8)   /* LC R: choose a new anchor once  */
 
 /* ---- RTOS handles ------------------------------------------------------ */
 extern SemaphoreHandle_t xFreqMutex;

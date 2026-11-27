@@ -29,6 +29,8 @@
 #include "gpsdo_algorithms.h"
 #include "gpsdo_hw_cal.h"
 #include "gpsdo_adc.h"
+#include "gpsdo_ltic.h"
+#include "gpsdo_ubx_timtp.h"
 #include <Arduino.h>
 #include <string.h>
 #include <stdarg.h>
@@ -610,14 +612,196 @@ static bool s_lc_last_passed = false;
 static bool      s_lc_previous_valid = false;
 static LticCal_t s_lc_previous;
 
-static void do_ltic_calibrate(void)
+/* LC sweep-rate regression. Relative PPS and count deviation avoid
+ * subtracting large nearly equal floating point counter values. The existing
+ * endpoint measurement remains the fallback if the trace is unsuitable. */
+struct LcRatePoint {
+    uint16_t pps;
+    int16_t deviation;
+};
+
+struct LcRateTrace {
+    LcRatePoint points[LTIC_CAL_SECS + 2u];
+    uint64_t count0;
+    uint32_t pps0;
+    unsigned n, duplicates, missed;
+    bool consistent;
+    const char *fault;
+
+    void reject(const char *reason) {
+        consistent = false;
+        if (!fault) fault = reason;
+    }
+
+    void start(uint64_t count, uint32_t pps, bool coherent) {
+        count0 = count; pps0 = pps;
+        n = duplicates = missed = 0;
+        fault = nullptr;
+        consistent = coherent && count != 0;
+        if (!consistent) fault = "initial counter snapshot unavailable or inconsistent";
+        if (consistent) points[n++] = {0, 0};
+    }
+
+    void add(uint64_t count, uint32_t pps, bool coherent) {
+        if (!consistent) return;
+        if (!coherent) { reject("raw counter differs from validated PPS snapshot"); return; }
+        if (count < count0 || pps < pps0) {
+            reject("counter or PPS sequence moved backwards"); return;
+        }
+        const uint32_t t = pps - pps0;
+        if (t > 65535u) { reject("PPS sequence discontinuity"); return; }
+        const uint64_t nominal = (uint64_t)t * BASE_FREQ;
+        const uint64_t actual = count - count0;
+        /* A discontinuity must not masquerade as sub-count precision.
+         * The expected ramp is about 0.06 counts/s; allow a very generous
+         * 10 counts/s between observations, with two counts of slack. */
+        if ((actual >= nominal ? actual - nominal : nominal - actual) > 32767u) {
+            reject("counter deviation exceeds trace range"); return;
+        }
+        const int32_t d = actual >= nominal ? (int32_t)(actual - nominal)
+                                           : -(int32_t)(nominal - actual);
+        const LcRatePoint &last = points[n - 1u];
+        if (t < last.pps || (t == last.pps && d != last.deviation)) {
+            reject("counter changed without a matching PPS advance"); return;
+        }
+        if (t == last.pps) { ++duplicates; return; }
+        const int32_t step = d - last.deviation;
+        const int32_t limit = 10 * (int32_t)(t - last.pps) + 2;
+        if (step < -limit || step > limit) {
+            reject("counter discontinuity during transit"); return;
+        }
+        if (n >= LTIC_CAL_SECS + 2u) {
+            reject("counter trace capacity exceeded"); return;
+        }
+        points[n++] = {(uint16_t)t, (int16_t)d};
+    }
+};
+
+struct LcRateFit {
+    double rate, rms_counts, peak_counts;
+    bool valid;
+};
+
+static LcRateFit lc_rate_fit(const LcRatePoint *p, unsigned n)
+{
+    LcRateFit r = {};
+    if (n < 3u || p[n - 1u].pps <= p[0].pps) return r;
+    double st = 0.0, sd = 0.0;
+    for (unsigned i = 0; i < n; ++i) { st += p[i].pps; sd += p[i].deviation; }
+    const double mt = st / n, md = sd / n;
+    double tt = 0.0, td = 0.0;
+    for (unsigned i = 0; i < n; ++i) {
+        const double x = p[i].pps - mt;
+        tt += x * x; td += x * (p[i].deviation - md);
+    }
+    if (tt <= 0.0) return r;
+    const double slope = td / tt;
+    double sse = 0.0;
+    for (unsigned i = 0; i < n; ++i) {
+        const double e = p[i].deviation - md - slope * (p[i].pps - mt);
+        sse += e * e;
+        r.peak_counts = fmax(r.peak_counts, fabs(e));
+    }
+    r.rate = slope * (1.0e9 / (double)BASE_FREQ);
+    r.rms_counts = sqrt(sse / n);
+    r.valid = isfinite(r.rate) && isfinite(r.rms_counts);
+    return r;
+}
+
+/* A preliminary avg100 rate steers the PWM; it cannot calibrate the
+ * detector. Require coherent counter endpoints across the actual transit.
+ * The trace also guards against a reset, dropped PPS or counter jump that
+ * could make a plausible-looking endpoint difference misleading. */
+static const char *lc_validate_endpoint(const LcRateTrace &trace,
+                                        uint64_t count1, uint32_t pps1,
+                                        unsigned elapsed, double &rate)
+{
+    if (!trace.consistent) return trace.fault ? trace.fault : "inconsistent counter trace";
+    if (count1 <= trace.count0 || pps1 <= trace.pps0)
+        return "counter did not advance";
+    const uint32_t span = pps1 - trace.pps0;
+    if (span < 60u || span > elapsed + 1u || elapsed > span + 1u)
+        return "PPS interval does not match the measured transit";
+    if (trace.n < 2u || trace.points[0].pps != 0u ||
+        trace.points[trace.n - 1u].pps != span)
+        return "counter endpoints missing from trace";
+    if (trace.n * 100u < (span + 1u) * 95u)
+        return "insufficient counter coverage";
+    for (unsigned i = 1; i < trace.n; ++i)
+        if (trace.points[i].pps - trace.points[i - 1u].pps > 3)
+            return "counter observation gap";
+    const uint64_t dc = count1 - trace.count0;
+    const uint64_t nominal = (uint64_t)span * BASE_FREQ;
+    const int64_t deviation = dc >= nominal ? (int64_t)(dc - nominal)
+                                             : -(int64_t)(nominal - dc);
+    if (deviation != trace.points[trace.n - 1u].deviation)
+        return "counter endpoints disagree with trace";
+    const double measured = (double)deviation * (1.0e9 / (double)BASE_FREQ) / span;
+    if (!isfinite(measured) || fabs(measured) <= 0.1 || fabs(measured) >= 100.0)
+        return "measured sweep rate outside usable range";
+    rate = measured;
+    return nullptr;
+}
+
+/* Rate regression guards: use a nearly complete, coherent and approximately
+ * constant-rate trace. A rejected regression leaves the endpoint unchanged.
+ * These limits describe the counter measurement, not LTIC detector physics. */
+static const char *lc_select_rate(const LcRateTrace &trace, unsigned span,
+                                  double endpoint, double &rate)
+{
+    if (!trace.consistent || trace.n < 3u || span < 200u ||
+        trace.points[0].pps != 0u || trace.points[trace.n - 1u].pps != span)
+        return "counter trace incomplete or inconsistent";
+    if (trace.n * 100u < (span + 1u) * 95u)
+        return "insufficient counter coverage";
+    unsigned half = 0;
+    for (unsigned i = 1; i < trace.n; ++i) {
+        if (trace.points[i].pps - trace.points[i - 1u].pps > 3)
+            return "counter observation gap";
+        if (trace.points[i].pps <= span / 2u) half = i;
+    }
+    const double count_ns = 1.0e9 / (double)BASE_FREQ;
+    const double trace_endpoint = (double)trace.points[trace.n - 1u].deviation * count_ns / span;
+    if (!isfinite(endpoint) || fabs(trace_endpoint - endpoint) > 1e-5)
+        return "counter endpoints disagree";
+    const LcRateFit fit = lc_rate_fit(trace.points, trace.n);
+    if (!fit.valid || fabs(fit.rate) <= 0.1 || fabs(fit.rate) >= 100.0 ||
+        (fit.rate < 0.0) != (endpoint < 0.0) ||
+        fabs(fit.rate - endpoint) > count_ns / span ||
+        fabs(fit.rate - endpoint) > 0.10 * fabs(endpoint))
+        return "regression rate inconsistent with endpoint";
+    if (fit.rms_counts > 0.50 || fit.peak_counts > 1.25)
+        return "counter residuals too large";
+    const LcRateFit first = lc_rate_fit(trace.points, half + 1u);
+    const LcRateFit second = lc_rate_fit(trace.points + half, trace.n - half);
+    if (!first.valid || !second.valid ||
+        fabs(first.rate - second.rate) > fmax(0.25, 0.05 * fabs(fit.rate)))
+        return "sweep rate changed during transit";
+    rate = fit.rate;
+    return nullptr;
+}
+
+static __attribute__((noinline)) void do_ltic_calibrate(void)
 {
     s_lc_previous_valid = hw_cal_ltic_valid();
     if (s_lc_previous_valid)
         s_lc_previous = g_ltic_cal;
+    /* Consume the explicit re-anchor request even if this LC fails early. */
+    const bool reanchor = (xEventGroupClearBits(xSysEvents, EVT_LTIC_REANCHOR) &
+                           EVT_LTIC_REANCHOR) != 0;
+    const bool retain_anchor = s_lc_previous_valid && !reanchor;
+    const double retained_anchor = retain_anchor ? (double)s_lc_previous.zero_offset : 0.0;
 
     s_lc_last_passed = false;
     gpsdo_log_event(GPSDO_LOG_INFO, "CAL", "LTIC calibration started.");
+    if (retain_anchor) {
+        char av[20]; cal_fmt_float(av, sizeof(av), retained_anchor, 4u);
+        gpsdo_logf(GPSDO_LOG_INFO, "CAL", "LTIC retaining operating point %s V.", av);
+    } else {
+        gpsdo_log_event(GPSDO_LOG_INFO, "CAL", reanchor
+            ? "LTIC determining a new operating point as requested."
+            : "LTIC determining the initial operating point.");
+    }
     calib_status_setf("starting detector calibration");
     g_calib_active = true;
     g_calib_kind   = CALIB_LC;
@@ -683,7 +867,7 @@ static void do_ltic_calibrate(void)
     /* commanded fallback offset: NEGATIVE, matching the sweep direction
      * (interval grows when the OCXO runs below 10 MHz) */
     int32_t cmd_off = (int32_t)(-0.06 * lsbhz0);
-    bool rate_measured = false;            /* true once avg100 gave the rate */
+    bool rate_measured = false;            /* true only after a validated transit measurement */
     /* Fallback rate = the rate actually COMMANDED (cmd_off LSB -> Hz -> ns/s;
      * x100 because 1 Hz at 10 MHz is 100 ns/s). Replaced by the measured
      * value in the 110 s window below when that read is sane. */
@@ -788,8 +972,7 @@ static void do_ltic_calibrate(void)
         }
 
         if (r_ok && r >= RATE_MIN && r <= RATE_MAX) {
-            phase_rate    = r;
-            rate_measured = true;
+            phase_rate    = r;            /* preliminary steering rate only */
             ramp_pwm      = meas_pwm;
         } else if (r_ok) {
             /* Ran out of tries but we DID measure, and meas_pwm already holds the
@@ -936,7 +1119,25 @@ static void do_ltic_calibrate(void)
      * ================================================================== */
     static float    s_v[300];
     static uint16_t s_t[300];
+    static float    s_qerr[300];
+    /* Expanded fit: exact primary fit samples + eligible bend rejects.
+     * One entry at most per sweep second. Static to keep control stack small. */
+    static_assert(LTIC_CAL_SECS <= 300u, "LC shadow buffer size");
+    static float    s_shadow_v[300], s_shadow_qerr[300];
+    static uint16_t s_shadow_t[300];
+    static bool     s_shadow_extra[300];
+    uint16_t shadow_cnt = 0;
+    const auto shadow_append = [&](float v, float q, uint16_t t, bool extra) {
+        if (shadow_cnt >= 300u) return;
+        s_shadow_v[shadow_cnt] = v;
+        s_shadow_qerr[shadow_cnt] = q;
+        s_shadow_t[shadow_cnt] = t;
+        s_shadow_extra[shadow_cnt++] = extra;
+    };
+    const bool saw_requested = g_qerr_enable;
+    uint16_t saw_valid = 0;
     uint16_t cnt = 0, railed = 0;
+    uint16_t skipped_held = 0, skipped_invalid = 0, skipped_repeat = 0;
     float v_prev = -1.0f, vlow = 3.3f, vhigh = 0.0f;
     int consec_rail = 0;
     bool saturated = false;
@@ -947,23 +1148,58 @@ static void do_ltic_calibrate(void)
      * the final ns/V calibration.  fcount64 is the cumulative TIM2 count at
      * GPS PPS; differencing it over the whole transit gives one-count
      * resolution over the complete measurement interval. */
-    uint64_t ramp_count0 = 0;
-    uint32_t ramp_pps0   = 0;
-    bool ramp_count_ok   = false;
+    double ramp_endpoint_rate = 0.0;
+    static LcRateTrace rate_trace;
+    rate_trace.start(0, 0, false);
 
     if (xSemaphoreTake(xFreqMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-        ramp_count0 = gFreq.fcount64;
-        ramp_pps0   = gFreq.ppscount;
-        ramp_count_ok = (ramp_count0 != 0);
+        rate_trace.start(gFreq.fcount64, gFreq.ppscount,
+                         gFreqSnap.fcount64 == gFreq.fcount64 &&
+                         gFreqSnap.ppscount == gFreq.ppscount);
         xSemaphoreGive(xFreqMutex);
+    } else {
+        rate_trace.fault = "initial counter snapshot unavailable (mutex)";
     }
 
     /* Transit may finish early on sustained saturation. Until then the
      * countdown is simply the maximum remaining transit window. */
     g_calib_remaining = LTIC_CAL_SECS;
+    uint32_t last_sequence = ltic_cal_sample().sequence;
+    unsigned ramp_elapsed = 0;
     for (uint16_t t = 1; t <= LTIC_CAL_SECS; t++) {
         wait_secs_pwm(1, ramp_pwm);
-        float v = g_ltic_voltage;
+        ramp_elapsed = t;
+        const ltic_cal_sample_t sample = ltic_cal_sample();
+        /* Independent of ADC validity and the 2 mV deduplication filter.
+         * No blocking wait or logging for the intermediate snapshots. */
+        if (rate_trace.consistent) {
+            if (xSemaphoreTake(xFreqMutex, 0) == pdTRUE) {
+                rate_trace.add(gFreq.fcount64, gFreq.ppscount,
+                               gFreqSnap.fcount64 == gFreq.fcount64 &&
+                               gFreqSnap.ppscount == gFreq.ppscount);
+                xSemaphoreGive(xFreqMutex);
+            } else ++rate_trace.missed;
+        }
+        const bool new_sample = sample.sequence != last_sequence;
+        last_sequence = sample.sequence;
+        if (!new_sample || !sample.voltage_ok || !isfinite(sample.voltage)) {
+            /* Capture the actual rejected linear estimate, never the held
+             * or fallback voltage. Use the same rail limits as primary LC.
+             * No extra dedup of rejected PPS: preserve the exact A subset. */
+            if (new_sample && sample.bend_ok && isfinite(sample.bend_voltage) &&
+                sample.bend_voltage > 0.02f && sample.bend_voltage < 3.28f) {
+                const float q = sample.bend_qerr_ok && isfinite(sample.bend_qerr_ns)
+                              ? sample.bend_qerr_ns : NAN;
+                shadow_append(sample.bend_voltage, q, t, true);
+            }
+            if (!new_sample) ++skipped_repeat;
+            else if (sample.kept) ++skipped_held;
+            else ++skipped_invalid;
+            consec_rail = 0;
+            continue;
+        }
+        const float v = sample.voltage, qerr = sample.qerr_ns;
+        const bool qerr_ok = sample.qerr_ok && isfinite(qerr);
         if (v >= 3.28f || v <= 0.02f) {
             railed++;
             /* end-of-transit: sustained rail (either end) after real data */
@@ -972,20 +1208,25 @@ static void do_ltic_calibrate(void)
         }
         consec_rail = 0;
         if (v_prev >= 0.0f && fabsf(v - v_prev) <= 0.002f) continue;   /* dedup steps */
-        if (cnt < 300) { s_v[cnt] = v; s_t[cnt] = t; cnt++; }
+        if (cnt < 300) {
+            s_v[cnt] = v; s_t[cnt] = t;
+            s_qerr[cnt] = qerr_ok ? qerr : NAN;
+            if (qerr_ok) ++saw_valid;
+            shadow_append(v, s_qerr[cnt], t, false);
+            cnt++;
+        }
         if (v < vlow)  vlow  = v;
         if (v > vhigh) vhigh = v;
         v_prev = v;
-        /* DIAGNOSTIC: print every sample (1/s) so a full exponential-model fit
-         * can be done off-line. Dedup still feeds s_v[], so cnt is the
-         * fit-array index; this raw stream catches every second including
-         * flat ones the dedup skips. Revert to (t % 30u) after the model is
-         * verified. */
+        /* Live progress reports the most recently collected primary fit sample
+         * and its paired qErr; deduplicated and railed readings are excluded. */
         {
-            char vtxt[16];
+            char vtxt[16], qtxt[16];
             cal_fmt_float(vtxt, sizeof(vtxt), (double)v, 3u);
-            calib_status_setf("transit %us: V=%s, samples=%u",
-                              (unsigned)t, vtxt, (unsigned)cnt);
+            if (qerr_ok) cal_fmt_float(qtxt, sizeof(qtxt), qerr, 1u);
+            else strcpy(qtxt, "n/a");
+            calib_status_setf("transit %us: V=%s, samples=%u, qErr=%s",
+                              (unsigned)t, vtxt, (unsigned)cnt, qtxt);
         }
     }
 
@@ -993,45 +1234,59 @@ static void do_ltic_calibrate(void)
      * ramp.  The two snapshots refer to GPS-PPS capture points, so dividing
      * their count difference by the PPS difference gives the true average
      * OCXO frequency over exactly that interval. */
-    if (ramp_count_ok) {
-        uint64_t ramp_count1 = 0;
-        uint32_t ramp_pps1   = 0;
+    uint64_t ramp_count1 = 0;
+    uint32_t ramp_pps1 = 0;
+    if (xSemaphoreTake(xFreqMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        ramp_count1 = gFreq.fcount64;
+        ramp_pps1 = gFreq.ppscount;
+        rate_trace.add(ramp_count1, ramp_pps1,
+                       gFreqSnap.fcount64 == ramp_count1 &&
+                       gFreqSnap.ppscount == ramp_pps1);
+        xSemaphoreGive(xFreqMutex);
+    } else {
+        rate_trace.reject("final counter snapshot unavailable (mutex)");
+    }
 
-        if (xSemaphoreTake(xFreqMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-            ramp_count1 = gFreq.fcount64;
-            ramp_pps1   = gFreq.ppscount;
-            xSemaphoreGive(xFreqMutex);
-        }
+    const char *rate_fault = lc_validate_endpoint(rate_trace, ramp_count1,
+                                                  ramp_pps1, ramp_elapsed,
+                                                  ramp_endpoint_rate);
+    if (rate_fault) {
+        gpsdo_dac_write16(saved_pwm);
+        xEventGroupClearBits(xSysEvents, EVT_NEED_LTIC_CAL);
+        g_calib_active = false; g_calib_kind = CALIB_NONE; g_calib_remaining = 0;
+        gpsdo_logf(GPSDO_LOG_ERROR, "CAL",
+                   "LTIC calibration failed: %s; sweep rate not verified, result not saved.",
+                   rate_fault);
+        gpsdo_logf(GPSDO_LOG_INFO, "CAL",
+                   "LTIC counter coverage at failure: %u observations, %u duplicates, %u mutex misses; transit %u s, first/last PPS %lu/%lu.",
+                   rate_trace.n, rate_trace.duplicates, rate_trace.missed, ramp_elapsed,
+                   (unsigned long)rate_trace.pps0, (unsigned long)ramp_pps1);
+        return;
+    }
 
-        if (ramp_pps1 > ramp_pps0 &&
-            ramp_count1 > ramp_count0 &&
-            (ramp_pps1 - ramp_pps0) >= 60u) {
-
-            uint32_t dt = ramp_pps1 - ramp_pps0;
-            uint64_t dc = ramp_count1 - ramp_count0;
-
-            double ramp_freq = (double)dc / (double)dt;
-            double ramp_rate =
-                (ramp_freq - (double)BASE_FREQ) /
-                (double)BASE_FREQ * 1.0e9;
-
-            if (fabs(ramp_rate) > 0.1 && fabs(ramp_rate) < 100.0) {
-                {
-                    char rate[20]; cal_fmt_float(rate, sizeof(rate), ramp_rate, 3u);
-                    gpsdo_logf(GPSDO_LOG_INFO, "CAL",
-                               "LTIC refined sweep rate: %s ns/s over %lu PPS.",
-                               rate, (unsigned long)dt);
-                }
-
-                phase_rate    = ramp_rate;
-                rate_measured = true;
-            }
-        }
+    const uint32_t dt = ramp_pps1 - rate_trace.pps0;
+    phase_rate = ramp_endpoint_rate;
+    rate_measured = true;
+    const char *reason = lc_select_rate(rate_trace, dt, ramp_endpoint_rate, phase_rate);
+    if (reason) {
+        char rate[20]; cal_fmt_float(rate, sizeof(rate), phase_rate, 4u);
+        gpsdo_logf(GPSDO_LOG_WARN, "CAL",
+                   "LTIC sweep rate: %s ns/s over %lu PPS (validated endpoints; %s).",
+                   rate, (unsigned long)dt, reason);
+    } else {
+        char rate[20]; cal_fmt_float(rate, sizeof(rate), phase_rate, 4u);
+        gpsdo_logf(GPSDO_LOG_INFO, "CAL",
+                   "LTIC sweep rate: %s ns/s over %lu PPS (counter regression).",
+                   rate, (unsigned long)dt);
     }
 
     if (railed > 0)
         gpsdo_logf(GPSDO_LOG_INFO, "CAL",
                    "LTIC transit skipped %u railed samples.", (unsigned)railed);
+    gpsdo_logf(GPSDO_LOG_INFO, "CAL",
+               "LTIC transit collected %u fit samples; skipped %u held, %u invalid and %u repeated readings.",
+               (unsigned)cnt, (unsigned)skipped_held, (unsigned)skipped_invalid,
+               (unsigned)skipped_repeat);
     calib_status_setf("transit collected %u samples%s", (unsigned)cnt,
                       saturated ? "; saturation reached" : "");
 
@@ -1072,7 +1327,11 @@ static void do_ltic_calibrate(void)
     if (falling)
         gpsdo_log_event(GPSDO_LOG_INFO, "CAL", "LTIC detector transit direction: falling.");
     double range_ns = 0.0, nsv = 0.0, zero_off = (double)vlow + 0.5 * span;
-    bool transit_ok = (t90 > t10) && (t90 - t10) >= 5;
+    /* A first sample already beyond the retrospectively derived 10% point
+     * implies a later excursion toward the start end of the ramp. The first
+     * crossing is then not a trustworthy transit measurement. */
+    const bool transit_start_ok = t10 > s_t[0];
+    bool transit_ok = transit_start_ok && (t90 > t10) && (t90 - t10) >= 5;
     if (transit_ok && fabs(phase_rate) > 0.1)
         range_ns = fabs(phase_rate) * (double)(t90 - t10) / 0.8;
 
@@ -1092,21 +1351,49 @@ static void do_ltic_calibrate(void)
      * anchor at 1.26 V and the fixed 1.85 V would miss its ramp entirely.)
      * We recover Vsat with a 1-D scan: for each candidate Vsat, linearise
      * y = −ln(1 − V/Vsat) against t and pick the Vsat with the lowest
-     * regression residual; anchor = 0.632·Vsat. This makes LC fully
-     * self-adapting per board with no configuration. Physics/derivation
-     * credit: GML-5.2. Falls back to the ramp midpoint if the fit fails. */
+     * regression residual. The first LC (or explicit LC R) determines
+     * anchor = 0.632·Vsat. Ordinary recalibration retains the existing anchor
+     * and fits sensitivity there, so uncertainty in Vsat does not move the
+     * phase-lock voltage. Physics/derivation credit: GML-5.2.
+     * Never save a fallback midpoint or whole-ramp sensitivity as a local
+     * calibration if the chosen anchor cannot be measured. */
     int anchor_n = 0;
     double fitted_vsat = 0.0;
+    double fitted_b = 0.0;  /* exponential fit coefficient [1/s], diagnostics only */
     bool anchor_from_vsat = false;
-    {
+    struct RampFit {
+        double vsat, b, anchor, nsv, rms_mv, candidate_vsat, candidate_anchor;
+        int anchor_n;
+        bool anchor_from_vsat;
+        double model_a, model_b;  /* prediction on common data for fit selection */
+    };
+    const auto fit_ramp = [&](bool correct_saw, bool paired_only,
+                              const float *s_v, const uint16_t *s_t,
+                              const float *s_qerr, uint16_t cnt,
+                              float vlow, float vhigh, double span) -> RampFit {
+        RampFit fit = {};
+        (void)vlow; (void)span;  /* model search still uses the original vhigh grid */
+        /* Existing phase convention: raw phase increases with V and
+         * corrected phase = raw phase - qErr. Therefore the measured V
+         * belongs at t + qErr / signed raw-phase rate on the ideal ramp.
+         * Use the observed ramp direction, not the frequency-error sign. */
+        const double signed_rate = falling ? -fabs(phase_rate) : fabs(phase_rate);
+        const auto sample_time = [&](uint16_t i) -> double {
+            return (double)s_t[i] + (correct_saw ? (double)s_qerr[i] / signed_rate : 0.0);
+        };
+        const auto use_sample = [&](uint16_t i) -> bool {
+            return !paired_only || isfinite(s_qerr[i]);
+        };
         /* 1-D Vsat fit: minimise the residual of the linearised charge curve */
         double best_res = 1e300, best_vsat = 0.0;
+        double best_a = 0.0, best_b = 0.0;
         for (double vs = (double)vhigh + 0.01; vs <= 3.30; vs += 0.01) {
             double sx = 0, sy = 0, sxx = 0, sxy = 0; int m = 0; bool ok = true;
             for (uint16_t i = 0; i < cnt; i++) {
+                if (!use_sample(i)) continue;
                 double v = (double)s_v[i];
                 if (v >= vs) { ok = false; break; }
-                double y = -log(1.0 - v / vs), x = (double)s_t[i];
+                double y = -log(1.0 - v / vs), x = sample_time(i);
                 sx += x; sy += y; sxx += x * x; sxy += x * y; m++;
             }
             if (!ok || m < 5) continue;
@@ -1116,46 +1403,268 @@ static void do_ltic_calibrate(void)
             double A = (sy - B * sx) / (double)m;
             double res = 0.0;
             for (uint16_t i = 0; i < cnt; i++) {
+                if (!use_sample(i)) continue;
                 double v = (double)s_v[i];
                 if (v >= vs) continue;
-                double y = -log(1.0 - v / vs), x = (double)s_t[i];
+                double y = -log(1.0 - v / vs), x = sample_time(i);
                 double e = y - (A + B * x); res += e * e;
             }
-            if (res < best_res) { best_res = res; best_vsat = vs; }
+            if (res < best_res) { best_res = res; best_vsat = vs; best_a = A; best_b = B; }
         }
-        /* anchor = 0.632·Vsat if the fit succeeded and it lies in the swept
-         * band; otherwise the measured ramp midpoint */
-        double anchor_v = (double)vlow + 0.5 * span;   /* fallback */
+        /* All fits in this LC use the retained voltage if one exists.
+         * On initial calibration or LC R use the original adaptive anchor.
+         * Check coverage on the actual fit population, including qErr filtering. */
+        const double anchor_v = retain_anchor ? retained_anchor : 0.63212 * best_vsat;
+        fit.model_a = best_a;
+        fit.model_b = best_b;
+        fit.candidate_vsat = best_vsat;
+        fit.candidate_anchor = anchor_v;
+        fit.anchor = anchor_v;
+        if (isfinite(best_vsat) && best_vsat > 0.0 && isfinite(anchor_v) &&
+            anchor_v > 0.0 && anchor_v < best_vsat && isfinite(best_b) &&
+            (falling ? best_b < -1e-9 : best_b > 1e-9)) {
+            double sx = 0, sy = 0, sxx = 0, sxy = 0;
+            double local_low = anchor_v, local_high = anchor_v;
+            unsigned below = 0, above = 0;
+            for (uint16_t i = 0; i < cnt; i++) {
+                if (!use_sample(i)) continue;
+                const double vv = (double)s_v[i];
+                if (fabs(vv - anchor_v) <= LTIC_ANCHOR_WIN_V) {
+                    const double tt = sample_time(i);
+                    sx += tt; sy += vv; sxx += tt * tt; sxy += tt * vv; fit.anchor_n++;
+                    if (vv < anchor_v) ++below;
+                    if (vv > anchor_v) ++above;
+                    local_low = fmin(local_low, vv);
+                    local_high = fmax(local_high, vv);
+                }
+            }
+            /* Retain the original 50 mV bracketing margin, but require
+             * it in the local samples actually used, not just sweep extrema. */
+            const double denom = (double)fit.anchor_n * sxx - sx * sx;
+            if (fit.anchor_n >= 5 && below >= 2 && above >= 2 &&
+                local_low <= anchor_v - 0.05 && local_high >= anchor_v + 0.05 &&
+                fabs(denom) > 1e-9) {
+                const double dvdt = ((double)fit.anchor_n * sxy - sx * sy) / denom;
+                if (isfinite(dvdt) && (falling ? dvdt < -1e-6 : dvdt > 1e-6)) {
+                    fit.nsv = fabs(phase_rate) / fabs(dvdt);
+                    fit.vsat = best_vsat;
+                    fit.b = best_b;
+                    /* This flag now means a valid model AND a measured
+                     * local slope at the chosen (possibly retained) anchor. */
+                    fit.anchor_from_vsat = true;
+                }
+            }
+        }
+        if (!fit.anchor_from_vsat) fit.anchor_n = 0;
+        /* Compare fits in the original voltage domain, not the transformed
+         * domain whose scaling changes with fitted Vsat. */
         if (best_vsat > 0.0) {
-            double a = 0.63212 * best_vsat;
-            if (a >= (double)vlow + 0.05 && a <= (double)vhigh - 0.05) {
-                anchor_v = a;
-                fitted_vsat = best_vsat;
-                anchor_from_vsat = true;
+            double sum = 0.0;
+            unsigned used = 0;
+            for (uint16_t i = 0; i < cnt; ++i) {
+                if (!use_sample(i)) continue;
+                const double pred = best_vsat * (1.0 - exp(-(best_a + best_b * sample_time(i))));
+                const double e = (double)s_v[i] - pred;
+                sum += e * e;
+                ++used;
             }
+            if (used > 0) fit.rms_mv = 1000.0 * sqrt(sum / (double)used);
         }
-        double sx = 0, sy = 0, sxx = 0, sxy = 0;
-        for (uint16_t i = 0; i < cnt; i++) {
-            if (fabs((double)s_v[i] - anchor_v) <= LTIC_ANCHOR_WIN_V) {
-                double tt = (double)s_t[i], vv = (double)s_v[i];
-                sx += tt; sy += vv; sxx += tt * tt; sxy += tt * vv; anchor_n++;
+        return fit;
+    };
+    const RampFit raw = fit_ramp(false, false, s_v, s_t, s_qerr, cnt, vlow, vhigh, span);
+    bool selected_corrected = false;
+    RampFit selected = raw;
+    /* Conservative initial coverage floor: no imputation of missing qErr.
+     * Compare both fits on exactly the same paired sample set. The all-point
+     * uncorrected fit remains the fallback if coverage/quality is insufficient. */
+    const bool saw_ready = saw_requested && g_qerr_enable &&
+                           saw_valid >= LTIC_CAL_MIN_POINTS &&
+                           (unsigned)saw_valid * 10u >= (unsigned)cnt * 9u &&
+                           rate_measured && isfinite(phase_rate) && fabs(phase_rate) > 0.1;
+    if (saw_ready) {
+        const RampFit raw_paired = saw_valid == cnt ? raw : fit_ramp(false, true, s_v, s_t, s_qerr, cnt, vlow, vhigh, span);
+        const RampFit corrected = fit_ramp(true, true, s_v, s_t, s_qerr, cnt, vlow, vhigh, span);
+        if (corrected.anchor_from_vsat && corrected.anchor_n >= 5 &&
+            isfinite(corrected.nsv) && corrected.nsv > 20.0 && corrected.nsv < 5000.0 &&
+            isfinite(corrected.b) && (falling ? corrected.b < -1e-9 : corrected.b > 1e-9) &&
+            isfinite(corrected.rms_mv)) {
+            if (!(raw_paired.candidate_vsat > 0.0) || !isfinite(raw_paired.rms_mv) ||
+                corrected.rms_mv > raw_paired.rms_mv) {
+                gpsdo_log_event(GPSDO_LOG_WARN, "CAL",
+                                "LTIC sawtooth correction did not improve a comparable fit; using the uncorrected fit.");
+            } else {
+                selected = corrected;
+                selected_corrected = true;
+                char before[20], after[20];
+                cal_fmt_float(before, sizeof(before), raw_paired.rms_mv, 2u);
+                cal_fmt_float(after, sizeof(after), corrected.rms_mv, 2u);
+                gpsdo_logf(GPSDO_LOG_INFO, "CAL",
+                           "LTIC sawtooth correction applied to %u samples (RMS %s to %s mV).",
+                           (unsigned)saw_valid, before, after);
             }
+        } else {
+            gpsdo_log_event(GPSDO_LOG_WARN, "CAL",
+                            "LTIC sawtooth-corrected fit is unusable; using the uncorrected fit.");
         }
-        double denom = (double)anchor_n * sxx - sx * sx;
-        if (anchor_n >= 5 && fabs(denom) > 1e-9) {
-            double dvdt = ((double)anchor_n * sxy - sx * sy) / denom;  /* V/s */
-            if (fabs(dvdt) > 1e-6) {
-                nsv      = fabs(phase_rate) / fabs(dvdt);
-                zero_off = anchor_v;                       /* anchored (measured) */
-            }
+    } else if (saw_requested) {
+        gpsdo_logf(GPSDO_LOG_WARN, "CAL",
+                   "LTIC sawtooth correction unavailable (%u of %u usable pairs or no measured rate); using the uncorrected fit.",
+                   (unsigned)saw_valid, (unsigned)cnt);
+    } else {
+        gpsdo_log_event(GPSDO_LOG_INFO, "CAL", "LTIC sawtooth correction disabled.");
+    }
+    /* Restore OCXO control before the additional regression. Calibration
+     * remains active until the usual finalisation and persistence path. */
+    gpsdo_dac_write16(saved_pwm);
+    bool expanded_selected = false;
+    const auto choose_expanded = [&]() {
+        if (!rate_measured || !isfinite(phase_rate) || fabs(phase_rate) <= 0.1 ||
+            !transit_ok || span <= 0.30 || span > 3.4 || !selected.anchor_from_vsat ||
+            selected.anchor_n < 5 || !isfinite(selected.nsv) ||
+            selected.nsv <= 20.0 || selected.nsv >= 5000.0 ||
+            !isfinite(selected.model_b) ||
+            (falling ? selected.model_b >= -1e-9 : selected.model_b <= 1e-9)) {
+            gpsdo_log_event(GPSDO_LOG_INFO, "CAL",
+                            "LTIC expanded fit unavailable: primary transit or model unusable.");
+            return;
         }
-        if (best_vsat > 0.0) {
-            char vs[20], av[20];
-            cal_fmt_float(vs, sizeof(vs), best_vsat, 3u);
-            cal_fmt_float(av, sizeof(av), anchor_v, 3u);
-            gpsdo_logf(GPSDO_LOG_INFO, "CAL",
-                       "LTIC detector model: Vsat %s V, anchor %s V.", vs, av);
+        float shadow_low = vlow, shadow_high = vhigh;
+        unsigned added_used = 0, primary_used = 0;
+        for (uint16_t i = 0; i < shadow_cnt; ++i) {
+            if (selected_corrected && !isfinite(s_shadow_qerr[i])) continue;
+            if (s_shadow_extra[i]) {
+                ++added_used;
+                if (s_shadow_v[i] < shadow_low) shadow_low = s_shadow_v[i];
+                if (s_shadow_v[i] > shadow_high) shadow_high = s_shadow_v[i];
+            } else ++primary_used;
         }
+        if (!added_used) {
+            gpsdo_log_event(GPSDO_LOG_INFO, "CAL",
+                            "LTIC expanded fit unavailable: no usable additional candidates.");
+            return;
+        }
+        if (selected_corrected && (primary_used + added_used) * 10u < (unsigned)shadow_cnt * 9u) {
+            gpsdo_log_event(GPSDO_LOG_INFO, "CAL",
+                            "LTIC expanded fit unavailable: insufficient sawtooth pairs.");
+            return;
+        }
+        const double shadow_span = (double)(shadow_high - shadow_low);
+        const RampFit shadow = fit_ramp(selected_corrected, selected_corrected,
+                                       s_shadow_v, s_shadow_t, s_shadow_qerr,
+                                       shadow_cnt, shadow_low, shadow_high, shadow_span);
+        const auto model_ok = [&](const RampFit &f) {
+            return isfinite(f.candidate_vsat) && f.candidate_vsat > 0.0 &&
+                   isfinite(f.model_a) && isfinite(f.model_b) &&
+                   (falling ? f.model_b < -1e-9 : f.model_b > 1e-9) &&
+                   isfinite(f.rms_mv);
+        };
+        if (!model_ok(selected) || !model_ok(shadow)) {
+            gpsdo_log_event(GPSDO_LOG_INFO, "CAL",
+                            "LTIC expanded fit unavailable: invalid exponential regression.");
+            return;
+        }
+        /* Score both models on IDENTICAL observations, separately for the
+         * accepted subset and the additional rejected subset. A's error on the
+         * latter is out-of-fit; B's is in-fit. Neither is an independent truth. */
+        double sse_a[2] = {}, sse_b[2] = {};
+        unsigned score_n[2] = {};
+        const double signed_rate = falling ? -fabs(phase_rate) : fabs(phase_rate);
+        for (uint16_t i = 0; i < shadow_cnt; ++i) {
+            if (selected_corrected && !isfinite(s_shadow_qerr[i])) continue;
+            const double t = (double)s_shadow_t[i] +
+                (selected_corrected ? (double)s_shadow_qerr[i] / signed_rate : 0.0);
+            const double va = selected.candidate_vsat * (1.0 - exp(-(selected.model_a + selected.model_b * t)));
+            const double vb = shadow.candidate_vsat * (1.0 - exp(-(shadow.model_a + shadow.model_b * t)));
+            const unsigned k = s_shadow_extra[i] ? 1u : 0u;
+            const double ea = (double)s_shadow_v[i] - va, eb = (double)s_shadow_v[i] - vb;
+            sse_a[k] += ea * ea; sse_b[k] += eb * eb; ++score_n[k];
+        }
+        /* The expanded model may only replace A if it agrees with A and is
+         * supported by the same data. These are conservative agreement limits,
+         * not universal detector specifications. Do not change SAW mode here. */
+        if (!score_n[0] || !score_n[1] || !isfinite(range_ns) || range_ns <= 0.0) return;
+        const double rms_a = 1000.0 * sqrt(sse_a[0] / score_n[0]);
+        const double rms_b = 1000.0 * sqrt(sse_b[0] / score_n[0]);
+        const double rms_reject_a = 1000.0 * sqrt(sse_a[1] / score_n[1]);
+        const double rms_all_a = 1000.0 * sqrt((sse_a[0] + sse_a[1]) / (score_n[0] + score_n[1]));
+        const double rms_all_b = 1000.0 * sqrt((sse_b[0] + sse_b[1]) / (score_n[0] + score_n[1]));
+        const float b10 = falling ? shadow_high - 0.10f * (float)shadow_span : shadow_low + 0.10f * (float)shadow_span;
+        const float b90 = falling ? shadow_high - 0.90f * (float)shadow_span : shadow_low + 0.90f * (float)shadow_span;
+        uint16_t first = 0, bt10 = 0, bt90 = 0;
+        for (uint16_t i = 0; i < shadow_cnt; ++i) {
+            /* Use consistent bounds: primary transit geometry includes even
+             * unpaired primary points; extra points must be usable by B. */
+            if (s_shadow_extra[i] && selected_corrected && !isfinite(s_shadow_qerr[i])) continue;
+            if (!first) first = s_shadow_t[i];
+            if (!bt10 && (falling ? s_shadow_v[i] <= b10 : s_shadow_v[i] >= b10)) bt10 = s_shadow_t[i];
+            if (!bt90 && (falling ? s_shadow_v[i] <= b90 : s_shadow_v[i] >= b90)) bt90 = s_shadow_t[i];
+        }
+        const bool b_transit_ok = first && bt10 > first && bt90 > bt10 && bt90 - bt10 >= 5;
+        const double b_range = b_transit_ok ? fabs(phase_rate) * (double)(bt90 - bt10) / 0.8 : 0.0;
+        const double b_tau = fabs(phase_rate / shadow.model_b);
+        const double b_local_tau = shadow.nsv * (shadow.vsat - shadow.anchor);
+        const double ba = shadow.vsat - (double)b10, bb = shadow.vsat - (double)b90;
+        /* Apply the existing local/whole-ramp sanity guard before selection,
+         * so B cannot cause an otherwise avoidable whole-ramp fallback. */
+        const double log_span = ba > 0.0 && bb > 0.0 ? log(ba / bb) : 0.0;
+        const double expected_ratio = log_span > 1e-9 && shadow.vsat > shadow.anchor
+            ? 0.8 * shadow_span / ((shadow.vsat - shadow.anchor) * log_span) : 0.0;
+        const double actual_ratio = b_range > 0.0 ? shadow.nsv * shadow_span / b_range : 0.0;
+        const char *reason = nullptr;
+        if (!b_transit_ok || shadow_span <= 0.30 || shadow_span > 3.4 ||
+            fabs(b_range / range_ns - 1.0) > 0.10)
+            reason = "transit geometry inconsistent";
+        else if (!shadow.anchor_from_vsat || shadow.anchor_n < 5 ||
+                 !isfinite(shadow.nsv) || shadow.nsv <= 20.0 || shadow.nsv >= 5000.0 ||
+                 !isfinite(b_local_tau) || b_local_tau <= 0.0 || !isfinite(b_tau) || b_tau <= 0.0 ||
+                 fabs(b_local_tau / b_tau - 1.0) > 0.15 ||
+                 (expected_ratio > 0.0 && (actual_ratio < 0.60 * expected_ratio || actual_ratio > 1.40 * expected_ratio)))
+            reason = "local slope or timing model inconsistent";
+        else if (fabs(shadow.nsv / selected.nsv - 1.0) > 0.05 ||
+                 fabs(shadow.vsat / selected.vsat - 1.0) > 0.03 ||
+                 fabs(b_tau / fabs(phase_rate / selected.model_b) - 1.0) > 0.05)
+            reason = "calibration parameters differ from accepted-only fit";
+        else if (!isfinite(rms_a) || !isfinite(rms_b) || !isfinite(rms_reject_a) ||
+                 !isfinite(rms_all_a) || !isfinite(rms_all_b) ||
+                 rms_b > rms_a + fmax(0.5, 0.10 * rms_a) ||
+                 rms_reject_a > fmax(2.0 * rms_a, rms_a + 2.0) ||
+                 rms_all_b > rms_all_a + 0.10)
+            reason = "voltage residuals inconsistent";
+        if (reason) {
+            gpsdo_logf(GPSDO_LOG_WARN, "CAL",
+                       "LTIC expanded fit declined: %s; using accepted samples only.", reason);
+            return;
+        }
+        selected = shadow;
+        vlow = shadow_low; vhigh = shadow_high; span = shadow_span;
+        v10 = b10; v90 = b90; t10 = bt10; t90 = bt90; range_ns = b_range;
+        gpsdo_logf(GPSDO_LOG_INFO, "CAL",
+                   "LTIC expanded fit: %u accepted and %u recovered bend-rejected samples.",
+                   primary_used, added_used);
+        expanded_selected = true;
+    };
+    choose_expanded();
+    if (!expanded_selected)
+        gpsdo_log_event(GPSDO_LOG_INFO, "CAL", "LTIC fit uses accepted samples only.");
+    if (selected.candidate_vsat > 0.0 && isfinite(selected.rms_mv)) {
+        char rms[20]; cal_fmt_float(rms, sizeof(rms), selected.rms_mv, 2u);
+        gpsdo_logf(GPSDO_LOG_INFO, "CAL", "LTIC voltage fit RMS: %s mV; %d local slope samples.",
+                   rms, selected.anchor_n);
+    }
+    anchor_n = selected.anchor_n;
+    fitted_vsat = selected.vsat;
+    fitted_b = selected.b;
+    anchor_from_vsat = selected.anchor_from_vsat;
+    nsv = selected.nsv;
+    zero_off = selected.anchor;
+    if (selected.candidate_vsat > 0.0) {
+        char vs[20], av[20];
+        cal_fmt_float(vs, sizeof(vs), selected.candidate_vsat, 3u);
+        cal_fmt_float(av, sizeof(av), selected.candidate_anchor, 4u);
+        gpsdo_logf(GPSDO_LOG_INFO, "CAL",
+                   "LTIC detector model: Vsat %s V, anchor %s V (%s).", vs, av,
+                   retain_anchor ? "retained" : "new");
     }
     /* Sanity-check the local anchor slope against the fitted exponential
     * geometry.
@@ -1195,7 +1704,7 @@ static void do_ltic_calibrate(void)
                     cal_fmt_float(actual, sizeof(actual), actual_ratio, 3u);
                     cal_fmt_float(expected, sizeof(expected), expected_ratio, 3u);
                     gpsdo_logf(GPSDO_LOG_WARN, "CAL",
-                               "LTIC local slope ratio %s differs from model prediction %s; using whole-ramp average.",
+                               "LTIC local slope ratio %s differs from model prediction %s; calibration cannot be saved.",
                                actual, expected);
 
                     nsv = avg_nsv;
@@ -1204,10 +1713,11 @@ static void do_ltic_calibrate(void)
             }
         }
     }
+    const bool timing_local_slope = anchor_n >= 5 && nsv > 0.0;
     if (nsv <= 0.0 && span > 0.05) {              /* fallback: whole-ramp avg */
         nsv = range_ns / span;
         gpsdo_log_event(GPSDO_LOG_WARN, "CAL",
-                        "LTIC anchor band was not crossed; using whole-ramp average slope.");
+                        "LTIC local slope unavailable; whole-ramp average is diagnostic only.");
     }
     {
         char rate[20]; cal_fmt_float(rate, sizeof(rate), phase_rate, 2u);
@@ -1216,9 +1726,21 @@ static void do_ltic_calibrate(void)
                    (unsigned)t10, (unsigned)t90, rate);
     }
 
-    g_ltic_cal.ns_per_volt = (float)nsv;
-    g_ltic_cal.zero_offset = (float)zero_off;
-    g_ltic_cal.range_ns    = (float)range_ns;
+    /* Warn on substantial disagreement with the fitted RC model. This
+     * diagnostic does not change the selected local sensitivity. */
+    if (anchor_from_vsat && timing_local_slope && isfinite(fitted_b) &&
+        fabs(fitted_b) > 1e-9 && fitted_vsat > zero_off) {
+        const double tau_fit = fabs(phase_rate / fitted_b);
+        const double tau_local = nsv * (fitted_vsat - zero_off);
+        if (isfinite(tau_fit) && tau_fit > 0.0 && isfinite(tau_local)) {
+            const double mismatch_pct = 100.0 * fabs(tau_local / tau_fit - 1.0);
+            if (mismatch_pct > 15.0) {
+                char pct[20]; cal_fmt_float(pct, sizeof(pct), mismatch_pct, 1u);
+                gpsdo_logf(GPSDO_LOG_WARN, "CAL",
+                           "LTIC local sensitivity differs from the detector model by %s%%; check calibration repeatability.", pct);
+            }
+        }
+    }
     {
         char nsv_txt[20], zero_txt[20], span_txt[20], range_txt[20];
         cal_fmt_float(nsv_txt, sizeof(nsv_txt), nsv, 3u);
@@ -1228,10 +1750,9 @@ static void do_ltic_calibrate(void)
         gpsdo_logf(GPSDO_LOG_INFO, "CAL",
                    "LTIC result: %s ns/V, zero %s V, span %s V, range %s ns (%s).",
                    nsv_txt, zero_txt, span_txt, range_txt,
-                   anchor_n >= 5 ? "local anchor slope" : "whole-ramp average");
+                   timing_local_slope ? "local anchor slope" : "whole-ramp average, not saved");
     }
 
-    gpsdo_dac_write16(saved_pwm);
     if (xSemaphoreTake(xFreqMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
         gFreq.flush_requested = true;
         xSemaphoreGive(xFreqMutex);
@@ -1242,7 +1763,9 @@ static void do_ltic_calibrate(void)
     {
         bool span_sane = span > 0.30 && span <= 3.4;   /* ramp: expect ~1.5-3 V */
         bool nsv_sane  = nsv > 20.0 && nsv < 5000.0;
-        if (span_sane && transit_ok && nsv_sane && rate_measured) {
+        const bool anchor_ok = anchor_from_vsat && timing_local_slope &&
+                               (!retain_anchor || zero_off == retained_anchor);
+        if (span_sane && transit_ok && nsv_sane && rate_measured && anchor_ok) {
             /* LC measures both signs independently:
              *   phase_rate : dPhase/dt from the frequency measurement
              *   falling    : sign of dV/dt from the detector transit
@@ -1252,6 +1775,9 @@ static void do_ltic_calibrate(void)
             const int8_t detected_polarity =
                 ((phase_rate < 0.0) != falling) ? -1 : +1;
 
+            g_ltic_cal.ns_per_volt = (float)nsv;
+            g_ltic_cal.zero_offset = (float)zero_off;
+            g_ltic_cal.range_ns    = (float)range_ns;
             g_ltic_cal.polarity = detected_polarity;
 
             gpsdo_logf(GPSDO_LOG_INFO, "CAL",
@@ -1278,7 +1804,9 @@ static void do_ltic_calibrate(void)
         } else {
             char reason[160] = "";
             if (!span_sane)     strncat(reason, "voltage span too small; ", sizeof(reason) - strlen(reason) - 1u);
-            if (!transit_ok)    strncat(reason, "no clean 10-90% transit; ", sizeof(reason) - strlen(reason) - 1u);
+            if (!transit_start_ok) strncat(reason, "10% crossing not bracketed at transit start; ", sizeof(reason) - strlen(reason) - 1u);
+            else if (!transit_ok) strncat(reason, "no clean 10-90% transit; ", sizeof(reason) - strlen(reason) - 1u);
+            if (!anchor_ok)     strncat(reason, "operating point or local slope not validated; ", sizeof(reason) - strlen(reason) - 1u);
             if (!nsv_sane)      strncat(reason, "slope implausible; ", sizeof(reason) - strlen(reason) - 1u);
             if (!rate_measured) strncat(reason, "sweep rate not measured; ", sizeof(reason) - strlen(reason) - 1u);
             gpsdo_logf(GPSDO_LOG_WARN, "CAL",
@@ -1288,12 +1816,9 @@ static void do_ltic_calibrate(void)
     }
 }
 
-/* A failed LC must make the advanced phase algorithms impossible to use in
- * this boot. Clear the runtime detector calibration so the LA 11-13 guard
- * rejects them, and fall back to the simple frequency-only Algo 0 when one of
- * those algorithms was active. The old flash record is deliberately left
- * untouched; a transient failed re-calibration must not erase the last known
- * good calibration from storage. */
+/* Preserve a valid previous calibration after a failed recalibration.
+ * If no usable calibration exists, fall back to frequency-only Algorithm 0.
+ * Never overwrite the previous flash record on failure. */
 static void handle_lc_failure(void)
 {
     if (s_lc_last_passed)

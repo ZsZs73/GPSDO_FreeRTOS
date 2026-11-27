@@ -335,7 +335,8 @@ static void print_help(void)
     cli_putln("              11=LTIC-Lars, 12=multi-level, 13=Kalman");
 
     cli_putln("  -- LTIC detector and timing --");
-    cli_putln("  LC          LTIC self-Calibrate (ns/V, offset, range)");
+    cli_putln("  LC          LTIC self-calibrate; retain existing anchor");
+    cli_putln("  LC R        LTIC self-calibrate; determine a new anchor");
     cli_putln("  LL          List LTIC detector calibration");
     cli_putln("  LRM [0|1]   LTIC read: 1=edge fit (default), 0=15-sample median");
     cli_putln("  LRD [R]     LTIC bend diagnostics; R resets statistics");
@@ -842,6 +843,16 @@ static void dispatch(char *line)
 #ifdef GPSDO_LTIC
     /* ---- LC: LTIC self-calibration (ns_per_volt, zero_offset, range_ns) ---- */
     if (cli_ieq(verb, "LC")) {
+        const bool reanchor = arg != NULL && cli_ieq(arg, "R");
+        if (arg != NULL && !reanchor) {
+            cli_putln("LC: use LC to retain the anchor, or LC R to determine a new anchor.");
+            return;
+        }
+        if (g_calib_active || (xEventGroupGetBits(xSysEvents) &
+                              (EVT_NEED_CT | EVT_NEED_LTIC_CAL))) {
+            cli_putln("LC: calibration already requested or running.");
+            return;
+        }
         /* LC steers the PWM to hit a target phase-sweep rate, and to know how far
          * to steer it needs K — the Hz-per-LSB slope that CT measures. Without it
          * the loop falls back to a generic 3000 LSB/Hz, which on a real board is
@@ -855,9 +866,12 @@ static void dispatch(char *line)
             cli_putln("    generic VCO slope and the result may be off by a large factor.");
             cli_putln("    Run 'CT' first, then 'LC'. Continuing anyway.");
         }
-        xEventGroupSetBits(xSysEvents, EVT_NEED_LTIC_CAL);
-        cli_putln("LC: LTIC self-calibration started (auto: arms picDIV, centres phase, then ~3 min sweep)");
-        cli_putln("Measures TIC slope vs known phase rate. Auto-saves to flash ring if it passes.");
+        /* Set both bits in one operation; Control consumes the mode once. */
+        xEventGroupSetBits(xSysEvents, EVT_NEED_LTIC_CAL |
+                           (reanchor ? EVT_LTIC_REANCHOR : 0u));
+        cli_putln(reanchor ? "LC: calibration requested; determine a new anchor."
+                          : "LC: calibration requested; retain existing anchor if calibrated.");
+        cli_putln("Measures sensitivity and range; saves only if calibration passes.");
         return;
     }
 #endif
