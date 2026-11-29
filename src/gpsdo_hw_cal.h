@@ -15,6 +15,11 @@ typedef struct {
     float  zero_offset;      /* detector voltage at zero phase [V]           */
     float  range_ns;         /* calibrated detector phase span [ns]          */
     int8_t polarity;         /* PWM->phase sign: -1/+1, 0 until established  */
+    /* Optional RC timing model from the same successful LC. All zero if
+     * unavailable (manual edits or unsuitable model). */
+    float  vsat;
+    float  tau_ns;
+    float  timing_offset_ns; /* modelled charging interval at zero_offset */
 } LticCal_t;
 
 extern LticCal_t g_ltic_cal;
@@ -37,8 +42,11 @@ double hw_cal_k_hz_per_lsb(void);
 double hw_cal_lsb_per_hz(void);
 
 bool hw_cal_ltic_valid(void);
-bool hw_cal_set_ltic(float ns_per_volt, float zero_offset, float range_ns,
-                     int8_t polarity);
+bool hw_cal_set_ltic(const LticCal_t &cal);
+/* Timing data is optional; a valid detector calibration need not have it. */
+bool hw_cal_ltic_set_model(LticCal_t &cal, double vsat, double tau_ns);
+bool hw_cal_ltic_timing_valid(void);
+void hw_cal_ltic_clear_timing(void);
 
 bool hw_cal_save(void);
 hw_cal_status_t hw_cal_load_status(uint8_t *stored_version);

@@ -1025,7 +1025,7 @@ anchor = Vsat * (1 - 1/e) = 0.63212 * Vsat
 
 This model-derived anchor is used for the first calibration and when `LC R` explicitly requests a new anchor. Ordinary `LC` instead retains the previously valid `zero_offset` and fits the local sensitivity at that same voltage. Both the accepted-only and expanded fits must use the retained voltage when recalibrating. If the selected operating point or local slope cannot be validated, LC fails without overwriting the previous valid calibration. No midpoint fallback is saved.
 
-The anchor is persisted in the existing hardware-calibration record; the storage format is unchanged. The retained anchor avoids moving the phase-control target between calibrations. Its corresponding detector charging interval is not zero, and it does not independently establish absolute PPS edge coincidence. On the tested hardware, a phase-locked output offset of approximately 1.2 µs relative to physical GPS PPS was observed. This is a board-specific observation, not an absolute UTC timing specification. Absolute PPS output compensation remains separate future work.
+The anchor is persisted in the shared hardware-calibration record. The retained anchor avoids moving the phase-control target between calibrations. Its corresponding detector charging interval is not zero, and it does not independently establish absolute PPS edge coincidence. On the tested hardware, a phase-locked output offset of approximately 1.2 µs relative to physical GPS PPS was observed. This is a board-specific observation, not an absolute UTC timing specification. Absolute PPS output compensation remains separate future work.
 
 #### 10.2.3 `range_ns`
 
@@ -1038,6 +1038,17 @@ It tells the firmware how much phase movement fits inside the detector's usable 
 `polarity` tells the firmware which direction of `Vphase` movement corresponds to positive phase movement.
 
 Depending on detector wiring, increasing `Vphase` may mean increasing phase or decreasing phase. LC measures that direction and stores it as `+1` or `-1`, so the voltage-to-phase conversion has the correct sign.
+
+**Optional detector timing model.** A passing LC also retains the fitted saturation voltage (`vsat`), RC time constant (`tau_ns`) and corresponding operating-point charging interval (`timing_offset_ns`). With the selected fit coefficient `B` (per second) and validated sweep rate (ns/s):
+
+```text
+tau_ns = abs(phase_rate / B)
+timing_offset_ns = -tau_ns * ln(1 - zero_offset / vsat)
+```
+
+This uses the actual retained anchor, not an assumed 63.212% of the current fitted saturation voltage. The timing model must be finite, physically valid and agree with the measured local sensitivity within the existing 15% consistency threshold. If it does not, the normal LC result may still be valid, but the timing model is unavailable. Failed LC attempts preserve the previous calibration and its timing model. Changing `LNV`, `LZO`, `LRN` or `LPOL` manually invalidates the timing model until another successful LC supplies consistent timing data.
+
+`LL` and the startup configuration log show the timing data when available. The calculated interval is not a measurement of every hardware propagation delay and is not an absolute UTC timing correction. This storage change does not adjust the GPS receiver or `PPSUTC`.
 
 #### 10.2.5 LC execution model
 
@@ -1607,7 +1618,7 @@ Different kinds of information are saved separately:
 | `REC_AL12` | Algorithm 12 settings |
 | `REC_AL13` | Algorithm 13 settings |
 
-Keeping these records separate means that changing one type of information does not require rewriting everything else.
+Keeping these records separate means that changing one type of information does not require rewriting everything else. The hardware-calibration payload uses a single 36-byte version 3 record, whether or not LTIC timing data is available. The flash-ring format and sector allocation are unchanged.
 
 ### 16.2 Protecting saved data
 

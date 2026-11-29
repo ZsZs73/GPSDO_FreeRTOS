@@ -1359,7 +1359,7 @@ static __attribute__((noinline)) void do_ltic_calibrate(void)
      * calibration if the chosen anchor cannot be measured. */
     int anchor_n = 0;
     double fitted_vsat = 0.0;
-    double fitted_b = 0.0;  /* exponential fit coefficient [1/s], diagnostics only */
+    double fitted_b = 0.0;  /* exponential fit coefficient [1/s] */
     bool anchor_from_vsat = false;
     struct RampFit {
         double vsat, b, anchor, nsv, rms_mv, candidate_vsat, candidate_anchor;
@@ -1775,20 +1775,34 @@ static __attribute__((noinline)) void do_ltic_calibrate(void)
             const int8_t detected_polarity =
                 ((phase_rate < 0.0) != falling) ? -1 : +1;
 
-            g_ltic_cal.ns_per_volt = (float)nsv;
-            g_ltic_cal.zero_offset = (float)zero_off;
-            g_ltic_cal.range_ns    = (float)range_ns;
-            g_ltic_cal.polarity = detected_polarity;
+            LticCal_t cal = {};
+            cal.ns_per_volt = (float)nsv;
+            cal.zero_offset = (float)zero_off;
+            cal.range_ns    = (float)range_ns;
+            cal.polarity = detected_polarity;
+            /* Save the selected RC model, not an assumed 0.63212 ratio:
+             * ordinary LC may retain an anchor from an earlier fit. The
+             * time constant is obtained from the validated sweep rate and
+             * the selected exponential fit coefficient. No PPS adjustment
+             * is performed here. */
+            if (isfinite(fitted_b) && fabs(fitted_b) > 1e-9)
+                hw_cal_ltic_set_model(cal, fitted_vsat, fabs(phase_rate / fitted_b));
 
             gpsdo_logf(GPSDO_LOG_INFO, "CAL",
-                       "LTIC detector polarity: %d.", (int)g_ltic_cal.polarity);
-            /* Detector calibration and polarity belong only to REC_HW_CAL. */
-            const bool hw_cal_saved =
-                hw_cal_set_ltic(g_ltic_cal.ns_per_volt,
-                                g_ltic_cal.zero_offset,
-                                g_ltic_cal.range_ns,
-                                g_ltic_cal.polarity) &&
-                hw_cal_save();
+                       "LTIC detector polarity: %d.", (int)cal.polarity);
+            /* Detector calibration and timing model belong only to REC_HW_CAL. */
+            const bool hw_cal_saved = hw_cal_set_ltic(cal) && hw_cal_save();
+            if (hw_cal_ltic_timing_valid()) {
+                char tau[20], offset[20];
+                cal_fmt_float(tau, sizeof(tau), g_ltic_cal.tau_ns, 1u);
+                cal_fmt_float(offset, sizeof(offset), g_ltic_cal.timing_offset_ns, 1u);
+                gpsdo_logf(GPSDO_LOG_INFO, "CAL",
+                           "LTIC timing model: RC time constant %s ns, operating-point delay %s ns.",
+                           tau, offset);
+            } else {
+                gpsdo_log_event(GPSDO_LOG_WARN, "CAL",
+                                "LTIC timing model unavailable; detector calibration can still be used.");
+            }
 
             /* Valid in RAM is enough to operate this boot. A save failure is
              * reported separately and will cause calibration to be retried on
@@ -1828,10 +1842,7 @@ static void handle_lc_failure(void)
      * valid before this LC attempt. Restore the runtime values and validity
      * flag through the normal setter. The saved flash record is untouched. */
     if (s_lc_previous_valid) {
-        if (!hw_cal_set_ltic(s_lc_previous.ns_per_volt,
-                             s_lc_previous.zero_offset,
-                             s_lc_previous.range_ns,
-                             s_lc_previous.polarity)) {
+        if (!hw_cal_set_ltic(s_lc_previous)) {
             gpsdo_log_event(
             GPSDO_LOG_ERROR, "CAL",
             "Previous valid LTIC calibration could not be restored after failed recalibration.");
@@ -1849,6 +1860,7 @@ static void handle_lc_failure(void)
     g_ltic_cal.zero_offset = 0.0f;
     g_ltic_cal.range_ns    = 0.0f;
     g_ltic_cal.polarity    = 0;
+    hw_cal_ltic_clear_timing();
 
     gpsdo_log_event(GPSDO_LOG_ERROR, "CAL",
                     "LTIC calibration failed; Algorithms 11-13 are unavailable for this boot.");

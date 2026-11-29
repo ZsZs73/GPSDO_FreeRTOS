@@ -445,6 +445,18 @@ static void log_hardware_calibration_values(void)
             GPSDO_LOG_INFO, "CONFIG",
             "LTIC calibration: %s ns/V, zero %s V, range %s ns, polarity %d.",
             nsv, zero, range, (int)g_ltic_cal.polarity);
+        if (hw_cal_ltic_timing_valid()) {
+            char vsat[20], tau[20], offset[20];
+            cfg_fmt_float(vsat, sizeof(vsat), g_ltic_cal.vsat, 4u);
+            cfg_fmt_float(tau, sizeof(tau), g_ltic_cal.tau_ns, 1u);
+            cfg_fmt_float(offset, sizeof(offset), g_ltic_cal.timing_offset_ns, 1u);
+            gpsdo_logf(GPSDO_LOG_INFO, "CONFIG",
+                       "LTIC timing model: Vsat %s V, RC time constant %s ns, operating-point delay %s ns.",
+                       vsat, tau, offset);
+        } else if (hw_cal_ltic_valid()) {
+            gpsdo_log_event(GPSDO_LOG_INFO, "CONFIG",
+                            "LTIC timing model not available; run LC to measure it if needed.");
+        }
     } else {
         gpsdo_log_event(
             GPSDO_LOG_INFO, "CONFIG",

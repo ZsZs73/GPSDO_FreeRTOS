@@ -4,23 +4,28 @@
 #include <math.h>
 #include <string.h>
 
-#define HW_CAL_REC_VER   2u
+#define HW_CAL_REC_VER   3u
 #define HW_CAL_HAVE_K    0x01u
 #define HW_CAL_HAVE_LTIC 0x02u
+#define HW_CAL_HAVE_TIMING 0x04u
 
 typedef struct {
     uint8_t ver, flags;
-    uint16_t reserved0;       /* retained for REC_HW_CAL v2 compatibility */
+    uint16_t reserved0;       /* reserved */
     float k_hz_per_lsb;
     float ltic_ns_per_volt;
     float ltic_zero_offset;
     float ltic_range_ns;
     int8_t ltic_polarity;
     uint8_t reserved1[3];
+    float ltic_vsat;
+    float ltic_tau_ns;
+    float ltic_timing_offset_ns;
 } hw_cal_record_t;
-static_assert(sizeof(hw_cal_record_t) == 24u, "hardware calibration record layout changed");
+static_assert(sizeof(hw_cal_record_t) == 36u, "hardware calibration record layout changed");
+static_assert(sizeof(hw_cal_record_t) <= FR_PAYLOAD, "hardware calibration exceeds ring payload");
 
-LticCal_t g_ltic_cal = { 0.0f, 0.0f, 0.0f, 0 };
+LticCal_t g_ltic_cal = {};
 
 static double s_k = 0.0;
 static bool s_have_k = false;
@@ -61,23 +66,82 @@ bool hw_cal_ltic_valid(void) {
     return s_have_ltic && ltic_ok(g_ltic_cal.ns_per_volt, g_ltic_cal.zero_offset,
                                   g_ltic_cal.range_ns, g_ltic_cal.polarity);
 }
-bool hw_cal_set_ltic(float nsv, float zero, float range, int8_t pol) {
-    if (!ltic_store_ok(nsv, zero, range, pol)) return false;
-    g_ltic_cal.ns_per_volt = nsv; g_ltic_cal.zero_offset = zero; g_ltic_cal.range_ns = range;
-    g_ltic_cal.polarity = pol; s_have_ltic = true; return true;
+static void clear_timing(LticCal_t &cal) {
+    cal.vsat = cal.tau_ns = cal.timing_offset_ns = 0.0f;
+}
+
+/* The RC model is useful only at a physical anchor within the ramp.
+ * Require agreement with the calibrated local slope, using the existing
+ * LC 15% model-consistency warning threshold. A failed timing check does
+ * not invalidate the ordinary detector calibration. */
+static bool timing_geometry_ok(const LticCal_t &cal) {
+    if (!ltic_ok(cal.ns_per_volt, cal.zero_offset, cal.range_ns, cal.polarity) ||
+        !isfinite(cal.vsat) || cal.vsat > 3.3f ||
+        cal.zero_offset <= 0.0f || cal.zero_offset >= cal.vsat ||
+        !isfinite(cal.tau_ns) || cal.tau_ns <= 0.0f) return false;
+    const double local_tau = (double)cal.ns_per_volt * ((double)cal.vsat - cal.zero_offset);
+    return fabs(local_tau / cal.tau_ns - 1.0) <= 0.15;
+}
+
+static double timing_offset(const LticCal_t &cal) {
+    return -(double)cal.tau_ns * log(1.0 - (double)cal.zero_offset / cal.vsat);
+}
+
+static bool timing_ok(const LticCal_t &cal) {
+    if (!timing_geometry_ok(cal) || !isfinite(cal.timing_offset_ns) ||
+        cal.timing_offset_ns <= 0.0f || (double)cal.timing_offset_ns > INT32_MAX)
+        return false;
+    const double expected = timing_offset(cal);
+    return isfinite(expected) && expected > 0.0 && expected <= INT32_MAX &&
+           fabs((double)cal.timing_offset_ns - expected) <= fmax(0.01, expected * 1e-5);
+}
+
+bool hw_cal_ltic_set_model(LticCal_t &cal, double vsat, double tau_ns) {
+    clear_timing(cal);
+    /* Bound before narrowing to the stored float representation. */
+    if (!isfinite(vsat) || vsat <= 0.0 || vsat > 3.3 ||
+        !isfinite(tau_ns) || tau_ns <= 0.0 || tau_ns > INT32_MAX) return false;
+    cal.vsat = (float)vsat;
+    cal.tau_ns = (float)tau_ns;
+    if (timing_geometry_ok(cal)) {
+        const double offset = timing_offset(cal);
+        if (isfinite(offset) && offset > 0.0 && offset <= INT32_MAX) {
+            cal.timing_offset_ns = (float)offset;
+            if (timing_ok(cal)) return true;
+        }
+    }
+    clear_timing(cal);
+    return false;
+}
+
+bool hw_cal_ltic_timing_valid(void) {
+    return s_have_ltic && timing_ok(g_ltic_cal);
+}
+void hw_cal_ltic_clear_timing(void) { clear_timing(g_ltic_cal); }
+
+bool hw_cal_set_ltic(const LticCal_t &cal) {
+    if (!ltic_store_ok(cal.ns_per_volt, cal.zero_offset, cal.range_ns, cal.polarity)) return false;
+    g_ltic_cal = cal;
+    if (!timing_ok(g_ltic_cal)) clear_timing(g_ltic_cal);
+    s_have_ltic = true;
+    return true;
 }
 
 bool hw_cal_save(void) {
-    hw_cal_record_t r; memset(&r, 0, sizeof(r)); r.ver = HW_CAL_REC_VER;
+    hw_cal_record_t r; memset(&r, 0, sizeof(r));
+    r.ver = HW_CAL_REC_VER;
     if (hw_cal_k_valid()) { r.flags |= HW_CAL_HAVE_K; r.k_hz_per_lsb = (float)s_k; }
-    if (s_have_ltic &&
-        ltic_store_ok(g_ltic_cal.ns_per_volt,
-                      g_ltic_cal.zero_offset,
-                      g_ltic_cal.range_ns,
-                      g_ltic_cal.polarity)) {
+    const LticCal_t cal = g_ltic_cal;
+    if (s_have_ltic && ltic_store_ok(cal.ns_per_volt, cal.zero_offset, cal.range_ns, cal.polarity)) {
         r.flags |= HW_CAL_HAVE_LTIC;
-        r.ltic_ns_per_volt = g_ltic_cal.ns_per_volt; r.ltic_zero_offset = g_ltic_cal.zero_offset;
-        r.ltic_range_ns = g_ltic_cal.range_ns; r.ltic_polarity = g_ltic_cal.polarity;
+        r.ltic_ns_per_volt = cal.ns_per_volt; r.ltic_zero_offset = cal.zero_offset;
+        r.ltic_range_ns = cal.range_ns; r.ltic_polarity = cal.polarity;
+        if (timing_ok(cal)) {
+            r.flags |= HW_CAL_HAVE_TIMING;
+            r.ltic_vsat = cal.vsat;
+            r.ltic_tau_ns = cal.tau_ns;
+            r.ltic_timing_offset_ns = cal.timing_offset_ns;
+        }
     }
     if (!r.flags) return false;
     return flash_ring_write(REC_HW_CAL, (const uint8_t*)&r, (uint16_t)sizeof(r));
@@ -98,13 +162,25 @@ hw_cal_status_t hw_cal_load_status(uint8_t *stored_version) {
     if (n != sizeof(r)) return HW_CAL_SIZE;
     if (stored_version) *stored_version = r.ver;
     if (r.ver != HW_CAL_REC_VER) return HW_CAL_VERSION;
-    const uint8_t known_flags = HW_CAL_HAVE_K | HW_CAL_HAVE_LTIC;
-    if ((r.flags & ~known_flags) || !(r.flags & known_flags))
+    const uint8_t known_flags = HW_CAL_HAVE_K | HW_CAL_HAVE_LTIC | HW_CAL_HAVE_TIMING;
+    if ((r.flags & ~known_flags) || !(r.flags & (HW_CAL_HAVE_K | HW_CAL_HAVE_LTIC)) ||
+        ((r.flags & HW_CAL_HAVE_TIMING) && !(r.flags & HW_CAL_HAVE_LTIC)))
         return HW_CAL_INVALID;
     if ((r.flags & HW_CAL_HAVE_K) && !hw_cal_set_k((double)r.k_hz_per_lsb))
         return HW_CAL_INVALID;
-    if ((r.flags & HW_CAL_HAVE_LTIC) &&
-        !hw_cal_set_ltic(r.ltic_ns_per_volt, r.ltic_zero_offset, r.ltic_range_ns,
-                         r.ltic_polarity)) return HW_CAL_INVALID;
+    if (r.flags & HW_CAL_HAVE_LTIC) {
+        LticCal_t cal = {};
+        cal.ns_per_volt = r.ltic_ns_per_volt;
+        cal.zero_offset = r.ltic_zero_offset;
+        cal.range_ns = r.ltic_range_ns;
+        cal.polarity = r.ltic_polarity;
+        if (r.flags & HW_CAL_HAVE_TIMING) {
+            cal.vsat = r.ltic_vsat;
+            cal.tau_ns = r.ltic_tau_ns;
+            cal.timing_offset_ns = r.ltic_timing_offset_ns;
+        }
+        /* Bad optional timing data must not disable normal discipline. */
+        if (!hw_cal_set_ltic(cal)) return HW_CAL_INVALID;
+    }
     return recovered ? HW_CAL_RECOVERED : HW_CAL_OK;
 }

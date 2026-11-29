@@ -1206,7 +1206,11 @@ static void dispatch(char *line)
             if (arg == NULL) { cli_puts(lbl); cli_puts("="); cli_putfloat(*fp, 6); }
             else {
                 double v = atof(arg);
-                if (v >= lo && v <= hi) { *fp = (float)v; cli_puts(lbl); cli_puts("="); cli_putfloat((float)v, 6); }
+                if (v >= lo && v <= hi) {
+                    if (*fp != (float)v) hw_cal_ltic_clear_timing();
+                    *fp = (float)v;
+                    cli_puts(lbl); cli_puts("="); cli_putfloat((float)v, 6);
+                }
                 else { cli_puts(verb); cli_putln(": out of range"); }
             }
             return;
@@ -1222,6 +1226,7 @@ static void dispatch(char *line)
             double v = atof(arg);
             if (v > 0.0 && v <= 1.0e9) {
                 if (xSemaphoreTake(xCtrlMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+                    if (g_ltic_cal.range_ns != (float)v) hw_cal_ltic_clear_timing();
                     g_ltic_cal.range_ns = (float)v;
                     xSemaphoreGive(xCtrlMutex);
                     cli_puts("range_ns=");
@@ -1273,7 +1278,11 @@ static void dispatch(char *line)
             cli_putln(g_ltic_cal.polarity == 0 ? " (not set - loop holds)" : "");
         } else {
             int v = atoi(arg);
-            if (v == -1 || v == 0 || v == 1) { g_ltic_cal.polarity = (int8_t)v; cli_puts("polarity="); cli_putint(v); }
+            if (v == -1 || v == 0 || v == 1) {
+                if (g_ltic_cal.polarity != (int8_t)v) hw_cal_ltic_clear_timing();
+                g_ltic_cal.polarity = (int8_t)v;
+                cli_puts("polarity="); cli_putint(v);
+            }
             else cli_reject("LPOL: -1, 0 (not set), or 1");
         }
         if (arg != NULL && !s_cli_rejected && !hw_cal_save())
@@ -1807,15 +1816,40 @@ static void dispatch(char *line)
 
     /* ---- LL — list shared LTIC detector calibration ---- */
     if (cli_ieq(verb, "LL")) {
-        cli_putln("LTIC detector:");
-        cli_puts("  cal: LNV="); cli_putfloat(g_ltic_cal.ns_per_volt, 4);
-        cli_puts(" LZO=");       cli_putfloat(g_ltic_cal.zero_offset, 4);
-        cli_puts(" LRN=");       cli_putfloat(g_ltic_cal.range_ns, 2);
-        cli_putln(g_ltic_cal.ns_per_volt == 0.0f ? "  (UNCALIBRATED)" : "");
-        cli_puts("  LPOL=");     cli_putint(g_ltic_cal.polarity);
-        cli_puts(" acquire_band=");
-        cli_putfloat(ltic_acquisition_threshold_ns(), 2);
-        cli_putln("ns");
+        char nsv[24], zero[24], range[24], band[24];
+        cli_fmt_fixed(nsv, sizeof(nsv), g_ltic_cal.ns_per_volt, 4);
+        cli_fmt_fixed(zero, sizeof(zero), g_ltic_cal.zero_offset, 4);
+        cli_fmt_fixed(range, sizeof(range), g_ltic_cal.range_ns, 2);
+        cli_fmt_fixed(band, sizeof(band), ltic_acquisition_threshold_ns(), 2);
+
+        /* Keep command=value prefixes for the tuner. Format before taking
+         * the serial mutex so periodic reports cannot split this reply. */
+        static char report[512];
+        snprintf(report, sizeof(report),
+                 "LTIC detector calibration: %s\r\n"
+                 "  LNV=%-11s ns/V  Sensitivity\r\n"
+                 "  LZO=%-11s V     Operating point\r\n"
+                 "  LRN=%-11s ns    Measurement range\r\n"
+                 "  LPOL=%-10d       Detector polarity\r\n"
+                 "  Acquisition band: %s ns\r\n"
+                 "LTIC timing model:",
+                 hw_cal_ltic_valid() ? "valid" : "unavailable",
+                 nsv, zero, range, (int)g_ltic_cal.polarity, band);
+        const size_t used = strlen(report);
+        if (hw_cal_ltic_timing_valid()) {
+            char vsat[24], tau[24], offset[24];
+            cli_fmt_fixed(vsat, sizeof(vsat), g_ltic_cal.vsat, 4);
+            cli_fmt_fixed(tau, sizeof(tau), g_ltic_cal.tau_ns, 1);
+            cli_fmt_fixed(offset, sizeof(offset), g_ltic_cal.timing_offset_ns, 1);
+            snprintf(report + used, sizeof(report) - used,
+                     "\r\n  Saturation voltage:    %s V"
+                     "\r\n  RC time constant:      %s ns"
+                     "\r\n  Operating-point delay: %s ns", vsat, tau, offset);
+        } else {
+            snprintf(report + used, sizeof(report) - used,
+                     "\r\n  Unavailable; run LC to measure it.");
+        }
+        cli_putln(report);
         return;
     }
 
