@@ -774,7 +774,11 @@ Reported phase error (dph):            0 ns
 
 In this example, a further 10 ns of local PPS delay would produce approximately `dph = +10 ns`, not `+1210 ns`. The controller measures the small error around its operating point. The stable offset relative to GPS PPS is separate from that error and does not by itself imply a frequency error.
 
-The 1.2 µs value is a board-specific observation, not an absolute UTC measurement or a universal compensation constant. Absolute timing at the BNC additionally depends on the receiver's timing accuracy and signal-path delays. The current firmware does not compensate the LTIC operating-point timing offset for absolute PPS output alignment. That requires separate compensation and verification against an independent timing reference.
+The 1.2 µs value is a board-specific observation, not an absolute UTC measurement or a universal compensation constant. Absolute timing at the BNC additionally depends on the receiver's timing accuracy and signal-path delays. Manual compensation is available through `PPT`; automatic board-specific compensation is not yet implemented. Absolute UTC alignment still requires verification against an independent timing reference.
+
+**Receiver PPS timing adjustment (`PPT`).** With `GPSDO_UBX_CONFIG` enabled, startup probes whether the receiver accepts and reports changes to TIMEPULSE 0 via `UBX-CFG-TP5`, then restores the original configuration. `PPT` reads the current signed `userConfigDelay` and startup baseline. `PPT [ns]` sets `userConfigDelay = startup baseline + ns`, with a signed adjustment in the range -5000 to +5000 ns; `PPT 0` restores the baseline. The GPS task preserves the other TP5 fields, verifies the change by readback and attempts rollback on failure. If rollback cannot be verified, further adjustments are disabled and an error is logged. Changes are runtime-only; no receiver configuration save is issued.
+
+Changing the receiver PPS shifts the reference, not the LTIC anchor. Manual holdover is not required, but a change can disturb phase lock and require reacquisition. Adjustments are blocked during warmup, calibration and divider arming. See [Useful commands](MANUAL.md#15-useful-commands).
 
 ### 8.3 GPS reference loss and re-synchronization
 
@@ -1025,7 +1029,7 @@ anchor = Vsat * (1 - 1/e) = 0.63212 * Vsat
 
 This model-derived anchor is used for the first calibration and when `LC R` explicitly requests a new anchor. Ordinary `LC` instead retains the previously valid `zero_offset` and fits the local sensitivity at that same voltage. Both the accepted-only and expanded fits must use the retained voltage when recalibrating. If the selected operating point or local slope cannot be validated, LC fails without overwriting the previous valid calibration. No midpoint fallback is saved.
 
-The anchor is persisted in the shared hardware-calibration record. The retained anchor avoids moving the phase-control target between calibrations. Its corresponding detector charging interval is not zero, and it does not independently establish absolute PPS edge coincidence. On the tested hardware, a phase-locked output offset of approximately 1.2 µs relative to physical GPS PPS was observed. This is a board-specific observation, not an absolute UTC timing specification. Absolute PPS output compensation remains separate future work.
+The anchor is persisted in the shared hardware-calibration record. The retained anchor avoids moving the phase-control target between calibrations. Its corresponding detector charging interval is not zero, and it does not independently establish absolute PPS edge coincidence. On the tested hardware, a phase-locked output offset of approximately 1.2 µs relative to physical GPS PPS was observed. This is a board-specific observation, not an absolute UTC timing specification. Manual receiver PPS adjustment is available via `PPT`; automatic compensation remains separate future work.
 
 #### 10.2.3 `range_ns`
 
@@ -1048,7 +1052,7 @@ timing_offset_ns = -tau_ns * ln(1 - zero_offset / vsat)
 
 This uses the actual retained anchor, not an assumed 63.212% of the current fitted saturation voltage. The timing model must be finite, physically valid and agree with the measured local sensitivity within the existing 15% consistency threshold. If it does not, the normal LC result may still be valid, but the timing model is unavailable. Failed LC attempts preserve the previous calibration and its timing model. Changing `LNV`, `LZO`, `LRN` or `LPOL` manually invalidates the timing model until another successful LC supplies consistent timing data.
 
-`LL` and the startup configuration log show the timing data when available. The calculated interval is not a measurement of every hardware propagation delay and is not an absolute UTC timing correction. This storage change does not adjust the GPS receiver or `PPSUTC`.
+`LL` and the startup configuration log show the timing data when available. The calculated interval is not a measurement of every hardware propagation delay and is not an absolute UTC timing correction. LC does not automatically adjust the GPS receiver or `PPSUTC`. The timing model is not a measured board delay and should not be used as a verified `PPT` correction without further measurement.
 
 #### 10.2.5 LC execution model
 

@@ -1001,7 +1001,7 @@ Lock status:                       Phase lock
 
 This is not a contradiction: `dph` measures the error relative to the calibrated target, and that target itself corresponds to a delay. The ±100 ns phase-lock entry threshold therefore does not mean that the external PPS is within 100 ns of UTC.
 
-The front-panel `PPSUTC` is the OCXO-derived PPS intended to represent the UTC second. It is not yet a calibrated absolute UTC timing output. The example is specific to the tested hardware; it is not a guaranteed delay or a correction value for every board. Receiver timing errors and signal-path delays must also be considered. If an application requires accurate absolute UTC timing, measure and verify the external PPS against an independent timing reference. Compensation of the fixed timing offset is planned future work.
+The front-panel `PPSUTC` is the OCXO-derived PPS intended to represent the UTC second. It is not yet a calibrated absolute UTC timing output. The example is specific to the tested hardware; it is not a guaranteed delay or a correction value for every board. Receiver timing errors and signal-path delays must also be considered. If an application requires accurate absolute UTC timing, measure and verify the external PPS against an independent timing reference. The `PPT` command allows manual adjustment of the GPS receiver PPS timing. Automatic compensation of the board-specific delay is not yet implemented.
 
 Use `AP` to request manual synchronization when GPS PPS is available. This interrupts `PPSUTC` temporarily. Allow several PPS periods for synchronization and a fresh detector reading; `LTIC:held` indicates a reused reading and `dph:ovf` indicates an out-of-range or invalid measurement. Neither confirms the new phase alignment.
 
@@ -1186,13 +1186,28 @@ Algorithms 11-13 are rejected if LTIC calibration is not valid.
 
 ```text
 AP          Request picDIV synchronization (temporarily interrupts PPSUTC)
+PPT [ns]    Query or adjust GPS receiver PPS timing (-5000..5000 ns)
 F           Flush frequency averaging data
 SP <n>      Set PWM directly
 up1 / up10  Increase PWM
 dp1 / dp10  Decrease PWM
 ```
 
-These commands are for testing and service, not normal disciplined operation.
+These commands are for service and manual adjustment, not required for normal operation.
+
+**PPT — PPS timing adjustment**
+
+Use `PPT` to shift the GPS receiver's PPS reference without changing the calibrated LTIC operating point. Available on compatible u-blox receivers; support is checked at startup.
+
+```text
+PPT         Show current receiver delay and startup baseline
+PPT 1200    Set an adjustment of +1200 ns relative to the startup baseline
+PPT 0       Restore the startup baseline
+```
+
+The value is relative to the startup baseline, not to the previous adjustment. Changes are temporary and are not saved to nonvolatile memory. Manual holdover is optional. Changing timing during discipline may disturb phase lock; adjustments are blocked during warmup, calibration and picDIV arming. Check the GPS log for the result.
+
+The value in the example is not a universal correction. Verify the actual PPSUTC timing before selecting an adjustment.
 
 ### 15.6 Holdover
 

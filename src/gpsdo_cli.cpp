@@ -35,6 +35,7 @@
 #include "gpsdo_settings_store.h"
 #include "gpsdo_config_load.h"
 #include "gpsdo_ubx_timtp.h"
+#include "gpsdo_gps.h"
 #include <stdarg.h>
 #include <Arduino.h>
 #include <string.h>
@@ -319,6 +320,9 @@ static void print_help(void)
     cli_putln("  F           Flush frequency ring buffers");
     cli_putln("  CT          Calibrate PWM centre + plant gain");
     cli_putln("  T [baud]    GPS tunnel on USB (300s; opt. GPS UART baud for u-center)");
+#ifdef GPSDO_UBX_CONFIG
+    cli_putln("  PPT [ns]    Query or adjust receiver PPS timing (-5000..5000 ns)");
+#endif
     cli_putln("  SP <n>      Set PWM DAC directly (1-65535)");
     cli_putln("  DAC [PWM|DITH]  output path (no arg = report + Vctl check)");
     cli_putln("  -- Manual control --");
@@ -872,6 +876,26 @@ static void dispatch(char *line)
         cli_putln(reanchor ? "LC: calibration requested; determine a new anchor."
                           : "LC: calibration requested; retain existing anchor if calibrated.");
         cli_putln("Measures sensitivity and range; saves only if calibration passes.");
+        return;
+    }
+#endif
+
+#ifdef GPSDO_UBX_CONFIG
+    /* ---- PPT: receiver PPS timing, relative to startup delay (runtime only) ---- */
+    if (cli_ieq(verb, "PPT")) {
+        long ns = 0;
+        if (arg) {
+            char *end = nullptr;
+            ns = strtol(arg, &end, 10);
+            if (end == arg || *end != '\0' || ns < -5000 || ns > 5000) {
+                cli_reject("PPT: signed integer -5000..5000 ns; 0 restores startup delay.");
+                return;
+            }
+        }
+        if (!gpsdo_pps_timing_request(arg == nullptr, (int32_t)ns))
+            cli_reject("PPT: another PPS timing request is still running.");
+        else
+            cli_putln("PPT: requested; see GPS result.");
         return;
     }
 #endif
