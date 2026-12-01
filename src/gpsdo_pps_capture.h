@@ -33,9 +33,19 @@ struct PpsCaptureMatch {
 };
 PpsCaptureMatch gpsdo_pps_capture_match(uint32_t tim2_capture);
 
+/* Accepted LTIC and digital measurements belonging to one acquisition.
+ * Raw delay and voltage are independent of receiver qErr validity. */
+struct PpsLticSyncSample {
+    PpsCaptureMatch digital;
+    uint32_t sequence, sampled_ms;
+    float voltage, qerr_ns;
+    bool voltage_ok, qerr_ok;
+};
+
 /* Runtime reporting option only (implemented in gpsdo_tasks.cpp).
  * Requires both LTIC and digital PPS capture; never controls acquisition. */
 #if defined(GPSDO_LTIC) && defined(GPSDO_PPS_CAPTURE)
+PpsLticSyncSample gpsdo_pps_ltic_sync_sample();
 bool gpsdo_pps_sync_report_enabled();
 void gpsdo_pps_sync_report_set(bool enabled);
 #endif

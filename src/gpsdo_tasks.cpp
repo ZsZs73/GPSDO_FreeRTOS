@@ -82,16 +82,18 @@ static bool s_ltic_lc_bend_ok = false, s_ltic_lc_bend_qerr_ok = false;
 
 #ifdef GPSDO_PPS_CAPTURE
 /* Synchronized measurement snapshot. Written by FreqRelay after the existing
- * LTIC publication; read by DisplayTask under a short task critical section.
+ * LTIC publication; read by DisplayTask and ControlTask under a short
+ * task critical section.
  * Do not use the report time, gFreqSnap.ppscount, or a separate PPD query
  * as a sample identifier. The frequency counter can be flushed by F. */
-struct PpsLticSyncSample {
-    PpsCaptureMatch digital;
-    uint32_t sequence, sampled_ms;
-    float voltage, qerr_ns;
-    bool voltage_ok, qerr_ok;
-};
 static PpsLticSyncSample s_pps_ltic_sync = {};
+
+PpsLticSyncSample gpsdo_pps_ltic_sync_sample() {
+    taskENTER_CRITICAL();
+    const PpsLticSyncSample sample = s_pps_ltic_sync;
+    taskEXIT_CRITICAL();
+    return sample;
+}
 
 /* Reporting is opt-in and volatile. Acquisition is independent of this flag. */
 static bool s_pps_sync_report_enabled = false;
@@ -1154,7 +1156,7 @@ void ltic_read_fast(bool synced)
 #endif
 
 #ifdef GPSDO_PPS_CAPTURE
-    // Reuse the LC acceptance criteria without feeding anything back into LC.
+    // Reuse the LC acceptance criteria for the independent digital fit.
     // A held, fallback, railed or mistimed voltage is not a new measurement.
     // The full-width TIM2 count and DWT epoch must identify the same GPS edge
     // that was used by TIM3, independently for each output path.

@@ -31,6 +31,9 @@
 #include "gpsdo_adc.h"
 #include "gpsdo_ltic.h"
 #include "gpsdo_ubx_timtp.h"
+#if defined(GPSDO_LTIC) && defined(GPSDO_PPS_CAPTURE)
+#include "gpsdo_lc_digital.h"
+#endif
 #include <Arduino.h>
 #include <string.h>
 #include <stdarg.h>
@@ -781,6 +784,26 @@ static const char *lc_select_rate(const LcRateTrace &trace, unsigned span,
     return nullptr;
 }
 
+#ifdef GPSDO_PPS_CAPTURE
+/* Report-only Stage 3 fit; persist measured delays in a separate change
+ * after LC hardware validation. No modification of the analog calibration. */
+static __attribute__((noinline)) void lc_report_digital(const LcDigitalFit &fit,
+                                                        const char *path)
+{
+    if (!fit.valid()) {
+        gpsdo_logf(GPSDO_LOG_WARN, "CAL", "LTIC digital %s delay unavailable: %s (%u local samples).",
+                   path, fit.fault, fit.n);
+        return;
+    }
+    char delay[20], slope[20], rms[20];
+    cal_fmt_float(delay, sizeof(delay), fit.delay_ns, 1u);
+    cal_fmt_float(slope, sizeof(slope), fit.slope_ns_v, 1u);
+    cal_fmt_float(rms, sizeof(rms), fit.rms_ns, 1u);
+    gpsdo_logf(GPSDO_LOG_INFO, "CAL", "LTIC digital %s delay at LRV: %s ns; slope %s ns/V, RMS %s ns (%u samples).",
+               path, delay, slope, rms, fit.n);
+}
+#endif
+
 static __attribute__((noinline)) void do_ltic_calibrate(void)
 {
     s_lc_previous_valid = hw_cal_ltic_valid();
@@ -1164,6 +1187,10 @@ static __attribute__((noinline)) void do_ltic_calibrate(void)
     /* Transit may finish early on sustained saturation. Until then the
      * countdown is simply the maximum remaining transit window. */
     g_calib_remaining = LTIC_CAL_SECS;
+#ifdef GPSDO_PPS_CAPTURE
+    static LcDigitalTrace<LTIC_CAL_SECS> digital_trace;
+    digital_trace.reset();
+#endif
     uint32_t last_sequence = ltic_cal_sample().sequence;
     unsigned ramp_elapsed = 0;
     for (uint16_t t = 1; t <= LTIC_CAL_SECS; t++) {
@@ -1207,6 +1234,13 @@ static __attribute__((noinline)) void do_ltic_calibrate(void)
             v_prev = v; continue;
         }
         consec_rail = 0;
+#ifdef GPSDO_PPS_CAPTURE
+        // Same accepted PPS as the analog snapshot, before voltage dedup.
+        // If a new sample arrived between reads, reject rather than join it
+        // to the wrong voltage. No dependence on qErr or telemetry settings.
+        const PpsLticSyncSample digital = gpsdo_pps_ltic_sync_sample();
+        digital_trace.add(digital, sample.sequence, v, millis());
+#endif
         if (v_prev >= 0.0f && fabsf(v - v_prev) <= 0.002f) continue;   /* dedup steps */
         if (cnt < 300) {
             s_v[cnt] = v; s_t[cnt] = t;
@@ -1788,6 +1822,15 @@ static __attribute__((noinline)) void do_ltic_calibrate(void)
             if (isfinite(fitted_b) && fabs(fitted_b) > 1e-9)
                 hw_cal_ltic_set_model(cal, fitted_vsat, fabs(phase_rate / fitted_b));
 
+#ifdef GPSDO_PPS_CAPTURE
+            // Increasing OCXO frequency advances its PPS; digital delay
+            // therefore has the opposite sign to the analog PWM-phase polarity.
+            // Both paths fit the final reference voltage independently.
+            lc_report_digital(digital_trace.fit(false, cal.reference_voltage_v,
+                                                cal.ns_per_volt, -detected_polarity), "internal PPS");
+            lc_report_digital(digital_trace.fit(true, cal.reference_voltage_v,
+                                                cal.ns_per_volt, -detected_polarity), "external PPSUTC");
+#endif
             gpsdo_logf(GPSDO_LOG_INFO, "CAL",
                        "LTIC detector polarity: %d.", (int)cal.polarity);
             /* Detector calibration and timing model belong only to REC_HW_CAL. */
