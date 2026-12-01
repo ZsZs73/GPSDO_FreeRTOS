@@ -57,8 +57,8 @@ Recent work has focused on making the GPSDO behave more like an appliance:
 - changing calibration activity is shown in the normal 1 Hz telemetry
 - loss of a previously established GPS reference enters holdover instead of being treated like first acquisition; reference restoration and return to active discipline are logged separately
 - only the algorithms used by this fork are exposed: 0, 11, 12 and 13
-- manual GPS receiver PPS timing adjustment (`PPT`) on compatible u-blox receivers; see [Useful commands](MANUAL.md#15-useful-commands)
-- optional digital measurement of the board's PPS delay (`PPD`) using three TIM3 inputs (before and after the output gate); see [PPS delay measurement](MANUAL.md#pps-delay-measurement-ppd)
+- manual GPSPPS timing adjustment (`PPT`) on compatible u-blox receivers; see [Useful commands](MANUAL.md#15-useful-commands)
+- optional digital measurement of the board's PPS delay (`PPD`) using three TIM3 inputs (GPSPPS, PICPPS and UTCPPS); see [PPS delay measurement](MANUAL.md#pps-delay-measurement-ppd)
 
 ### Improved LTIC self-calibration
 
@@ -69,6 +69,7 @@ The aim is to obtain more consistent and trustworthy calibration results without
 - **More reliable sensitivity measurement:** LC uses a series of frequency-counter readings rather than relying only on the start and end readings to estimate how quickly the phase changes. This reduces errors caused by the limited resolution of the counter.
 - **Protection against bad calibration:** LC checks that the measurements are trustworthy and cover the required part of the detector's operating range. If recalibration fails, the last valid calibration is kept.
 - **Stable phase-lock target:** Normal `LC` recalculates the detector sensitivity and range without moving the saved LTIC reference voltage (LRV). The first calibration chooses this voltage automatically. `LC R` deliberately chooses a new one, for example after a hardware change.
+- **Direct PPS delay measurement:** When digital capture is fitted, LC reports the measured PICPPS and UTCPPS delays relative to GPSPPS at LRV alongside the existing detector model. These measurements do not yet change the calibration or PPS timing.
 - **Clearer diagnostics:** Calibration messages explain what was measured, whether corrections were used, and whether the result was saved or the previous calibration kept.
 
 The final firmware passed two consecutive calibrations with the same operating point, and restored the saved calibration after a restart. These improvements make calibration more dependable; their effect on absolute PPS timing accuracy and long-term frequency stability has not yet been measured independently.
@@ -81,9 +82,10 @@ The current board includes:
 
 - STM32F411 BlackPill
 - 10 MHz OCXO with EFC input
-- u-blox NEO-M8 based GPS receiver, providing GPS timing and 1PPS
+- u-blox NEO-M8 based GPS receiver, providing GPS timing and GPSPPS
 - LTIC phase detector
-- PICdiv providing UTC-synchronised PPS output
+- picDIV producing PICPPS from the OCXO, initially synchronized to GPSPPS
+- output gate providing UTCPPS at the front-panel BNC
 - INA219 current and supply monitor
 - BME280 environmental sensor
 - PCT2075 OCXO temperature sensor
@@ -92,6 +94,8 @@ The current board includes:
 - Frequency counter input *(not supported by the firmware yet)*
 
 ## How it works
+
+Signal names used in this documentation: **GPSPPS** is the physical 1 PPS from the GPS receiver, **PICPPS** is the OCXO-derived picDIV output before the output gate, and **UTCPPS** is the gated PPS at the front-panel BNC. LTIC compares GPSPPS and PICPPS; UTCPPS is intended for UTC timing but is not yet calibrated for absolute alignment.
 
 On power-up, the firmware first checks the hardware it depends on and identifies the capabilities of the connected GPS receiver.
 
@@ -102,7 +106,7 @@ The startup sequence includes:
 - receiver configuration where supported
 - restoration of saved calibration and operating values
 - OCXO warm-up and calibration checks
-- confirmation of GPS, PPS and frequency data before control is enabled
+- confirmation of GPS fix, GPSPPS and frequency data before control is enabled
 
 The firmware does not assume that every u-blox-compatible receiver supports the same command set. Supported features are detected and configured where possible, while unsupported receiver functions are reported without preventing the GPSDO from using the capabilities that are available.
 
@@ -128,7 +132,7 @@ POWER ON
                              DISCIPLINE
 ```
 
-If GPS and PPS are already usable when warm-up ends, the GPS/PPS branch is already complete. If the OCXO is already warm after a reboot, the warm-up branch may complete almost immediately.
+If GPS fix and GPSPPS are already usable when warm-up ends, the GPS/PPS branch is already complete. If the OCXO is already warm after a reboot, the warm-up branch may complete almost immediately.
 
 Calibration is entered only after both branches are ready. If calibration is already valid, the unit skips it and proceeds directly to fresh frequency qualification.
 
@@ -159,11 +163,11 @@ Algorithms 11-13: ACQ -> FLCK -> PLCK
 - `FLCK` — frequency lock
 - `PLCK` — phase lock
 
-These lock states are based on measured frequency and phase quality, not on an algorithm's own private state names. Phase lock is relative to the calibrated LTIC operating point; it does not certify absolute UTC alignment of the PPS output.
+These lock states are based on measured frequency and phase quality, not on an algorithm's own private state names. Phase lock is relative to the calibrated LTIC operating point; it does not certify absolute UTC alignment of UTCPPS.
 
 `DISCIPLINE` means the prerequisites are satisfied and the selected algorithm is allowed to steer the OCXO. It does not by itself mean the unit is locked.
 
-If GPS or PPS is missing before normal control has ever been established, the unit remains in the appropriate waiting state. If an established reference is later lost, the unit enters `HOLDOVER` and re-qualifies the reference before returning to discipline. Algorithms 11-13 preserve the running `PPSUTC` during recovery; Algorithm 0 re-arms picDIV only after frequency has recovered, as described in `MANUAL.md`.
+If GPS fix or GPSPPS is missing before normal control has ever been established, the unit remains in the appropriate waiting state. If an established reference is later lost, the unit enters `HOLDOVER` and re-qualifies the reference before returning to discipline. Algorithms 11-13 preserve the running `PICPPS` during recovery; Algorithm 0 re-arms picDIV only after frequency has recovered, as described in `MANUAL.md`.
 
 The current fork exposes only these control algorithms:
 
@@ -201,7 +205,7 @@ The detailed transition rules and qualification conditions are described in `MAN
 
 4. **Calibrate** — normally, do nothing. On a new or factory-reset board the firmware automatically runs `CT` if OCXO calibration is missing, then `LC` if LTIC calibration is missing. Expect roughly **1 minute for CT** and typically **5-10 minutes for LC**. Passing calibration is stored and restored on later starts.
 
-5. **Operate** — after warm-up and any required calibration, the firmware builds a fresh frequency average and enters discipline automatically. The serial output and OLED show whether the GPSDO is waiting for GPS or PPS, calibrating, building its frequency average, acquiring, frequency-locked, phase-locked or in holdover.
+5. **Operate** — after warm-up and any required calibration, the firmware builds a fresh frequency average and enters discipline automatically. The serial output and OLED show whether the GPSDO is waiting for GPS fix or GPSPPS, calibrating, building its frequency average, acquiring, frequency-locked, phase-locked or in holdover.
 
 See `MANUAL.md` for first-start behavior, calibration details, control and lock states, telemetry, holdover, configuration options and command descriptions.
 

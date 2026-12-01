@@ -47,7 +47,7 @@ The plots change with the active discipline algorithm:
 
 The bottom plot shows frequency error relative to 10 MHz, using the 1000 s average if reported, otherwise the 100 s average or the reported frequency. The LTIC detector voltage plot includes calibration guides when available.
 
-Phase measurements are relative to the calibrated LTIC anchor; phase lock does not certify absolute UTC alignment of the PPS output. Algorithm 0 can report frequency lock only. For Algorithm 0, `dph` shows the measured phase relative to the calibrated LTIC zero when available. Use it to observe PPS alignment after arming and subsequent drift; Algorithm 0 does not actively correct phase. The plot requires valid LTIC calibration and readings. Check the Raw monitor for held or out-of-range measurements.
+Phase measurements are relative to the calibrated LTIC anchor; phase lock does not certify absolute UTC alignment of UTCPPS (the front-panel PPS output). Algorithm 0 can report frequency lock only. For Algorithm 0, `dph` shows the measured phase relative to the calibrated LTIC zero when available. Use it to observe PICPPS (the picDIV output) relative to GPSPPS (the GPS receiver output) after arming and during subsequent drift; Algorithm 0 does not actively correct phase. The plot requires valid LTIC calibration and readings. Check the Raw monitor for held or out-of-range measurements.
 
 For Algorithm 13, the thicker estimate trace is drawn behind the measured phase trace. The tuner shifts the estimate overlay by one telemetry sample to align it with the measurement. The estimate is not an independent measurement of output stability.
 

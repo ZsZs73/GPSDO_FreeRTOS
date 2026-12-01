@@ -21,7 +21,7 @@ The fork is selective rather than a wholesale mirror of upstream. Scientific, me
 - [5. PPS and reference qualification](#5-pps-and-reference-qualification)
 - [6. LTIC phase measurement](#6-ltic-phase-measurement)
 - [7. Vphase acquisition methods](#7-vphase-acquisition-methods)
-- [8. picDIV and the `PPSUTC` output](#8-picdiv-and-the-ppsutc-output)
+- [8. picDIV and the `UTCPPS` output](#8-picdiv-and-the-utcpps-output)
 - [9. UBX-TIM-TP sawtooth correction](#9-ubx-tim-tp-sawtooth-correction)
 - [10. Hardware calibration](#10-hardware-calibration)
 - [11. Control states](#11-control-states)
@@ -76,20 +76,22 @@ The following upstream-derived areas remain relevant and are retained:
 
 ## 2. Hardware signal path
 
-The GPSDO is a closed feedback loop. GPS provides the long-term timing reference, the OCXO provides the local 10 MHz output, picDIV derives an OCXO-coherent PPS, the LTIC measures phase between the two PPS signals, and the selected discipline algorithm steers the OCXO through the PWM/Vctl path.
+The GPSDO is a closed feedback loop. GPS provides the long-term timing reference, the OCXO provides the 10 MHz output, picDIV derives `PICPPS` from the OCXO, the LTIC measures phase between `GPSPPS` and `PICPPS`, and the selected discipline algorithm steers the OCXO through the PWM/Vctl path.
 
-### 2.1 Complete feedback loop
+In parallel, the digital TIC measures the delays of `PICPPS` and `UTCPPS` relative to `GPSPPS`. It provides independent timing measurements and calibration diagnostics, but does not yet participate in the feedback loop.
+
+### 2.1 Complete feedback loop — LTIC path
 
 ```text
                               +----------+  10MHz clock  +------------+
                               | PICdiv   |<--------------|    OCXO    |
                               | hardware | (square wave) | (hardware) |
                               +----------+               +------------+
-                              PPSUTC  |                            ^
+                              PICPPS  |                            ^
                           (dig.pulse) |                            |
                                       v                            |
  +--------------+                 +---------------+                |
- | GPS RECEIVER | PPS (dig.pulse) | LTIC hardware |                |
+ | GPS RECEIVER | GPSPPS (pulse)   | LTIC hardware |                |
  | (hardware)   |---------------->| compares the  |                |
  +--------------+                 | two PPS edges |                |
              |                    +---------------+                |
@@ -136,33 +138,128 @@ The GPSDO is a closed feedback loop. GPS provides the long-term timing reference
                 +----------------+
 ```
 
-This diagram is the canonical overview of the phase-control loop as implemented by this fork. The underlying signal path is derived from upstream GPSDO_FreeRTOS; this diagram reflects the subset and hardware configuration retained by this fork. The frequency-measurement path also counts the OCXO 10 MHz against GPS PPS, as described in [Frequency measurement](#4-frequency-measurement).
+This diagram is the canonical overview of the phase-control loop as implemented by this fork. The underlying signal path is derived from upstream GPSDO_FreeRTOS; this diagram reflects the subset and hardware configuration retained by this fork. The frequency-measurement path also counts the OCXO 10 MHz against GPSPPS, as described in [Frequency measurement](#4-frequency-measurement).
 
 Telemetry-visible values in this path include `Vphase`, `qErr`, `dph`, `phase`, `PWM` and `Vctl`.
 
-### 2.2 Signals and values
+### 2.2 Digital TIC measurement path
+
+The digital TIC uses the three rising-edge capture channels of TIM3 to measure
+PICPPS and UTCPPS independently against GPSPPS. Unlike the LTIC path, it does
+not require an analog voltage conversion or an existing LTIC calibration to
+measure these delays.
+
+```text
++--------------+       +----------+  10MHz clock  +------------+
+| GPS RECEIVER |       | PICdiv   |<--------------|    OCXO    |
+| (hardware)   |       | hardware | (square wave) | (hardware) |
++--------------+       +----------+               +------------+
+      |                      |
+      |                   PICPPS ----+----> LTIC
+      |                      v       |
+      |               +-----------+  |
+      |               |Output gate|<-|--------
+      |               | hardware  |  |  PC13/PPSUTC_EN
+      |               +-----------+  |
+      |                      |       |
+      |                   UTCPPS     |
+      |       BNC <----------+       |
+      |                      |       |
+   GPSPPS                    |       |
+      |                      |       |
+  PA6 |                  PA7 |   PB0 |
+  CH1 v                  CH2 v   CH3 v
+ +----------------------------------------+
+ | TIM3: free-running 96 MHz counter      |
+ | Rising-edge hardware capture           |
+ +----------------------------------------+
+                      |
+                      | capture timestamps (ticks)
+                      v
+ +----------------------------------------+
+ | Pair and validate each PPS delay       |
+ | Convert signed tick differences to ns  |
+ +----------------------------------------+
+                      |
+                      | PICPPS - GPSPPS (ns)
+                      | UTCPPS - GPSPPS (ns)
+                      |
+                      +------------------------> PPD
+                      |
+                      v
+ +----------------------------------------+
+ | Match digital pairs to LTIC sample     |<-- GPSPPS epoch (TIM2)
+ | Reject stale or mismatched samples     |<-- accepted Vphase
+ +----------------------------------------+<-- paired qErr (if valid)
+                      |
+                      | synchronized sample
+                      +------------------------> PPSsync telemetry
+                      |
+                      v
+ +----------------------------------------+
+ | LC: collect samples during sweep       |
+ | Fit after analog LC passes             |<-- LRV, LNV, polarity
+ +----------------------------------------+
+                      |
+                      v
+          PICPPS delay at LRV (ns)
+          UTCPPS delay at LRV (ns)
+          Fit sensitivity and quality diagnostics
+```
+
+GPSPPS also feeds picDIV synchronization, the LTIC detector and the existing
+TIM2 frequency-measurement input on PB10. The output gate is controlled by
+PC13 (`PPSUTC_EN` in the current firmware); it is held enabled in the current
+implementation. UTCPPS is the gated copy of PICPPS, not an independently
+generated PPS.
+
+At 96 MHz, the digital TIC has a nominal resolution of 10.42 ns per tick and
+accepts signed delays within ±100 µs. Positive delay means that PICPPS or
+UTCPPS arrives after GPSPPS. Missing UTCPPS does not prevent PICPPS measurement.
+
+`PPD` reports the latest valid raw delays independently of LTIC. When both
+measurement paths are enabled, the firmware also matches the digital captures
+to the same GPSPPS event as the accepted LTIC voltage. The optional `PPSsync`
+telemetry reports this synchronized sample, including qErr when available.
+LC collects fresh synchronized samples during its sweep. After analog LC
+passes, it estimates the physical delay of each PPS signal at LRV. It fits raw voltage against raw
+physical delay; qErr is not subtracted from either measurement in this fit.
+
+These digital LC results are currently diagnostic only. They are neither
+saved to flash nor used to steer the OCXO, adjust GPSPPS timing automatically,
+or control the output gate. For implementation details, see
+[Digital PPS delay measurement](#digital-pps-delay-measurement-ppd),
+[Synchronized LTIC and digital PPS samples](#synchronized-ltic-and-digital-pps-samples),
+and [LC calibration](#102-lc--ltic-detector-calibration).
+
+### 2.3 Signals and values
 
 | Signal / value | Produced by | Consumed by | Meaning |
 |---|---|---|---|
-| physical GPS PPS | GPS receiver hardware | LTIC hardware and STM32 timing path | the real electrical PPS pulse emitted by the receiver |
-| `qErr` | GPS receiver timing engine | GPSDO firmware | how far the physical PPS rising edge was from the receiver's internally calculated ideal PPS rising edge |
+| `GPSPPS` | GPS receiver hardware | picDIV, LTIC, TIM2 (PB10) and TIM3 CH1 (PA6) | Physical 1 PPS emitted by the receiver; includes receiver timing error |
+| `qErr` | GPS receiver timing engine | GPSDO firmware | how far the GPSPPS rising edge was from the receiver's internally calculated ideal PPS rising edge |
 | 10 MHz clock | OCXO hardware | picDIV hardware and STM32 frequency counter | the disciplined output clock |
-| `PPSUTC` | picDIV hardware | LTIC hardware and buffered front-panel BNC output | the single OCXO-derived 1 PPS signal generated by picDIV; firmware arms picDIV and an arriving physical GPS PPS edge establishes its UTC alignment; after synchronization the signal continues from the local OCXO, including during GPS reference loss |
-| `Vphase` | LTIC hardware | GPSDO firmware | analog representation of the time offset between GPS PPS and `PPSUTC` |
+| `PICPPS` | picDIV hardware | LTIC, TIM3 CH3 (PB0) and output gate | OCXO-derived 1 PPS before the output gate; initially synchronized to GPSPPS, then continues from the OCXO |
+| `UTCPPS` | Output gate | Front-panel BNC and TIM3 CH2 (PA7) | Gated copy of PICPPS, intended for UTC timing; absolute alignment is not yet verified |
+| `Vphase` | LTIC hardware | GPSDO firmware | analog representation of the time offset between GPSPPS and `PICPPS` |
 | LC calibration values | saved calibration | GPSDO firmware | parameters used to convert `Vphase` into raw phase in nanoseconds |
 | raw LTIC phase | GPSDO firmware | sawtooth-correction stage | phase derived from `Vphase`, before applying `qErr` |
 | `dph` | GPSDO firmware | selected algorithm and telemetry | corrected instantaneous phase offset for the current second |
 | `phase` | selected algorithm | control calculation and telemetry | filtered or estimated phase used by the control loop |
 | `PWM` | GPSDO firmware | RC filter | digital control signal sent to the filter |
 | `Vctl` | RC filter | OCXO EFC input | analog control voltage that steers the oscillator |
+| PICPPS − GPSPPS | TIM3 CH3 and CH1 | `PPD`, synchronized sample and LC | Raw signed PICPPS delay in ns (`in` in `PPSsync`) |
+| UTCPPS − GPSPPS | TIM3 CH2 and CH1 | `PPD`, synchronized sample and LC | Raw signed UTCPPS delay in ns (`out` in `PPSsync`) |
+| Synchronized PPS sample | GPSDO firmware | `PPSsync` telemetry and LC | Accepted Vphase, acquisition sequence, available raw digital delays and paired qErr when valid |
+| Digital LC delays at LRV | LC digital fits | Calibration log | Independently estimated physical PICPPS and UTCPPS delays relative to GPSPPS at LRV |
 
-### 2.3 Loop sequence
+### 2.4 LTIC feedback loop sequence
 
 The closed loop works as follows:
 
-1. The **GPS receiver** emits a physical PPS pulse once per second.
-2. The **OCXO** produces the 10 MHz output. The STM32 counts it for frequency measurement, and **picDIV** divides it to `PPSUTC` for phase comparison.
-3. The **LTIC hardware** compares the rising edge of physical GPS PPS with the rising edge of `PPSUTC` and produces `Vphase`, an analog voltage representing their time offset.
+1. The **GPS receiver** emits GPSPPS once per second.
+2. The **OCXO** produces the 10 MHz output. The STM32 counts it for frequency measurement, and **picDIV** divides it to `PICPPS` for phase comparison.
+3. The **LTIC hardware** compares the rising edge of GPSPPS with the rising edge of `PICPPS` and produces `Vphase`, an analog voltage representing their time offset.
 4. The **GPSDO firmware** uses the saved **LC calibration** values to convert `Vphase` into raw LTIC phase in nanoseconds.
 5. If sawtooth correction is enabled and a correctly paired receiver correction is available, the firmware applies `qErr` and produces `dph`, the corrected phase offset for that second.
 6. The selected discipline algorithm filters or estimates the phase and maintains its internal `phase` value.
@@ -211,7 +308,7 @@ All control states, including `DISCIPLINE`, are described in [Control states](#1
 
 ## 4. Frequency measurement
 
-The STM32 counts OCXO cycles continuously. A GPS PPS event captures the counter, so the difference between consecutive captures gives the number of OCXO cycles in one reference second.
+The STM32 counts OCXO cycles continuously. A GPSPPS event captures the counter, so the difference between consecutive captures gives the number of OCXO cycles in one reference second.
 
 For a nominal 10 MHz oscillator:
 
@@ -325,11 +422,11 @@ The firmware then switches to the `WAIT_FREQ` control state if the required fres
 
 Frequency samples collected during the approximately 10-second PPS recovery interval already contribute to the fresh 100-second frequency average. Therefore `WAIT_FREQ` normally begins with less than the full 100 seconds remaining.
 
-### 5.4 PPSUTC handling after recovery
+### 5.4 PICPPS handling after recovery
 
-The existing `PPSUTC` alignment is not handled the same way by all algorithms after reference recovery.
+The existing `PICPPS` alignment is not handled the same way by all algorithms after reference recovery.
 
-For **Algorithms 11-13**, the running `PPSUTC` is preserved. Recovery does not immediately re-arm picDIV. These algorithms have a phase loop, so after the fresh frequency average is available they resume from the preserved phase relationship and steer it back toward the restored GPS reference.
+For **Algorithms 11-13**, the running `PICPPS` is preserved. Recovery does not immediately re-arm picDIV. These algorithms have a phase loop, so after the fresh frequency average is available they resume from the preserved phase relationship and steer it back toward the restored GPS reference.
 
 **Algorithm 0** is frequency-only and cannot correct PPS phase. It therefore queues one delayed picDIV re-arm after recovery. That re-arm occurs only after:
 
@@ -342,10 +439,7 @@ When normal control resumes after reference recovery, the firmware logs the fres
 
 ## 6. LTIC phase measurement
 
-The LTIC receives two real electrical PPS pulses:
-
-- the physical PPS pulse emitted by the GPS receiver;
-- `PPSUTC`, the OCXO-derived PPS pulse generated by picDIV.
+The LTIC receives two signals: `GPSPPS` from the receiver and `PICPPS` from picDIV.
 
 The LTIC measures the **time difference between the rising edges of those two PPS pulses** and converts that interval into an analog ramp voltage, `Vphase`.
 
@@ -382,7 +476,7 @@ raw_phase_ns = (Vphase - reference_voltage_v) * ns_per_volt
 
 This is a linear approximation to the detector's exponential response around the calibrated operating point; it is not an exact conversion across the entire voltage ramp. The stored detector polarity is used by the control algorithms to choose the steering direction.
 
-The raw LTIC phase is an estimate of the timing relationship to the physical GPS PPS edge, expressed relative to `reference_voltage_v`. The receiver's `qErr` correction, when available and enabled, compensates for the physical PPS edge's quantization error relative to the calculated ideal PPS epoch. It does not remove an error in the LTIC reference voltage itself. See [UBX-TIM-TP sawtooth correction](#9-ubx-tim-tp-sawtooth-correction) and [reference_voltage_v](#1022-reference_voltage_v).
+The raw LTIC phase is an estimate of the timing relationship to the GPSPPS edge, expressed relative to `reference_voltage_v`. The receiver's `qErr` correction, when available and enabled, compensates for the GPSPPS edge's quantization error relative to the calculated ideal PPS epoch. It does not remove an error in the LTIC reference voltage itself. See [UBX-TIM-TP sawtooth correction](#9-ubx-tim-tp-sawtooth-correction) and [reference_voltage_v](#1022-reference_voltage_v).
 
 ## 7. Vphase acquisition methods
 
@@ -401,9 +495,9 @@ Both methods read the same LTIC hardware and both ultimately publish one accepte
 
 The legacy method is the simpler acquisition path used before the edge-fit method was adopted.
 
-After the PPS wakes the high-priority frequency task, the LTIC reader:
+After GPSPPS wakes the high-priority frequency task, the LTIC reader:
 
-1. waits approximately **50 microseconds** after the PPS edge;
+1. waits approximately **50 microseconds** after the GPSPPS edge;
 2. takes **15 settled `analogRead()` samples** from PA1;
 3. sorts those samples;
 4. selects the median sample;
@@ -412,7 +506,7 @@ After the PPS wakes the high-priority frequency task, the LTIC reader:
 In simplified form:
 
 ```text
-PPS edge
+GPSPPS edge
    |
    | ~50 us
    v
@@ -427,12 +521,12 @@ Vphase estimate
 
 The median makes this method resistant to an isolated bad ADC sample and it is useful as a simple reference path for diagnostics.
 
-Its limitation is timing: all samples are taken **after** the PPS edge, and their individual conversion times are not used to reconstruct the detector value at the edge itself. The result is therefore a robust sample of the detector shortly after the edge, rather than an estimate explicitly referred back to the edge time.
+Its limitation is timing: all samples are taken **after** the GPSPPS edge, and their individual conversion times are not used to reconstruct the detector value at the edge itself. The result is therefore a robust sample of the detector shortly after the edge, rather than an estimate explicitly referred back to the edge time.
 
 
 ### 7.2 Edge-synchronised line-fit method — `LRM 1`
 
-The default method measures a short burst of direct ADC1 conversions around the PPS event and records the TIM2 time associated with every conversion.
+The default method measures a short burst of direct ADC1 conversions around the GPSPPS event and records the TIM2 time associated with every conversion.
 
 The current burst contains up to **64 conversions**.
 
@@ -444,14 +538,14 @@ ADC code
    |       .  . .
    |    . .
    |  .
-   +-----------------> time from PPS edge
+   +-----------------> time from GPSPPS edge
 ```
 
-The fitted line is then evaluated at the PPS reference time. In other words, the method asks:
+The fitted line is then evaluated at the GPSPPS reference time. In other words, the method asks:
 
 > Given how the detector voltage was changing during this short burst, what was its level at the timing edge?
 
-This removes much of the arbitrariness of choosing one ADC conversion a fixed number of microseconds after PPS. It also provides enough internal information to detect abnormal bursts that a simple median cannot distinguish.
+This removes much of the arbitrariness of choosing one ADC conversion a fixed number of microseconds after GPSPPS. It also provides enough internal information to detect abnormal bursts that a simple median cannot distinguish.
 
 #### 7.2.1 Software components in the edge-fit path
 
@@ -461,7 +555,7 @@ The edge-fit acquisition is split across the PPS interrupt path and the highest-
 |---|---|
 | PPS capture ISR in `gpsdo_isr.cpp` | captures the PPS timing event and wakes the frequency-processing path |
 | `vFreqRelayTask` in `gpsdo_freq.cpp` | owns per-PPS frequency processing and invokes the LTIC edge-acquisition path |
-| `ltic_edge_sync()` in `gpsdo_tasks.cpp` | predicts the next PPS edge, prepares ADC1, catches the edge and records the timed ADC burst |
+| `ltic_edge_sync()` in `gpsdo_tasks.cpp` | predicts the next GPSPPS edge, prepares ADC1, catches the edge and records the timed ADC burst |
 | `ltic_read_fast()` in `gpsdo_tasks.cpp` | processes the `LRM 1` burst and passes its timed samples to the fit stage |
 | `ltic_fit()` in `gpsdo_tasks.cpp` | performs the robust line fit and the structural validation used only by `LRM 1` |
 
@@ -472,15 +566,15 @@ This is why the edge-fit code lives close to the frequency/PPS task even though 
 For `LRM 1`, the software sequence is:
 
 1. `vFreqRelayTask` calls `ltic_edge_sync()` while waiting for the next PPS.
-2. `ltic_edge_sync()` predicts the next PPS time from the previous valid capture interval.
+2. `ltic_edge_sync()` predicts the next GPSPPS time from the previous valid capture interval.
 3. It brings ADC1 up shortly before that expected edge and performs a precharge/reference conversion.
-4. Close to the predicted PPS, it temporarily masks scheduling/interrupt activity tightly enough to identify the actual capture edge.
+4. Close to the predicted GPSPPS, it temporarily masks scheduling/interrupt activity tightly enough to identify the actual capture edge.
 5. Immediately after the edge it collects a burst of direct ADC conversions.
 6. For every conversion it records:
    - ADC code;
    - elapsed TIM2 ticks from the edge;
    - conversion duration.
-7. After the PPS event wakes `vFreqRelayTask`, `ltic_read_fast()` passes the timed burst to `ltic_fit()`.
+7. After the GPSPPS event wakes `vFreqRelayTask`, `ltic_read_fast()` passes the timed burst to `ltic_fit()`.
 8. If the fit and validation tests pass, the fitted edge level becomes the `LRM 1` candidate Vphase estimate.
 
 That candidate then enters the common acceptance path described in [Common Vphase acceptance and qErr pairing](#73-common-vphase-acceptance-and-qerr-pairing).
@@ -648,7 +742,7 @@ The fork deliberately keeps this bend logic close to upstream.
 
 If the `LRM 1` fit is not usable, the edge-fit path does not immediately substitute an arbitrary new phase value.
 
-When the burst timing is still known and a previous valid line slope exists, the firmware can carry the burst median back toward the PPS edge using that previous slope. This provides a bounded fallback estimate when the current robust fit itself was refused.
+When the burst timing is still known and a previous valid line slope exists, the firmware can carry the burst median back toward the GPSPPS edge using that previous slope. This provides a bounded fallback estimate when the current robust fit itself was refused.
 
 The edge-fit path can also request a short reuse of the previously accepted Vphase value. This is bounded by:
 
@@ -700,34 +794,31 @@ The accepted value is then published as `g_ltic_voltage`.
 
 The qErr pairing is part of this same final publication step:
 
-- when a **new** Vphase reading is accepted, the firmware latches the qErr belonging to the current PPS pulse;
+- when a **new** Vphase reading is accepted, the firmware latches the qErr belonging to the current GPSPPS pulse;
 - when the **previous** Vphase reading is reused, the firmware keeps the qErr that already belonged to that older reading.
 
 This prevents an old Vphase measurement from being combined with a newer pulse's qErr.
 
 The `kept` diagnostic count therefore belongs to this common acceptance layer, not specifically to the robust line fit.
 
-## 8. picDIV and the `PPSUTC` output
+## 8. picDIV and the `UTCPPS` output
 
-picDIV divides the disciplined OCXO's **10 MHz output down to 1 PPS**. It produces one physical PPS signal, named:
+picDIV divides the disciplined OCXO's **10 MHz output down to 1 PPS**, named `PICPPS`. Arming establishes its initial timing relative to `GPSPPS`. Subsequent phase discipline uses the calibrated LTIC reference voltage (LRV).
 
-```text
-PPSUTC
-```
-
-The name describes the intended purpose of the signal: an OCXO-derived PPS referenced to the UTC second. Arming establishes the initial timing relative to physical GPS PPS; subsequent phase discipline uses the calibrated LTIC operating point. The name does not imply verified absolute UTC alignment.
-
-There is only one picDIV and one `PPSUTC` signal. That same signal is used in two places:
+`UTCPPS` is the signal at the front-panel BNC after the output gate. Its name describes its intended purpose, not verified absolute UTC alignment. The two signals are derived from the same OCXO; UTCPPS is not generated by a second divider.
 
 ```text
-                 +--> LTIC local PPS input
-                 |
-picDIV PPSUTC ---+
-                 |
-                 +--> output buffer --> front-panel BNC
+GPSPPS --------------------+--> LTIC (GPSPPS input)
+                           +--> TIM3 CH1 (PA6)
+                           +--> picDIV synchronization
+
+OCXO 10 MHz --> picDIV --> PICPPS --+--> LTIC (PICPPS input)
+                                   +--> TIM3 CH3 (PB0)
+                                   +--> output gate --> UTCPPS --+--> BNC
+                                                                 +--> TIM3 CH2 (PA7)
 ```
 
-The front-panel connector therefore does **not** carry a separately generated PPS. It is a buffered copy of the same `PPSUTC` signal that is fed directly into the LTIC.
+The output gate adds propagation delay and can inhibit UTCPPS without stopping PICPPS. Automatic gating is not yet implemented; the gate is enabled at startup. TIM3 capture connections are optional.
 
 ### 8.1 Synchronization and arming
 
@@ -739,52 +830,52 @@ When synchronization is requested, the firmware asserts ARM for:
 PICDIV_ARM_MS = 1001 ms
 ```
 
-The active-low ARM input is held longer than one nominal PPS period. With the normal 200 ms control-task polling interval, the actual LOW duration is approximately 1.0–1.2 s. The output is stopped during arming; after ARM is released, picDIV synchronizes to the next physical GPS PPS rising edge and resumes generating `PPSUTC` from the OCXO-derived 10 MHz clock.
+The active-low ARM input is held longer than one nominal PPS period. With the normal 200 ms control-task polling interval, the actual LOW duration is approximately 1.0–1.2 s. The output is stopped during arming; after ARM is released, picDIV synchronizes to the next GPSPPS rising edge and resumes generating `PICPPS` from the OCXO-derived 10 MHz clock.
 
-This establishes initial alignment independently of the discipline algorithm. The LC implementation assumes an initial landing within approximately ±100 ns of the GPS edge (one 10 MHz clock period), on either side of it. This is a design assumption, not an independently verified absolute timing specification for this hardware. The first valid LTIC measurement after synchronization cannot establish that accuracy: LC calibrates around a detector operating point that does not represent physical PPS edge coincidence.
+This establishes initial alignment independently of the discipline algorithm. The LC implementation assumes an initial landing within approximately ±100 ns of the GPSPPS edge (one 10 MHz clock period), on either side of it. This is a design assumption, not an independently verified absolute timing specification for this hardware. The first valid LTIC measurement after synchronization cannot establish that accuracy: LC calibrates around a detector operating point that does not represent physical PPS edge coincidence.
 
 `AP` requests this same arm sequence manually. It causes an output interruption, and held or invalid LTIC readings during the transition must not be interpreted as a new phase measurement.
 
-Arming is requested only when the firmware has a usable, recent GPS PPS reference. The firmware does not try to re-synchronize picDIV from an absent or unqualified reference.
+Arming is requested only when the firmware has a usable, recent GPSPPS reference. The firmware does not try to re-synchronize picDIV from an absent or unqualified reference.
 
 ### 8.2 Role in the phase-control loop
 
 The LTIC compares two physical PPS edges:
 
 ```text
-physical GPS PPS  <---->  PPSUTC from picDIV
+GPSPPS  <---->  PICPPS from picDIV
 ```
 
-The resulting phase estimate tells the controller how far the OCXO-derived `PPSUTC` edge has moved relative to the calibrated target. Algorithms 11-13 use this estimate for phase discipline; Algorithm 0 uses frequency measurements only.
+The resulting phase estimate tells the controller how far the OCXO-derived `PICPPS` edge has moved relative to the calibrated target. Algorithms 11-13 use this estimate for phase discipline; Algorithm 0 uses frequency measurements only.
 
-The front-panel BNC carries a buffered copy of the same signal, not a separately corrected PPS. Any propagation delay through the output buffer and signal path also contributes to the timing at the connector.
+The front-panel BNC carries UTCPPS, a gated copy of PICPPS, not a separately corrected PPS. Gate and signal-path delays contribute to UTCPPS timing.
 
 #### Example: phase lock versus absolute PPS timing
 
-Phase lock is relative to the calibrated LTIC operating point; it does not certify absolute UTC alignment of the PPS output. The LC conversion defines zero at `reference_voltage_v`, which corresponds to a nonzero detector charging interval (see [reference_voltage_v](#1022-reference_voltage_v)). Sawtooth correction compensates for the receiver's reported PPS quantization error; it does not remove that detector offset.
+Phase lock is relative to the calibrated LTIC operating point; it does not certify absolute UTC alignment of UTCPPS. The LC conversion defines zero at `reference_voltage_v`, which corresponds to a nonzero detector charging interval (see [reference_voltage_v](#1022-reference_voltage_v)). Sawtooth correction compensates for the receiver's reported PPS quantization error; it does not remove that detector offset.
 
-On the tested board, the local PPS was observed approximately **+1.2 µs** later than physical GPS PPS during Algorithm 11 phase lock, even though `dph` was close to zero. As an illustrative approximation, neglecting the receiver's instantaneous PPS error and differences in signal-path delay:
+On the tested board, UTCPPS at the BNC was observed approximately **+1.2 µs** later than GPSPPS during Algorithm 11 phase lock, even though `dph` was close to zero. As an illustrative approximation, neglecting the receiver's instantaneous PPS error and the difference between PICPPS and UTCPPS:
 
 ```text
-Physical GPS PPS rising edge:       t = 0 ns
+GPSPPS rising edge:               t = 0 ns
 Calibrated LTIC phase target:      t = +1200 ns
-Local PPSUTC at the target:        t = +1200 ns
+PICPPS at the target:              t = +1200 ns
 Reported phase error (dph):            0 ns
 ```
 
-In this example, a further 10 ns of local PPS delay would produce approximately `dph = +10 ns`, not `+1210 ns`. The controller measures the small error around its operating point. The stable offset relative to GPS PPS is separate from that error and does not by itself imply a frequency error.
+In this example, a further 10 ns of PICPPS delay would produce approximately `dph = +10 ns`, not `+1210 ns`. The controller measures the small error around its operating point. The stable offset relative to GPSPPS is separate from that error and does not by itself imply a frequency error.
 
 The 1.2 µs value is a board-specific observation, not an absolute UTC measurement or a universal compensation constant. Absolute timing at the BNC additionally depends on the receiver's timing accuracy and signal-path delays. Manual compensation is available through `PPT`; automatic board-specific compensation is not yet implemented. Absolute UTC alignment still requires verification against an independent timing reference.
 
-**Receiver PPS timing adjustment (`PPT`).** With `GPSDO_UBX_CONFIG` enabled, startup probes whether the receiver accepts and reports changes to TIMEPULSE 0 via `UBX-CFG-TP5`, then restores the original configuration. `PPT` reads the current signed `userConfigDelay` and startup baseline. `PPT [ns]` sets `userConfigDelay = startup baseline + ns`, with a signed adjustment in the range -5000 to +5000 ns; `PPT 0` restores the baseline. The GPS task preserves the other TP5 fields, verifies the change by readback and attempts rollback on failure. If rollback cannot be verified, further adjustments are disabled and an error is logged. Changes are runtime-only; no receiver configuration save is issued.
+**GPSPPS timing adjustment (`PPT`).** With `GPSDO_UBX_CONFIG` enabled, startup probes whether the receiver accepts and reports changes to TIMEPULSE 0 via `UBX-CFG-TP5`, then restores the original configuration. `PPT` reads the current signed `userConfigDelay` and startup baseline. `PPT [ns]` sets `userConfigDelay = startup baseline + ns`, with a signed adjustment in the range -5000 to +5000 ns; `PPT 0` restores the baseline. The GPS task preserves the other TP5 fields, verifies the change by readback and attempts rollback on failure. If rollback cannot be verified, further adjustments are disabled and an error is logged. Changes are runtime-only; no receiver configuration save is issued.
 
-Changing the receiver PPS shifts the reference, not the LTIC anchor. Manual holdover is not required, but a change can disturb phase lock and require reacquisition. Adjustments are blocked during warmup, calibration and divider arming. See [Useful commands](MANUAL.md#15-useful-commands).
+Changing GPSPPS shifts the reference, not the LTIC anchor. Manual holdover is not required, but a change can disturb phase lock and require reacquisition. Adjustments are blocked during warmup, calibration and divider arming. See [Useful commands](MANUAL.md#15-useful-commands).
 
 #### Digital PPS delay measurement (`PPD`)
 
-With `GPSDO_PPS_CAPTURE` enabled, TIM3 captures rising edges on PA6 (receiver PPS, CH1), PA7 (external PPSUTC, CH2) and PB0 (internal PPS, CH3) against one free-running counter. The clock frequency is derived from the APB1 clock and timer multiplier, with no counter prescaler, input prescaler or digital filter. At 96 MHz one tick is approximately 10.42 ns. Each output is paired independently with GPS PPS using signed differences of hardware capture timestamps, not interrupt arrival times. Positive delay means the output edge is later. A missing external edge does not prevent internal measurements. No change is made to TIM2 or the existing PPS capture on PB10.
+With `GPSDO_PPS_CAPTURE` enabled, TIM3 captures rising edges on PA6 (GPSPPS, CH1), PA7 (UTCPPS, CH2) and PB0 (PICPPS, CH3) against one free-running counter. The clock frequency is derived from the APB1 clock and timer multiplier, with no counter prescaler, input prescaler or digital filter. At 96 MHz one tick is approximately 10.42 ns. Each output is paired independently with GPSPPS using signed differences of hardware capture timestamps, not interrupt arrival times. Positive delay means the output edge is later. A missing UTCPPS edge does not prevent PICPPS measurements. No change is made to TIM2 or the existing GPSPPS capture on PB10.
 
-The 16-bit TIM3 counter wraps every 682.67 µs at 96 MHz (10.42 ns/tick). No rollover interrupts are used; only the three rising-edge captures generate callbacks. The CPU cycle counter checks the capture epoch, while a short millisecond timeout prevents reuse of stale edges. Only pairs within ±100 µs are accepted. Overcaptures and excessive apparent service latency are rejected. The epoch check assumes the capture is serviced within one timer period; a longer interrupt blockage can alias a capture by whole wraps. Each result becomes stale after 1.5 s without a valid pair. `PPD` reports the two raw delays, their separate ages and pairing counters, and shared overcapture and timing-fault counters. The difference between the two displayed delays is not a calibrated gate propagation-delay measurement. Capture servicing and interaction with LTIC sampling must be validated on hardware. Digital PPS measurement uses TIM3 exclusively and cannot coexist with the PB5 test signal generator.
+The 16-bit TIM3 counter wraps every 682.67 µs at 96 MHz (10.42 ns/tick). No rollover interrupts are used; only the three rising-edge captures generate callbacks. The CPU cycle counter checks the capture epoch, while a short millisecond timeout prevents reuse of stale edges. Only pairs within ±100 µs are accepted. Overcaptures and excessive apparent service latency are rejected. The epoch check assumes the capture is serviced within one timer period; a longer interrupt blockage can alias a capture by whole wraps. Each result becomes stale after 1.5 s without a valid pair. `PPD` reports PICPPS minus GPSPPS and UTCPPS minus GPSPPS (currently labelled `Internal PPS - GPS PPS` and `External PPSUTC - GPS PPS`), their separate ages and pairing counters, and shared overcapture and timing-fault counters. The difference between the two displayed delays is not a calibrated gate propagation-delay measurement. Capture servicing and interaction with LTIC sampling must be validated on hardware. Digital PPS measurement uses TIM3 exclusively and cannot coexist with the PB5 test signal generator.
 
 PC13 (`PPSUTC_EN`) is initialized high as a push-pull output at setup entry, independent of capture enable. The active-low onboard blue LED now indicates gate inhibition (on = disabled). The previous LED heartbeat and fault blink writes are removed; the 2 Hz uptime interrupt and alarm LED remain. No automatic gate control is introduced. The digital TIC runs continuously, independently of LTIC. It provides read-only measurements in this implementation: no qErr correction is applied to the digital delay, and no flash storage or automatic receiver timing adjustment is introduced. Input thresholds and wiring contribute measurement uncertainty. The board delay does not independently establish absolute UTC alignment.
 
@@ -792,11 +883,107 @@ PC13 (`PPSUTC_EN`) is initialized high as a push-pull output at setup entry, ind
 
 Each valid TIM3 output pair retains its GPS edge timestamp. After the existing LTIC acceptance and qErr latch, the full-width TIM2 capture associated with that voltage is checked against the TIM3 GPS epoch. TIM2's live counter and the DWT cycle counter estimate the edge epoch using the nominal 10 MHz reference; the TIM2 capture register is not read again and its interrupt flags are untouched. Matching requires a TIM2 capture no older than 10 ms, a coarse epoch agreement within 10 µs and a millisecond timestamp within 12 ms. These are rejection guards, not the measurement resolution. The signed digital delays still come only from the TIM3 capture registers. A stale, missing or mismatched output pair is unavailable independently for each path. The existing TIM3 interrupt-latency limitation still applies; a stopped or discontinuous DWT clock can also cause a match to be rejected.
 
-The synchronized snapshot uses the existing LC voltage acceptance criteria, rejects held and railed samples, and includes the already-latched qErr only when the LC frame-freshness check passes and the frame is at most 1.5 s old. This preserves existing receiver correction semantics; it does not independently validate which physical pulse the receiver's TIM-TP frame describes. No qErr is applied to the digital delay. When both features are compiled in, synchronization runs for each accepted LTIC acquisition, regardless of report settings. The record expires after 1.5 s. `TLM` lists optional telemetry sections and their status. `TLM PPD [0|1]` queries or changes a volatile reporting flag, initially off on every boot. With reporting enabled, the human-readable report includes a self-contained `PPSsync` line (sequence, voltage, latched qErr, internal and external delays); a sequence may appear more than once because the report cadence is independent of PPS. Normal and tab-delimited reporting are unchanged when the diagnostic is off; tab-delimited reporting never includes the line. `PPD` remains independent of this option. LC and the control algorithms do not consume the synchronized snapshot yet.
+The synchronized snapshot uses the existing LC voltage acceptance criteria, rejects held and railed samples, and includes the already-latched qErr only when the LC frame-freshness check passes and the frame is at most 1.5 s old. This preserves existing receiver correction semantics; it does not independently validate which physical pulse the receiver's TIM-TP frame describes. No qErr is applied to the digital delay. When both features are compiled in, synchronization runs for each accepted LTIC acquisition, regardless of report settings. The record expires after 1.5 s. `TLM` lists optional telemetry sections and their status. `TLM PPD [0|1]` queries or changes a volatile reporting flag, initially off on every boot. With reporting enabled, the human-readable report includes a self-contained `PPSsync` line (sequence, voltage, latched qErr, PICPPS and UTCPPS delays, labelled `in` and `out`); a sequence may appear more than once because the report cadence is independent of PPS. Normal and tab-delimited reporting are unchanged when the diagnostic is off; tab-delimited reporting never includes the line. `PPD` remains independent of this option. LC reads the synchronized snapshot during its existing transit (see the digital timing fit below). The discipline algorithms do not consume it.
+
+#### LTIC versus digital TIC: measurement reference and qErr
+
+GPSPPS is generated by the GNSS receiver. After initial synchronization to
+GPSPPS, picDIV generates PICPPS from the OCXO without following each GPSPPS edge.
+Neither PICPPS nor UTCPPS follows instantaneous GPS sawtooth fluctuations.
+
+LTIC measures the time difference between GPSPPS and PICPPS. Digital TIC
+measures PICPPS and UTCPPS delays relative to GPSPPS.
+GPS sawtooth error consequently affects both measurement methods, even when
+the timing of PICPPS and UTCPPS remains unchanged relative to ideal UTC.
+
+| Property | LTIC (analog TIC) | Digital TIC (TIM3) |
+|---|---|---|
+| Measurement principle | RC charging interval converted to ADC voltage | Difference of rising-edge hardware capture timestamps |
+| Native measurement | Accepted `Vphase` in V | Signed delay in timer ticks, converted to ns |
+| Reference | Calibrated LRV for phase deviations | GPSPPS edge for each output delay |
+| Nominal single-count resolution near LRV | `LNV * 3.3 / 4096` ns/ADC count (about 0.85 ns at 1060 ns/V) | 10.42 ns/tick at 96 MHz |
+| Measurement limitations | ADC and analog noise, RC nonlinearity, saturation and usable detector range | Timer quantization, input-channel skew and capture-epoch validity |
+| Usable measurement range | Board-specific calibrated LRN (about 1.8 µs on the tested board) | Signed pair window of ±100 µs |
+| Signals measured | GPSPPS and PICPPS | PICPPS and UTCPPS independently against GPSPPS |
+| Current use | High-resolution phase measurement and fine OCXO discipline | Independent PICPPS/UTCPPS delay diagnostics, LC timing fit and cross-check of LTIC calibration; no feedback |
+| Intended future use | Fine tracking in a possible hybrid detector | UTCPPS alignment calibration, coarse acquisition and possible fallback or hybrid phase detection; not yet implemented as a feedback path |
+| Receiver sawtooth correction | Raw voltage is unchanged; phase conversion and LC sweep fit can use valid qErr | `PPD` and `PPSsync` delays remain raw; LC uses raw voltage and raw delay |
+
+**Resolution is not accuracy.** The 12-bit ADC uses a nominal 3.3 V scale,
+so one ADC count represents about 0.806 mV. With an illustrative calibrated
+LNV of 1060 ns/V, this corresponds to approximately 0.85 ns/count near LRV,
+about twelve times finer than one TIM3 tick. This is a nominal local conversion
+step, not a measured noise floor or a guarantee of sub-nanosecond accuracy.
+Actual LTIC precision depends on the analog circuit, ADC noise and sample
+processing.
+Averaging or regression of multiple digital measurements can provide a delay estimate with finer resolution than a single timer tick, provided the signal edges occur at varying positions relative to the timer clock. Fixed delays in the measurement channels and signal paths still affect the absolute accuracy.
+
+The two methods are complementary: LTIC is the fine phase detector, while
+the digital TIC directly measures physical edge separation over a wider
+window and observes both output paths. Digital capture does not replace
+the LTIC discipline in the current implementation.
+
+**Compare like with like.** On the tested board, Vphase increases when
+PICPPS arrives later relative to GPSPPS. Let `V` be the accepted voltage,
+`S` the positive LNV sensitivity in ns/V, `D` the raw TIM3 delay of PICPPS
+or UTCPPS relative to GPSPPS, and `Dref` the fitted delay of that same signal
+at LRV.
+Near LRV the two measurements can be expressed in the same units and relative
+to the same target:
+
+```text
+Analog raw phase deviation:   A = S * (V - LRV)
+Digital raw phase deviation:  B = D - Dref
+```
+
+Compare `A` with `B`, not with the absolute edge separation `D`. Both contain
+the same receiver sawtooth contribution. UTCPPS also includes the gate and
+signal-path delay; its own fitted Dref must be used. With a valid qErr associated with
+that GPSPPS pulse, the corresponding sawtooth-corrected comparison would be:
+
+```text
+Analog corrected deviation:   A_corrected = A - qErr
+Digital corrected deviation:  B_corrected = B - qErr
+```
+
+This uses the existing LTIC subtraction convention (`dph`); verify the
+physical sign and per-pulse association for the receiver before implementing
+UTC-referenced digital timing, and account for detector orientation if it
+differs from the tested board. The corrected digital deviation above is a
+comparison formula, not a value currently produced by `PPD` or `PPSsync`.
+Do not use a stale or unrelated qErr, or compare a corrected deviation with
+an uncorrected one. Subtracting the same qErr from both leaves their difference
+unchanged. Removing sawtooth does not remove the physical delay at LRV,
+receiver timing bias, or board signal-path delays.
+
+**Why the two LC sensitivity estimates use different fits.** Analog LC
+estimates the local sensitivity as the magnitude of the verified phase sweep
+rate divided by the fitted voltage rate (`abs(dPhase/dt) / abs(dV/dt)`). Its
+independent variable is the sweep time. When the existing qErr coverage and
+fit-quality guards pass, LC adjusts each sample's time coordinate by
+`qErr / signed_rate` (where `signed_rate` follows the observed voltage ramp),
+so GPSPPS edge jitter does not distort the inferred sweep slope. Raw voltage is
+not changed. The uncorrected analog fit remains the fallback.
+
+Digital LC instead uses a simultaneous voltage/edge-delay pair and fits
+`D = Dref + b * (V - LRV)` directly. Here GPSPPS edge jitter moves both observations
+along the same physical detector characteristic; no ideal sweep time is
+needed. Correcting only one of these two raw observations would distort that
+relationship. The digital slope `b` and analog LNV estimate the same local
+physical sensitivity in magnitude, using different sample populations and
+voltage windows (±0.10 V digital versus ±0.20 V analog). Their comparison is
+therefore a consistency guard, not a comparison of raw versus corrected phase
+samples. Neither fit is numerically forced to match the other: LNV and the
+measured polarity only constrain acceptance of the digital result (see
+[LC calibration](#102-lc--ltic-detector-calibration)).
+
+The UTCPPS-minus-PICPPS delay from the same GPSPPS epoch also cancels the
+common GPSPPS edge and its qErr, but still includes channel and signal-path skew.
+The fitted physical delay at LRV is not an absolute UTC offset measurement.
 
 ### 8.3 GPS reference loss and re-synchronization
 
-Once synchronized, picDIV continues generating `PPSUTC` from the local OCXO even if the GPS fix or physical GPS PPS reference is later lost.
+Once synchronized, picDIV continues generating `PICPPS` from the OCXO even if the GPS fix or GPSPPS reference is later lost.
 
 During automatic holdover:
 
@@ -807,14 +994,14 @@ OCXO 10 MHz
   picDIV
     |
     v
- PPSUTC continues
+ PICPPS continues
 ```
 
-The output therefore does **not** stop when the GPS reference disappears. Its timing then follows the free-running OCXO from the last established synchronization point rather than being actively corrected against GPS.
+PICPPS continues when the GPS reference disappears; UTCPPS also continues while the output gate is enabled. Their timing then follows the free-running OCXO from the last established synchronization point rather than being actively corrected against GPS.
 
-When the physical GPS PPS returns, the firmware first applies the normal PPS recovery qualification and requires a fresh 100-second frequency average before returning to `DISCIPLINE`.
+When GPSPPS returns, the firmware first applies the normal PPS recovery qualification and requires a fresh 100-second frequency average before returning to `DISCIPLINE`.
 
-Algorithms 11-13 preserve the running `PPSUTC` instead of re-arming picDIV simply because GPS has returned. Their phase loops resume from the preserved phase relationship and steer it toward the restored reference. Algorithm 0 has no phase loop, so it requests one delayed re-arm after a valid fresh 100-second average remains within **0.02 Hz of nominal for 30 continuous seconds**.
+Algorithms 11-13 preserve the running `PICPPS` instead of re-arming picDIV simply because GPS has returned. Their phase loops resume from the preserved phase relationship and steer it toward the restored reference. Algorithm 0 has no phase loop, so it requests one delayed re-arm after a valid fresh 100-second average remains within **0.02 Hz of nominal for 30 continuous seconds**.
 
 ```text
 GPS/PPS available
@@ -822,49 +1009,49 @@ GPS/PPS available
     v
 firmware arms picDIV for 1001 ms
     |
-    | GPS PPS edge arrives while armed
+    | ARM released; next GPSPPS edge arrives
     v
-PPSUTC synchronized to UTC
+PICPPS synchronized to GPSPPS
     |
     | GPS/PPS lost
     v
-PPSUTC continues from local OCXO
+PICPPS continues from OCXO
     |
     | GPS/PPS recovery qualified
     | fresh 100-second frequency average complete
     v
 DISCIPLINE
     |
-    +-- Algorithms 11-13: preserve PPSUTC; resume phase control
+    +-- Algorithms 11-13: preserve PICPPS; resume phase control
     |
     +-- Algorithm 0: qualify frequency; request one delayed re-arm
 ```
 
-Preserving the running PPS avoids an unnecessary discontinuity at reference recovery. It does not imply that `PPSUTC` remains precisely aligned to UTC during holdover. Normal startup arming and algorithm-specific re-arming for genuine phase-detector recovery remain unchanged.
+Preserving the running PICPPS avoids an unnecessary discontinuity at reference recovery. It does not imply that `UTCPPS` remains precisely aligned to UTC during holdover. Normal startup arming and algorithm-specific re-arming for genuine phase-detector recovery remain unchanged.
 
-See [PPSUTC handling after recovery](#54-ppsutc-handling-after-recovery).
+See [PICPPS handling after recovery](#54-picpps-handling-after-recovery).
 
 
-### 8.4 Calibration effect on `PPSUTC`
+### 8.4 Calibration effect on PICPPS and UTCPPS
 
-`PPSUTC` is derived directly from the OCXO 10 MHz, so anything that deliberately moves the OCXO frequency also moves the PPS timing.
+`PICPPS` is derived directly from the OCXO 10 MHz, so anything that deliberately moves the OCXO frequency also changes PICPPS and UTCPPS timing.
 
 This matters during both hardware calibration procedures:
 
 - **CT** deliberately applies several different PWM values to measure the OCXO tuning gain. The OCXO is therefore intentionally moved away from its normal 10 MHz operating point during parts of the procedure.
-- **LC** deliberately applies a small frequency offset so that the picDIV-derived PPS phase walks through the LTIC detector range. That controlled phase sweep is part of the measurement.
+- **LC** deliberately applies a small frequency offset so that PICPPS phase walks through the LTIC detector range. That controlled phase sweep is part of the measurement.
 
-As a result, the internal `PPSUTC` signal continues to exist during calibration, but its period and/or phase relative to UTC are deliberately being disturbed by the calibration procedure.
+As a result, `PICPPS` continues to exist during calibration, but its period and/or phase relative to UTC are deliberately being disturbed by the calibration procedure.
 
-The current hardware also sends that same signal through the output buffer to the front-panel BNC. Therefore the **front-panel `PPSUTC` output must not be treated as a valid UTC timing output while CT or LC is running**.
+The current hardware passes PICPPS through the output gate as UTCPPS. Therefore the **front-panel `UTCPPS` output must not be treated as a valid UTC timing output while CT or LC is running**.
 
-The internal picDIV-to-LTIC path must remain active, especially during LC, because the calibration itself depends on that PPS relationship.
+The PICPPS path from picDIV to LTIC must remain active, especially during LC, because the calibration itself depends on that PPS relationship.
 
 ## 9. UBX-TIM-TP sawtooth correction
 
-A u-blox timing receiver calculates when the ideal PPS rising edge should occur from its satellite timing solution. The physical PPS output, however, is generated by digital hardware driven by an internal clock, so the emitted edge must land on one of the available internal clock steps rather than at an arbitrary instant.
+A u-blox timing receiver calculates when the ideal PPS rising edge should occur from its satellite timing solution. GPSPPS, however, is generated by digital hardware driven by an internal clock, so the emitted edge must land on one of the available internal clock steps rather than at an arbitrary instant.
 
-The emitted PPS therefore lands slightly early or late relative to the internally calculated ideal epoch. The receiver reports this per-pulse quantization error in the UBX-TIM-TP message as `qErr`.
+GPSPPS therefore lands slightly early or late relative to the internally calculated ideal epoch. The receiver reports this per-pulse quantization error in the UBX-TIM-TP message as `qErr`.
 
 ```text
             +-- calculated ideal PPS
@@ -874,7 +1061,7 @@ The emitted PPS therefore lands slightly early or late relative to the internall
  |       |  |    |       |       |
  +       +-------+       +-------+
             |    ^
-            |    +-- emitted PPS
+            |    +-- GPSPPS
             |    |
             |qErr|
 ```
@@ -885,13 +1072,13 @@ A value such as:
 qErr:-7.0ns
 ```
 
-means the receiver is reporting the offset of the physical PPS rising edge relative to its calculated ideal PPS rising edge.
+means the receiver is reporting the offset of the GPSPPS rising edge relative to its calculated ideal PPS rising edge.
 
 The receiver supplies qErr in picoseconds. The firmware converts it to nanoseconds and associates it with the matching PPS/LTIC sample.
 
 ### 9.1 Sawtooth correction
 
-The raw LTIC phase is measured relative to the receiver's **physical PPS rising edge**. With sawtooth correction enabled, the firmware corrects that measurement using qErr:
+The raw LTIC phase is measured relative to the **GPSPPS rising edge**. With sawtooth correction enabled, the firmware corrects that measurement using qErr:
 
 ```text
 raw LTIC phase = LC_convert(Vphase)
@@ -906,7 +1093,7 @@ The result, `dph`, is the corrected instantaneous phase measurement for that sec
 
 Pairing matters.
 
-The current fork latches the qErr that belongs to the same PPS pulse as the LTIC Vphase measurement. Display and control consumers use that latched value rather than asking for whichever TIM-TP value happens to be newest when they later run.
+The current fork latches the qErr that belongs to the same GPSPPS pulse as the LTIC Vphase measurement. Display and control consumers use that latched value rather than asking for whichever TIM-TP value happens to be newest when they later run.
 
 This prevents phase(N) from being corrected with qErr(N+1), which can make the correction worse rather than better when successive qErr values are not strongly correlated.
 
@@ -914,9 +1101,9 @@ This prevents phase(N) from being corrected with qErr(N+1), which can make the c
 
 The GPSDO does not require qErr in order to operate.
 
-If `SAW=1` but no correctly paired valid qErr is available for a particular PPS pulse, the firmware uses the uncorrected LTIC phase for that sample. A stale qErr is not applied indefinitely.
+If `SAW=1` but no correctly paired valid qErr is available for a particular GPSPPS pulse, the firmware uses the uncorrected LTIC phase for that sample. A stale qErr is not applied indefinitely.
 
-Without qErr correction, frequency discipline and LTIC phase measurement still work, but the receiver's physical-PPS quantization error remains in the short-term phase measurement.
+Without qErr correction, frequency discipline and LTIC phase measurement still work, but GPSPPS quantization error remains in the short-term phase measurement.
 
 ### 9.4 `dph` versus `phase`
 
@@ -1033,7 +1220,7 @@ For example, with `1000 ns/V`, a 1 mV change near the operating point represents
 
 #### 10.2.2 `reference_voltage_v`
 
-`reference_voltage_v` (CLI: `LRV`, LTIC Reference Voltage) is the calibrated detector voltage relative to which raw phase deviations are measured before qErr correction. It is not zero volts, necessarily mid-ADC, or a voltage at which the two PPS edges coincide. The detector measures on either side of this reference. The former `LZO` command remains a compatibility alias; `LL` reports `LRV`. The flash record layout and version are unchanged.
+`reference_voltage_v` (CLI: `LRV`, LTIC Reference Voltage) is the calibrated detector voltage relative to which raw phase deviations are measured before qErr correction. It is not zero volts, necessarily mid-ADC, or a voltage at which GPSPPS and PICPPS edges coincide. The detector measures on either side of this reference. The former `LZO` command remains a compatibility alias; `LL` reports `LRV`. The flash record layout and version are unchanged.
 
 LC fits the exponential charging response `V = Vsat * (1 - exp(-t/tau))`, where `t` is the detector charging interval and `tau` its time constant. The preferred anchor is the voltage at `t = tau`:
 
@@ -1043,7 +1230,13 @@ anchor = Vsat * (1 - 1/e) = 0.63212 * Vsat
 
 This model-derived anchor is used for the first calibration and when `LC R` explicitly requests a new anchor. Ordinary `LC` instead retains the previously valid `reference_voltage_v` and fits the local sensitivity at that same voltage. Both the accepted-only and expanded fits must use the retained voltage when recalibrating. If the selected operating point or local slope cannot be validated, LC fails without overwriting the previous valid calibration. No midpoint fallback is saved.
 
-The anchor is persisted in the shared hardware-calibration record. The retained anchor avoids moving the phase-control target between calibrations. Its corresponding detector charging interval is not zero, and it does not independently establish absolute PPS edge coincidence. On the tested hardware, a phase-locked output offset of approximately 1.2 µs relative to physical GPS PPS was observed. This is a board-specific observation, not an absolute UTC timing specification. Manual receiver PPS adjustment is available via `PPT`; automatic compensation remains separate future work.
+The anchor is persisted in the shared hardware-calibration record. The retained anchor avoids moving the phase-control target between calibrations. Its corresponding detector charging interval is not zero, and it does not independently establish absolute PPS edge coincidence. On the tested hardware, a phase-locked UTCPPS offset of approximately 1.2 µs relative to GPSPPS was observed. This is a board-specific observation, not an absolute UTC timing specification. Manual GPSPPS adjustment is available via `PPT`; automatic compensation remains separate future work.
+
+**Digital PPS timing fit during LC.** When both `GPSDO_LTIC` and `GPSDO_PPS_CAPTURE` are compiled in, the existing sweep collects the accepted raw voltage and matching raw TIM3 delays, independent of telemetry settings and qErr availability. The acquisition sequence and voltage must match the analog LC sample; snapshots older than 1.5 s, repeats, held or railed readings, and unavailable output pairs are excluded. The digital trace is separate from the analog fit and is collected before the 2 mV voltage deduplication, without admitting the analog expanded fit's bend-rejected samples. Storage is bounded to one compact sample per sweep iteration.
+
+After analog LC passes its existing guards, PICPPS and UTCPPS are fitted independently by local least squares in the ±0.10 V window around the final LRV. The fit requires at least 12 samples, at least four on each side and a bracket reaching at least 0.05 V on each side; no extrapolation is accepted. The fitted slope must have the sign implied by the measured sweep polarity (increasing OCXO frequency advances PICPPS and UTCPPS) and agree in magnitude with LC sensitivity within 20%. RMS and peak residual limits are two and four timer ticks respectively. A changed timer clock or a failed guard makes that fit unavailable; these are initial diagnostic quality criteria, not board-specific delay constants. The fit intercept at LRV is the measured delay of PICPPS or UTCPPS relative to GPSPPS. qErr is not subtracted: the raw voltage and raw PICPPS delay share the same GPSPPS reference. The raw UTCPPS delay shares that reference too, but additionally includes gate and signal-path delay. The output delay is not an independent UTC calibration.
+
+The calibration log reports the PICPPS and UTCPPS intercepts (currently labelled internal and external), fitted sensitivity, residual RMS and local sample count (or a reason for rejection). The existing analog result and RC timing model are still calculated and stored exactly as before. Digital results are report-only; no flash record change, compensation, output gate change or control-loop feedback is introduced. The timer epoch/interrupt-latency limitations described in the digital capture section still apply.
 
 #### 10.2.3 `range_ns`
 
@@ -1066,7 +1259,7 @@ timing_offset_ns = -tau_ns * ln(1 - reference_voltage_v / vsat)
 
 This uses the actual retained anchor, not an assumed 63.212% of the current fitted saturation voltage. The timing model must be finite, physically valid and agree with the measured local sensitivity within the existing 15% consistency threshold. If it does not, the normal LC result may still be valid, but the timing model is unavailable. Failed LC attempts preserve the previous calibration and its timing model. Changing `LNV`, `LRV`, `LRN` or `LPOL` manually invalidates the timing model until another successful LC supplies consistent timing data.
 
-`LL` and the startup configuration log show the timing data when available. The calculated interval is not a measurement of every hardware propagation delay and is not an absolute UTC timing correction. LC does not automatically adjust the GPS receiver or `PPSUTC`. The timing model is not a measured board delay and should not be used as a verified `PPT` correction without further measurement.
+`LL` and the startup configuration log show the timing data when available. The calculated interval is not a measurement of every hardware propagation delay and is not an absolute UTC timing correction. LC does not automatically adjust GPSPPS or compensate UTCPPS timing. The timing model is not a measured board delay and should not be used as a verified `PPT` correction without further measurement.
 
 #### 10.2.5 LC execution model
 
@@ -1160,7 +1353,7 @@ Short display label: `WGPS`
 
 ### 11.3 `WAIT_PPS`
 
-The GPS receiver has a usable fix, but the unit has not yet accepted a recent physical PPS edge as usable.
+The GPS receiver has a usable fix, but the unit has not yet accepted a recent GPSPPS edge as usable.
 
 Typical causes are:
 
@@ -1267,7 +1460,7 @@ WAIT_FREQ
 DISCIPLINE
 ```
 
-The control-state flow is the same for all supported algorithms. The handling of `PPSUTC` differs: Algorithms 11-13 preserve it on reference recovery, while Algorithm 0 qualifies frequency before one delayed re-arm. See [PPSUTC handling after recovery](#54-ppsutc-handling-after-recovery).
+The control-state flow is the same for all supported algorithms. The handling of `PICPPS` differs: Algorithms 11-13 preserve it on reference recovery, while Algorithm 0 qualifies frequency before one delayed re-arm. See [PICPPS handling after recovery](#54-picpps-handling-after-recovery).
 
 If the reference disappears before the unit has ever reached `DISCIPLINE`, the unit remains in or returns to the appropriate startup waiting state rather than entering automatic holdover.
 
@@ -1293,7 +1486,7 @@ If another prerequisite is no longer satisfied when manual holdover is released,
 
 ## 13. Lock states
 
-The lock state qualifies measured frequency and, for phase algorithms, phase relative to the calibrated LTIC target while the unit is in `DISCIPLINE`. It does not independently qualify absolute PPSUTC alignment. The classifier is evaluated once per display-task cycle independently of serial reporting or OLED output, using the existing reported LTIC phase measurement. Both outputs consume the same lock state.
+The lock state qualifies measured frequency and, for phase algorithms, phase relative to the calibrated LTIC target while the unit is in `DISCIPLINE`. It does not independently qualify absolute UTCPPS alignment. The classifier is evaluated once per display-task cycle independently of serial reporting or OLED output, using the existing reported LTIC phase measurement. Both outputs consume the same lock state.
 
 Lock state is evaluated and reported only while the control state is `DISCIPLINE`. The three lock-state names and their short display labels are:
 
@@ -1366,7 +1559,7 @@ It uses the GPS-referenced frequency averages and deliberately ignores LTIC phas
 
 The controller runs slowly and conservatively. It looks first for a usable long average and applies progressively smaller PWM steps as the measured frequency approaches nominal. Coarser corrections are made from the shorter average; once the oscillator is already close, the longer average is used to make very small steps or to leave the PWM unchanged.
 
-picDIV arming provides the initial `PPSUTC` alignment to GPS PPS even in Algorithm 0. Because the algorithm has no phase input, it cannot actively correct subsequent phase drift. A unit can therefore be frequency-accurate under Algorithm 0 while having a substantial phase offset. Its unit-wide lock state is consequently capped at `FLCK`; it never reports `PLCK`.
+picDIV arming provides the initial `PICPPS` alignment to GPSPPS even in Algorithm 0. Because the algorithm has no phase input, it cannot actively correct subsequent phase drift. A unit can therefore be frequency-accurate under Algorithm 0 while having a substantial phase offset. Its unit-wide lock state is consequently capped at `FLCK`; it never reports `PLCK`.
 
 Its role in this fork is deliberately conservative:
 
@@ -1392,7 +1585,7 @@ The `+` and `-` signs describe the direction of the PWM correction, not the sign
 
 Algorithm 11 is the default discipline algorithm in this fork.
 
-It is based on the continuous proportional-integral control loop originally written by Lars Walenius. In normal operation it combines two useful views of the oscillator: frequency tells the controller whether the OCXO is fundamentally running fast or slow, while LTIC phase tells it how the local PPS is positioned relative to GPS.
+It is based on the continuous proportional-integral control loop originally written by Lars Walenius. In normal operation it combines two useful views of the oscillator: frequency tells the controller whether the OCXO is fundamentally running fast or slow, while LTIC phase tells it how PICPPS is positioned relative to GPSPPS.
 
 During acquisition, frequency information can lead the control action while the phase relationship is not yet trustworthy. Once the LTIC detector is usable, Algorithm 11 moves into its phase-control path and uses a filtered phase estimate rather than reacting directly to every raw sample. This keeps short-term detector noise from becoming unnecessary PWM movement.
 
@@ -1407,7 +1600,7 @@ Algorithm 11 has its own **algorithm internal state** progression. These states 
 | `ACQ` | The phase relationship is not yet usable for normal phase control, or the algorithm is still acquiring it. |
 | `PLL` | LTIC phase is usable and the continuous PI loop is actively converging, but Algorithm 11's own internal lock criterion has not yet been satisfied. |
 | `LOCK` | Algorithm 11's own internal lock criterion has been satisfied. |
-| `ARM` | Transient state while picDIV is re-armed to re-reference `PPSUTC` after frequency has already become close enough. |
+| `ARM` | Transient state while picDIV is re-armed to re-reference `PICPPS` after frequency has already become close enough. |
 
 A missing or unset LTIC polarity is treated as acquisition rather than as a separate state; the operator log explains the missing prerequisite.
 
@@ -1955,11 +2148,11 @@ Ph:---ns  WGPS
 
 `Ph` is the **signed stable phase estimate** displayed for the operator. It is intentionally different from the instantaneous LTIC phase sample `dph`, which can move noticeably from one one-second measurement to the next because it contains detector and GPS timing noise.
 
-The sign describes the timing offset of the local `PPSUTC` edge relative to the calibrated phase target:
+The sign describes the timing offset of the `PICPPS` edge relative to the calibrated phase target:
 
-- positive `Ph` — local `PPSUTC` is later than the target;
-- negative `Ph` — local `PPSUTC` is earlier than the target;
-- zero — the local PPS is aligned with the calibrated phase target.
+- positive `Ph` — `PICPPS` is later than the target;
+- negative `Ph` — `PICPPS` is earlier than the target;
+- zero — PICPPS is aligned with the calibrated phase target.
 
 A negative phase value by itself does not mean that the OCXO is slow, and a positive value does not mean that it is fast. Frequency error is indicated by how phase changes over time, not by the sign of one stable phase offset.
 
@@ -2099,7 +2292,7 @@ If valid NMEA is found, the receiver is already considered present. The firmware
 For normal GPSDO discipline, the practical minimum is:
 
 - usable NMEA data for GPS fix/time information;
-- a physical 1 PPS output connected to the GPSDO.
+- a physical 1 PPS output (GPSPPS) connected to the GPSDO.
 
 A receiver that provides NMEA but no physical PPS can still supply position and time information, but the unit cannot qualify the timing reference and will remain waiting for PPS.
 
@@ -2110,7 +2303,7 @@ The firmware uses the best features a receiver provides and falls back when they
 | Receiver data / capability | What the firmware uses it for | What is lost if it is unavailable |
 |---|---|---|
 | **NMEA fix, time and status data** | Receiver detection, GPS fix state, UTC date/time, position, satellite count and HDOP. GGA + RMC provide the main fields the firmware needs. | Without usable NMEA data the normal GPS status cannot be established and the unit remains waiting for a usable GPS reference. |
-| **Physical 1 PPS output** | Frequency measurement, picDIV synchronization, LTIC phase measurement and the GPS timing reference used for discipline. | The receiver may still report NMEA position/time, but the GPSDO cannot enter normal disciplined operation and remains in `WAIT_PPS`. |
+| **Physical 1 PPS output (GPSPPS)** | Frequency measurement, picDIV synchronization, LTIC phase measurement and the GPS timing reference used for discipline. | The receiver may still report NMEA position/time, but the GPSDO cannot enter normal disciplined operation and remains in `WAIT_PPS`. |
 | **UBX-MON-VER identity data** | Reports receiver model, firmware/hardware version, protocol information and advertised GNSS capabilities. | Only detailed identification/diagnostics are lost. Discipline does not depend on MON-VER. |
 | **UBX configuration support** | Lets the firmware reduce unnecessary NMEA traffic, request stationary operation and make other receiver-side setup changes. | Rejected configuration is non-fatal. The receiver keeps its own/default settings and the GPSDO continues using the data and PPS it provides. |
 | **Survey-in / fixed-position timing support** (`TIM-SVIN` or `NAV-SVIN` plus the receiver's timing-mode support) | Allows a timing receiver to determine a fixed antenna position and then operate in fixed-position timing mode. | The receiver remains in normal navigation mode instead of fixed-position timing mode. GPSDO discipline can still work from its PPS, but the timing-specific fixed-position optimization is unavailable. |
