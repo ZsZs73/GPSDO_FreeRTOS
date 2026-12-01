@@ -118,13 +118,13 @@ def theme_colours(widget):
 # verb with no argument to READ (it prints the value), or with an argument to
 # WRITE. The GUI uses exactly the same grammar so the two never drift apart.
 #
-# LTIC calibration:        LNV/LZO/LRN <value>, LPOL -1|0|1
+# LTIC calibration:        LNV/LRV/LRN <value>, LPOL -1|0|1
 # ------------------------------------------------------------------------------
 
 # LTIC calibration verbs and their sensible ranges (lo, hi, decimals)
 LTIC_CAL = {
     "LNV": ("ns_per_volt (ns/V)", 0.0, 1e6, 3),
-    "LZO": ("zero_offset (V)", 0.0, 3.3, 4),
+    "LRV": ("Reference voltage (V)", 0.0, 3.3, 4),
     "LRN": ("range_ns (ns)", 0.0, 1e9, 2),
 }
 
@@ -764,9 +764,9 @@ class TelemetryParser:
         """
         cal = {}
         for key, val in re.findall(
-                r"\b(LNV|LZO|LRN|LPOL)\s*=\s*([-+]?\d+(?:\.\d+)?)",
+                r"\b(LNV|LRV|LZO|LRN|LPOL)\s*=\s*([-+]?\d+(?:\.\d+)?)",
                 text, re.IGNORECASE):
-            cal[key.upper()] = float(val)
+            cal["LRV" if key.upper() == "LZO" else key.upper()] = float(val)
         return cal
 
 
@@ -1488,11 +1488,11 @@ class GpsdoTuner(QMainWindow):
             ("Calibration", [
                 ("CT",          "Calibrate OCXO control: measures shared plant gain K"),
                 ("",            "  and derives the control scaling used by the discipline loops"),
-                ("LC",          "LTIC self-calibrate: ns/V, zero offset, range"),
+                ("LC",          "LTIC self-calibrate: ns/V, reference voltage, range"),
                 ("LL",          "List all LTIC parameters and state"),
-                ("LNV / LZO / LRN", "Calibration: ns per volt, zero-offset V, range ns"),
+                ("LNV / LRV / LRN", "Calibration: ns per volt, reference V, range ns"),
                 ("LPOL [-1/0/1]", "PWM->phase polarity (0 = not set; run LC)"),
-                ("",            "  LNV/LZO directly change RAM only. LRN/LPOL"),
+                ("",            "  LNV/LRV directly change RAM only. LRN/LPOL"),
                 ("",            "  request a hardware-calibration save. Prefer LC."),
                 ("SAW 0|1",     "Sawtooth (qErr) correction on/off. With no argument"),
                 ("",            "  it also reports the receiver's own mode bit and how"),
@@ -1508,7 +1508,7 @@ class GpsdoTuner(QMainWindow):
                 ("LTC [s]",     "Loop time constant (1-600 s)"),
                 ("LFD [n]",     "Filter divisor — pre-filter constant = LTC / this"),
                 ("LTO [V]",     "Reserved stored offset, not used by the loop."),
-                ("",            "  The actual phase reference comes from LC/LZO."),
+                ("",            "  The actual phase reference comes from LC/LRV."),
                 ("LPL [ns]",    "Lock phase limit — the window width"),
                 ("LPF [n]",     "Lock factor: window must hold for LPF x LTC seconds"),
                 ("LTK [val]",   "Temperature coefficient feed-forward (0 = off)"),
@@ -1708,7 +1708,7 @@ class GpsdoTuner(QMainWindow):
 
         calnote = QLabel(
             "Prefer LC (manual command) for measured, saved calibration. "
-            "LNV and LZO edits change RAM directly; LRN and LPOL request "
+            "LNV and LRV edits change RAM directly; LRN and LPOL request "
             "a save of the shared hardware calibration record. "
             "There is no separate LTIC save command.")
         calnote.setWordWrap(True)
@@ -2206,7 +2206,7 @@ class GpsdoTuner(QMainWindow):
 
         # LL now reports shared calibration only. Consume the fields as they
         # arrive, without waiting for the removed algorithm-specific state= line.
-        if re.match(r"\s*(?:cal:\s*)?(?:LNV|LZO|LRN|LPOL)\s*=", line, re.IGNORECASE):
+        if re.match(r"\s*(?:cal:\s*)?(?:LNV|LRV|LZO|LRN|LPOL)\s*=", line, re.IGNORECASE):
             self._absorb_ll_block(line)
             return
         # Firmware version banner, e.g. "GPSDO v1.08zz compiled 2026-11-25
@@ -2326,8 +2326,8 @@ class GpsdoTuner(QMainWindow):
             self.pol_combo.setCurrentText(
                 {-1: "-1", 0: "0", 1: "+1"}.get(int(cal["LPOL"]), "0"))
         # Vphase band guides from the ramp geometry
-        if "LZO" in cal:
-            anchor = cal["LZO"]
+        if "LRV" in cal:
+            anchor = cal["LRV"]
             self.vph_anchor.setPos(anchor)
             vsat = anchor / 0.63212 if anchor > 0 else 0
             if vsat:

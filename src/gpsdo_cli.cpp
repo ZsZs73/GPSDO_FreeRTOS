@@ -351,7 +351,7 @@ static void print_help(void)
     cli_putln("  LL          List LTIC detector calibration");
     cli_putln("  LRM [0|1]   LTIC read: 1=edge fit (default), 0=15-sample median");
     cli_putln("  LRD [R]     LTIC bend diagnostics; R resets statistics");
-    cli_putln("  LNV/LZO/LRN LTIC cal: ns/V, zero-offset V, range ns");
+    cli_putln("  LNV/LRV/LRN LTIC cal: ns/V, reference V, range ns");
     cli_putln("  LPOL [-1/0/1] PWM->phase polarity (0=not set, loop holds)");
     cli_putln("  AP          Arm picDIV");
     cli_putln("  SAW 0|1       TIM-TP qErr correction off/on (1=default; auto-saved)");
@@ -461,7 +461,7 @@ static void print_help_tz(void)
  * counts are bucket indices, not fenceposts.
  *
  * Why they exist: two commands used to take ADC counts while everything else
- * on this detector spoke volts and nanoseconds, so LZO = 2.0809 V and
+ * on this detector spoke volts and nanoseconds, so the former LZO = 2.0809 V and
  * LTO = 2620 counts named the SAME physical point in two units — and did not
  * agree (2620 counts is 2.1104 V, 37 counts away, about 37 ns once the scale
  * was corrected). Nobody spots that by eye, which is the whole argument for
@@ -481,7 +481,7 @@ static uint16_t v_to_adc(double volts)
 /* Warn before an algorithm is handed the phase detector.
  *
  * Two different states, and only one of them used to be reported. LC writes
- * three numbers: ns_per_volt, zero_offset and range_ns. If ALL of them are
+ * three numbers: ns_per_volt, reference_voltage_v and range_ns. If ALL of them are
  * still at their build defaults, LC has never run on this board — and the
  * likeliest reason is not that the owner forgot, but that there is no detector
  * to calibrate. That is exactly the case Dave hit: a counter-only board built
@@ -852,7 +852,7 @@ static void dispatch(char *line)
     }
 
 #ifdef GPSDO_LTIC
-    /* ---- LC: LTIC self-calibration (ns_per_volt, zero_offset, range_ns) ---- */
+    /* ---- LC: LTIC self-calibration (ns_per_volt, reference_voltage_v, range_ns) ---- */
     if (cli_ieq(verb, "LC")) {
         const bool reanchor = arg != NULL && cli_ieq(arg, "R");
         if (arg != NULL && !reanchor) {
@@ -1298,7 +1298,10 @@ static void dispatch(char *line)
         /* table-free dispatch: each verb maps to a float* and a range */
         float *fp = NULL; float lo = 0, hi = 0; const char *lbl = NULL;
         if      (cli_ieq(verb,"LNV")) { fp=&g_ltic_cal.ns_per_volt;     lo=0;     hi=1e6f;    lbl="ns_per_volt"; }
-        else if (cli_ieq(verb,"LZO")) { fp=&g_ltic_cal.zero_offset;     lo=0;     hi=3.3f;    lbl="zero_offset[V]"; }
+        else if (cli_ieq(verb,"LRV") || cli_ieq(verb,"LZO")) {
+            /* LZO is the legacy spelling; new help and LL use LRV. */
+            fp=&g_ltic_cal.reference_voltage_v; lo=0; hi=3.3f; lbl="reference_voltage[V]";
+        }
         if (fp) {
             if (arg == NULL) { cli_puts(lbl); cli_puts("="); cli_putfloat(*fp, 6); }
             else {
@@ -1913,9 +1916,9 @@ static void dispatch(char *line)
 
     /* ---- LL — list shared LTIC detector calibration ---- */
     if (cli_ieq(verb, "LL")) {
-        char nsv[24], zero[24], range[24], band[24];
+        char nsv[24], reference[24], range[24], band[24];
         cli_fmt_fixed(nsv, sizeof(nsv), g_ltic_cal.ns_per_volt, 4);
-        cli_fmt_fixed(zero, sizeof(zero), g_ltic_cal.zero_offset, 4);
+        cli_fmt_fixed(reference, sizeof(reference), g_ltic_cal.reference_voltage_v, 4);
         cli_fmt_fixed(range, sizeof(range), g_ltic_cal.range_ns, 2);
         cli_fmt_fixed(band, sizeof(band), ltic_acquisition_threshold_ns(), 2);
 
@@ -1925,13 +1928,13 @@ static void dispatch(char *line)
         snprintf(report, sizeof(report),
                  "LTIC detector calibration: %s\r\n"
                  "  LNV=%-11s ns/V  Sensitivity\r\n"
-                 "  LZO=%-11s V     Operating point\r\n"
+                 "  LRV=%-11s V     Reference voltage\r\n"
                  "  LRN=%-11s ns    Measurement range\r\n"
                  "  LPOL=%-10d       Detector polarity\r\n"
                  "  Acquisition band: %s ns\r\n"
                  "LTIC timing model:",
                  hw_cal_ltic_valid() ? "valid" : "unavailable",
-                 nsv, zero, range, (int)g_ltic_cal.polarity, band);
+                 nsv, reference, range, (int)g_ltic_cal.polarity, band);
         const size_t used = strlen(report);
         if (hw_cal_ltic_timing_valid()) {
             char vsat[24], tau[24], offset[24];

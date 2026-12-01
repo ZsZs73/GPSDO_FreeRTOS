@@ -12,14 +12,14 @@
  * 10-13; they are not owned by any individual control algorithm. */
 typedef struct {
     float  ns_per_volt;      /* detector phase slope [ns/V]                  */
-    float  zero_offset;      /* detector voltage at zero phase [V]           */
+    float  reference_voltage_v; /* calibrated LTIC phase-reference voltage [V] */
     float  range_ns;         /* calibrated detector phase span [ns]          */
     int8_t polarity;         /* PWM->phase sign: -1/+1, 0 until established  */
     /* Optional RC timing model from the same successful LC. All zero if
      * unavailable (manual edits or unsuitable model). */
     float  vsat;
     float  tau_ns;
-    float  timing_offset_ns; /* modelled charging interval at zero_offset */
+    float  timing_offset_ns; /* modelled charging interval at reference_voltage_v */
 } LticCal_t;
 
 extern LticCal_t g_ltic_cal;

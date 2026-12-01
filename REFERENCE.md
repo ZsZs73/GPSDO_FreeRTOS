@@ -377,12 +377,12 @@ dph
 The LC conversion is conceptually:
 
 ```text
-raw_phase_ns = (Vphase - zero_offset) * ns_per_volt
+raw_phase_ns = (Vphase - reference_voltage_v) * ns_per_volt
 ```
 
 This is a linear approximation to the detector's exponential response around the calibrated operating point; it is not an exact conversion across the entire voltage ramp. The stored detector polarity is used by the control algorithms to choose the steering direction.
 
-The raw LTIC phase is an estimate of the timing relationship to the physical GPS PPS edge, expressed relative to `zero_offset`. The receiver's `qErr` correction, when available and enabled, compensates for the physical PPS edge's quantization error relative to the calculated ideal PPS epoch. It does not remove an error in the LTIC zero reference itself. See [UBX-TIM-TP sawtooth correction](#9-ubx-tim-tp-sawtooth-correction) and [zero_offset](#1022-zero_offset).
+The raw LTIC phase is an estimate of the timing relationship to the physical GPS PPS edge, expressed relative to `reference_voltage_v`. The receiver's `qErr` correction, when available and enabled, compensates for the physical PPS edge's quantization error relative to the calculated ideal PPS epoch. It does not remove an error in the LTIC reference voltage itself. See [UBX-TIM-TP sawtooth correction](#9-ubx-tim-tp-sawtooth-correction) and [reference_voltage_v](#1022-reference_voltage_v).
 
 ## 7. Vphase acquisition methods
 
@@ -761,7 +761,7 @@ The front-panel BNC carries a buffered copy of the same signal, not a separately
 
 #### Example: phase lock versus absolute PPS timing
 
-Phase lock is relative to the calibrated LTIC operating point; it does not certify absolute UTC alignment of the PPS output. The LC conversion defines zero at `zero_offset`, which corresponds to a nonzero detector charging interval (see [zero_offset](#1022-zero_offset)). Sawtooth correction compensates for the receiver's reported PPS quantization error; it does not remove that detector offset.
+Phase lock is relative to the calibrated LTIC operating point; it does not certify absolute UTC alignment of the PPS output. The LC conversion defines zero at `reference_voltage_v`, which corresponds to a nonzero detector charging interval (see [reference_voltage_v](#1022-reference_voltage_v)). Sawtooth correction compensates for the receiver's reported PPS quantization error; it does not remove that detector offset.
 
 On the tested board, the local PPS was observed approximately **+1.2 µs** later than physical GPS PPS during Algorithm 11 phase lock, even though `dph` was close to zero. As an illustrative approximation, neglecting the receiver's instantaneous PPS error and differences in signal-path delay:
 
@@ -1020,7 +1020,7 @@ The stored calibration model contains:
 
 ```text
 ns_per_volt
-zero_offset
+reference_voltage_v
 range_ns
 polarity
 ```
@@ -1031,9 +1031,9 @@ polarity
 
 For example, with `1000 ns/V`, a 1 mV change near the operating point represents approximately 1 ns of phase change. Because the RC response is exponential, the same scale factor is not equally accurate across the full ramp.
 
-#### 10.2.2 `zero_offset`
+#### 10.2.2 `reference_voltage_v`
 
-`zero_offset` is the detector operating-point voltage that the firmware treats as zero phase error before qErr correction. It is not zero volts or necessarily mid-ADC.
+`reference_voltage_v` (CLI: `LRV`, LTIC Reference Voltage) is the calibrated detector voltage relative to which raw phase deviations are measured before qErr correction. It is not zero volts, necessarily mid-ADC, or a voltage at which the two PPS edges coincide. The detector measures on either side of this reference. The former `LZO` command remains a compatibility alias; `LL` reports `LRV`. The flash record layout and version are unchanged.
 
 LC fits the exponential charging response `V = Vsat * (1 - exp(-t/tau))`, where `t` is the detector charging interval and `tau` its time constant. The preferred anchor is the voltage at `t = tau`:
 
@@ -1041,7 +1041,7 @@ LC fits the exponential charging response `V = Vsat * (1 - exp(-t/tau))`, where 
 anchor = Vsat * (1 - 1/e) = 0.63212 * Vsat
 ```
 
-This model-derived anchor is used for the first calibration and when `LC R` explicitly requests a new anchor. Ordinary `LC` instead retains the previously valid `zero_offset` and fits the local sensitivity at that same voltage. Both the accepted-only and expanded fits must use the retained voltage when recalibrating. If the selected operating point or local slope cannot be validated, LC fails without overwriting the previous valid calibration. No midpoint fallback is saved.
+This model-derived anchor is used for the first calibration and when `LC R` explicitly requests a new anchor. Ordinary `LC` instead retains the previously valid `reference_voltage_v` and fits the local sensitivity at that same voltage. Both the accepted-only and expanded fits must use the retained voltage when recalibrating. If the selected operating point or local slope cannot be validated, LC fails without overwriting the previous valid calibration. No midpoint fallback is saved.
 
 The anchor is persisted in the shared hardware-calibration record. The retained anchor avoids moving the phase-control target between calibrations. Its corresponding detector charging interval is not zero, and it does not independently establish absolute PPS edge coincidence. On the tested hardware, a phase-locked output offset of approximately 1.2 µs relative to physical GPS PPS was observed. This is a board-specific observation, not an absolute UTC timing specification. Manual receiver PPS adjustment is available via `PPT`; automatic compensation remains separate future work.
 
@@ -1061,10 +1061,10 @@ Depending on detector wiring, increasing `Vphase` may mean increasing phase or d
 
 ```text
 tau_ns = abs(phase_rate / B)
-timing_offset_ns = -tau_ns * ln(1 - zero_offset / vsat)
+timing_offset_ns = -tau_ns * ln(1 - reference_voltage_v / vsat)
 ```
 
-This uses the actual retained anchor, not an assumed 63.212% of the current fitted saturation voltage. The timing model must be finite, physically valid and agree with the measured local sensitivity within the existing 15% consistency threshold. If it does not, the normal LC result may still be valid, but the timing model is unavailable. Failed LC attempts preserve the previous calibration and its timing model. Changing `LNV`, `LZO`, `LRN` or `LPOL` manually invalidates the timing model until another successful LC supplies consistent timing data.
+This uses the actual retained anchor, not an assumed 63.212% of the current fitted saturation voltage. The timing model must be finite, physically valid and agree with the measured local sensitivity within the existing 15% consistency threshold. If it does not, the normal LC result may still be valid, but the timing model is unavailable. Failed LC attempts preserve the previous calibration and its timing model. Changing `LNV`, `LRV`, `LRN` or `LPOL` manually invalidates the timing model until another successful LC supplies consistent timing data.
 
 `LL` and the startup configuration log show the timing data when available. The calculated interval is not a measurement of every hardware propagation delay and is not an absolute UTC timing correction. LC does not automatically adjust the GPS receiver or `PPSUTC`. The timing model is not a measured board delay and should not be used as a verified `PPT` correction without further measurement.
 

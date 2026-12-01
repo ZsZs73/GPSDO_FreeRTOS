@@ -485,7 +485,7 @@ uint16_t ltic_lars_pi(uint16_t pwm, uint32_t ppscount)
         }
     } else {
         /* Lars' phase PI (292-293). timing_phase_error_ns() already returns the
-         * phase relative to the calibrated band centre (zero_offset), so 0 is the
+         * phase relative to the calibrated band centre (reference_voltage_v), so 0 is the
          * target and we drive the filtered phase directly toward zero. gain is
          * DAC bits per ns. NOTE: g_lars.tic_offset is stored and available but
          * intentionally NOT summed here: phase_ns is already centred on the
@@ -2956,7 +2956,7 @@ bool kf_store_load(void)
 static double kf_tail_floor_v(void)
 {
     double span_v = (double)g_ltic_cal.range_ns / (double)g_ltic_cal.ns_per_volt;
-    double fl = (double)g_ltic_cal.zero_offset - 0.90 * span_v;
+    double fl = (double)g_ltic_cal.reference_voltage_v - 0.90 * span_v;
     return (fl < 0.15) ? 0.15 : fl;
 }
 
@@ -3075,7 +3075,7 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
         double span_v = (double)g_ltic_cal.range_ns / (double)g_ltic_cal.ns_per_volt;
         double v = (double)timing_last_ltic_voltage();
         if (v >= kf_tail_floor_v() &&
-            v < (double)g_ltic_cal.zero_offset - 0.55 * span_v) {
+            v < (double)g_ltic_cal.reference_voltage_v - 0.55 * span_v) {
             raw = true;
             tail = true;
         }
@@ -4361,7 +4361,7 @@ uint16_t kalman_ctl(uint16_t pwm, uint32_t ppscount)
          * range for this algorithm, so an arm need not land inside +/-half. */
         double lo_ns = -half_ns;
         if (g_ltic_cal.ns_per_volt > 1.0f) {
-            double fl = (kf_tail_floor_v() - (double)g_ltic_cal.zero_offset)
+            double fl = (kf_tail_floor_v() - (double)g_ltic_cal.reference_voltage_v)
                       * (double)g_ltic_cal.ns_per_volt;
             if (fl < lo_ns) lo_ns = fl;
         }

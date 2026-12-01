@@ -425,7 +425,7 @@ static void log_misc_settings_values(void)
 
 static void log_hardware_calibration_values(void)
 {
-    char k[24], nsv[20], zero[16], range[20];
+    char k[24], nsv[20], reference[16], range[20];
     if (hw_cal_k_valid()) {
         cfg_fmt_float(k, sizeof(k), hw_cal_k_hz_per_lsb(), 9u);
         gpsdo_logf(
@@ -439,12 +439,12 @@ static void log_hardware_calibration_values(void)
 
     if (g_ltic_cal.ns_per_volt > 0.0f && g_ltic_cal.range_ns > 0.0f) {
         cfg_fmt_float(nsv, sizeof(nsv), (double)g_ltic_cal.ns_per_volt, 3u);
-        cfg_fmt_float(zero, sizeof(zero), (double)g_ltic_cal.zero_offset, 3u);
+        cfg_fmt_float(reference, sizeof(reference), (double)g_ltic_cal.reference_voltage_v, 3u);
         cfg_fmt_float(range, sizeof(range), (double)g_ltic_cal.range_ns, 1u);
         gpsdo_logf(
             GPSDO_LOG_INFO, "CONFIG",
-            "LTIC calibration: %s ns/V, zero %s V, range %s ns, polarity %d.",
-            nsv, zero, range, (int)g_ltic_cal.polarity);
+            "LTIC calibration: %s ns/V, reference %s V, range %s ns, polarity %d.",
+            nsv, reference, range, (int)g_ltic_cal.polarity);
         if (hw_cal_ltic_timing_valid()) {
             char vsat[20], tau[20], offset[20];
             cfg_fmt_float(vsat, sizeof(vsat), g_ltic_cal.vsat, 4u);

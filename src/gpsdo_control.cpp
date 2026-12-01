@@ -594,13 +594,13 @@ static void do_calibrate_tune(void)
  *   ns_per_volt = phase_rate / (dV/dt)
  *
  * range_ns comes from the voltage span actually swept (Vmax-Vmin) × ns_per_volt.
- * zero_offset is approximated as the mid-scale voltage (the true phase-zero
- * crossing needs a separate alignment step; mid-scale is a safe starting point
- * the loop can refine). Every result is range-guarded; on any failure the PWM
- * is restored and the LTIC calibration is left unchanged.
+ * The reference voltage is derived from the exponential detector fit on the first
+ * successful LC or LC R; ordinary LC retains the saved reference. It defines
+ * zero raw phase error, not coincident PPS edges. Every result is range-guarded;
+ * on failure the PWM is restored and the LTIC calibration is left unchanged.
  *
  * Runs in the control task (like CT) so PWM manipulation is safe. The measured
- * ns_per_volt, zero_offset and range_ns values are stored as shared LTIC
+ * ns_per_volt, reference_voltage_v and range_ns values are stored as shared LTIC
  * hardware calibration and are consumed by the common LTIC timing path used
  * by the surviving phase-discipline algorithms.
  * ====================================================================== */
@@ -790,7 +790,7 @@ static __attribute__((noinline)) void do_ltic_calibrate(void)
     const bool reanchor = (xEventGroupClearBits(xSysEvents, EVT_LTIC_REANCHOR) &
                            EVT_LTIC_REANCHOR) != 0;
     const bool retain_anchor = s_lc_previous_valid && !reanchor;
-    const double retained_anchor = retain_anchor ? (double)s_lc_previous.zero_offset : 0.0;
+    const double retained_anchor = retain_anchor ? (double)s_lc_previous.reference_voltage_v : 0.0;
 
     s_lc_last_passed = false;
     gpsdo_log_event(GPSDO_LOG_INFO, "CAL", "LTIC calibration started.");
@@ -1326,7 +1326,7 @@ static __attribute__((noinline)) void do_ltic_calibrate(void)
     }
     if (falling)
         gpsdo_log_event(GPSDO_LOG_INFO, "CAL", "LTIC detector transit direction: falling.");
-    double range_ns = 0.0, nsv = 0.0, zero_off = (double)vlow + 0.5 * span;
+    double range_ns = 0.0, nsv = 0.0, reference_v = (double)vlow + 0.5 * span;
     /* A first sample already beyond the retrospectively derived 10% point
      * implies a later excursion toward the start end of the ramp. The first
      * crossing is then not a trustworthy transit measurement. */
@@ -1657,7 +1657,7 @@ static __attribute__((noinline)) void do_ltic_calibrate(void)
     fitted_b = selected.b;
     anchor_from_vsat = selected.anchor_from_vsat;
     nsv = selected.nsv;
-    zero_off = selected.anchor;
+    reference_v = selected.anchor;
     if (selected.candidate_vsat > 0.0) {
         char vs[20], av[20];
         cal_fmt_float(vs, sizeof(vs), selected.candidate_vsat, 3u);
@@ -1693,7 +1693,7 @@ static __attribute__((noinline)) void do_ltic_calibrate(void)
             if (log_span > 1e-9) {
                 double expected_ratio =
                     (0.8 * span) /
-                    ((fitted_vsat - zero_off) * log_span);
+                    ((fitted_vsat - reference_v) * log_span);
 
                 double actual_ratio = nsv / avg_nsv;
 
@@ -1729,9 +1729,9 @@ static __attribute__((noinline)) void do_ltic_calibrate(void)
     /* Warn on substantial disagreement with the fitted RC model. This
      * diagnostic does not change the selected local sensitivity. */
     if (anchor_from_vsat && timing_local_slope && isfinite(fitted_b) &&
-        fabs(fitted_b) > 1e-9 && fitted_vsat > zero_off) {
+        fabs(fitted_b) > 1e-9 && fitted_vsat > reference_v) {
         const double tau_fit = fabs(phase_rate / fitted_b);
-        const double tau_local = nsv * (fitted_vsat - zero_off);
+        const double tau_local = nsv * (fitted_vsat - reference_v);
         if (isfinite(tau_fit) && tau_fit > 0.0 && isfinite(tau_local)) {
             const double mismatch_pct = 100.0 * fabs(tau_local / tau_fit - 1.0);
             if (mismatch_pct > 15.0) {
@@ -1742,14 +1742,14 @@ static __attribute__((noinline)) void do_ltic_calibrate(void)
         }
     }
     {
-        char nsv_txt[20], zero_txt[20], span_txt[20], range_txt[20];
+        char nsv_txt[20], reference_txt[20], span_txt[20], range_txt[20];
         cal_fmt_float(nsv_txt, sizeof(nsv_txt), nsv, 3u);
-        cal_fmt_float(zero_txt, sizeof(zero_txt), zero_off, 4u);
+        cal_fmt_float(reference_txt, sizeof(reference_txt), reference_v, 4u);
         cal_fmt_float(span_txt, sizeof(span_txt), span, 3u);
         cal_fmt_float(range_txt, sizeof(range_txt), range_ns, 1u);
         gpsdo_logf(GPSDO_LOG_INFO, "CAL",
-                   "LTIC result: %s ns/V, zero %s V, span %s V, range %s ns (%s).",
-                   nsv_txt, zero_txt, span_txt, range_txt,
+                   "LTIC result: %s ns/V, reference %s V, span %s V, range %s ns (%s).",
+                   nsv_txt, reference_txt, span_txt, range_txt,
                    timing_local_slope ? "local anchor slope" : "whole-ramp average, not saved");
     }
 
@@ -1764,7 +1764,7 @@ static __attribute__((noinline)) void do_ltic_calibrate(void)
         bool span_sane = span > 0.30 && span <= 3.4;   /* ramp: expect ~1.5-3 V */
         bool nsv_sane  = nsv > 20.0 && nsv < 5000.0;
         const bool anchor_ok = anchor_from_vsat && timing_local_slope &&
-                               (!retain_anchor || zero_off == retained_anchor);
+                               (!retain_anchor || reference_v == retained_anchor);
         if (span_sane && transit_ok && nsv_sane && rate_measured && anchor_ok) {
             /* LC measures both signs independently:
              *   phase_rate : dPhase/dt from the frequency measurement
@@ -1777,7 +1777,7 @@ static __attribute__((noinline)) void do_ltic_calibrate(void)
 
             LticCal_t cal = {};
             cal.ns_per_volt = (float)nsv;
-            cal.zero_offset = (float)zero_off;
+            cal.reference_voltage_v = (float)reference_v;
             cal.range_ns    = (float)range_ns;
             cal.polarity = detected_polarity;
             /* Save the selected RC model, not an assumed 0.63212 ratio:
@@ -1857,7 +1857,7 @@ static void handle_lc_failure(void)
     /* No valid LC existed before this attempt (or restoration unexpectedly
      * failed): retain the existing safe fallback behavior. */
     g_ltic_cal.ns_per_volt = 0.0f;
-    g_ltic_cal.zero_offset = 0.0f;
+    g_ltic_cal.reference_voltage_v = 0.0f;
     g_ltic_cal.range_ns    = 0.0f;
     g_ltic_cal.polarity    = 0;
     hw_cal_ltic_clear_timing();

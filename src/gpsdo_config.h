@@ -287,7 +287,7 @@ extern "C" {
    * OCXO-1PPS interval, so the latched voltage tracks phase difference.
    *
    * This compile-time value is only a fallback. The `LC` command measures the
-   * actual detector slope for each board and stores ns_per_volt, zero_offset and
+   * actual detector slope for each board and stores ns_per_volt, reference_voltage_v and
    * range_ns in hardware calibration. The LTIC timing path and displays use that
    * measured calibration.
    *
@@ -327,7 +327,7 @@ extern "C" {
    * sweet spot of THIS detector (Vsat·(1−1/e) ≈ 0.63·Vsat, near the middle of
    * its usable range and clear of Dan Wiering's measured dead zones: the diode
    * drop + pull-down below ~0.05 V, and the ADC rail/wraparound near 3.3 V).
-   * We anchor the loop's zero_offset at 0.632·Vsat (measured per board by LC)
+   * We anchor the loop's reference_voltage_v at 0.632·Vsat (measured per board by LC)
    * and read ns/V from the local slope in a ±window around it, instead of
    * averaging the whole ramp.
    *

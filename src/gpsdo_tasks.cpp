@@ -696,8 +696,8 @@ static void ltic_band_codes(float *lo, float *hi)
 
     if (g_ltic_cal.range_ns > 1.0f && g_ltic_cal.ns_per_volt > 1.0f) {
         const float span_v = g_ltic_cal.range_ns / g_ltic_cal.ns_per_volt;
-        const float a = g_ltic_cal.zero_offset - 0.55f * span_v;
-        const float b = g_ltic_cal.zero_offset + 0.55f * span_v;
+        const float a = g_ltic_cal.reference_voltage_v - 0.55f * span_v;
+        const float b = g_ltic_cal.reference_voltage_v + 0.55f * span_v;
 
         if (a > vlo) vlo = a;
         if (b < vhi) vhi = b;
@@ -1216,7 +1216,7 @@ static bool ltic_display_phase(double *ns_out)
 
     /* Do not present an uncalibrated fallback conversion as detector phase. */
     if (g_ltic_cal.ns_per_volt <= 1.0f ||
-        g_ltic_cal.zero_offset <= 0.001f)
+        g_ltic_cal.reference_voltage_v <= 0.001f)
         valid = false;
 
     /* No correction when disabled or unavailable; never use a newer pulse's

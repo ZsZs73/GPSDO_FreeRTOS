@@ -394,7 +394,7 @@ The firmware:
 4. records the detector transit;
 5. checks how quickly the phase changed using the frequency-counter readings;
 6. uses fresh detector readings, corrects known GPS timing errors when this helps, and checks whether additional readings can safely be used;
-7. calculates detector sensitivity, operating-point voltage, range and polarity, and checks that enough suitable readings cover the operating point;
+7. calculates detector sensitivity, reference voltage, range and polarity, and checks that enough suitable readings cover the operating point;
 8. saves a passing calibration.
 
 Live progress is shown in telemetry, for example:
@@ -423,16 +423,16 @@ LOG1 ... lvl=INFO [CAL] LTIC expanded fit: 211 accepted and 54 recovered bend-re
 LOG1 ... lvl=INFO [CAL] LTIC voltage fit RMS: 4.10 mV; 57 local slope samples.
 LOG1 ... lvl=INFO [CAL] LTIC detector model: Vsat 3.071 V, anchor 1.9343 V (retained).
 LOG1 ... lvl=INFO [CAL] LTIC transit: 15 s to 238 s at -6.62 ns/s.
-LOG1 ... lvl=INFO [CAL] LTIC result: 1037.303 ns/V, zero 1.9343 V, span 1.682 V, range 1844.2 ns (local anchor slope).
+LOG1 ... lvl=INFO [CAL] LTIC result: 1037.303 ns/V, reference 1.9343 V, span 1.682 V, range 1844.2 ns (local anchor slope).
 LOG1 ... lvl=INFO [CAL] LTIC detector polarity: -1.
 LOG1 ... lvl=INFO [CAL] LTIC calibration passed and was saved.
 ```
 
-The `zero` value is the calibrated operating-point voltage (anchor), not the voltage at coincident PPS edges. The first successful calibration determines the anchor automatically. Ordinary LC keeps it fixed while recalculating the sensitivity and range. This avoids moving the phase-lock target simply because another calibration was run.
+The `reference` value is the LTIC Reference Voltage (`LRV`), the calibrated voltage around which phase deviations are measured. It defines zero raw phase error, not coincident PPS edges. The LTIC also measures deviations on either side of this reference. The first successful calibration determines the anchor automatically. Ordinary LC keeps it fixed while recalculating the sensitivity and range. This avoids moving the phase-lock target simply because another calibration was run.
 
 A successful LC result need not have identical sensitivity or range to a previous run. Small differences are normal because the measurements contain noise and the conditions during each calibration vary. The `RMS` value in the calibration log tells you how closely the measured voltages follow the calculated calibration curve, in millivolts (mV). A smaller value means less scatter, but it does not by itself establish the absolute timing accuracy of the PPS output.
 
-After reboot, the `[CONFIG] LTIC calibration` message shows the restored sensitivity, zero, range and polarity. The zero is printed to three decimal places at boot (for example `1.934 V` for `1.9343 V` in LC).
+After reboot, the `[CONFIG] LTIC calibration` message shows the restored sensitivity, reference voltage, range and polarity. The reference voltage is printed to three decimal places at boot (for example `1.934 V` for `1.9343 V` in LC).
 
 ### 4.4 Manual calibration
 
@@ -442,7 +442,11 @@ The commands remain available for service and troubleshooting:
 CT
 LC
 LC R
+LL
+LRV [V]
 ```
+
+`LL` lists the shared detector calibration. `LRV` reads the reference voltage; `LRV <volts>` changes it in RAM and invalidates the RC timing model if the value changes. Prefer LC over manual edits. The former `LZO` command is accepted as a compatibility alias.
 
 Use `LC` for routine service recalibration; it retains the existing anchor. Use `LC R` when deliberately establishing a new operating point, for example after detector hardware changes. Both require valid calibration measurements before saving. An unsuccessful attempt to choose a new anchor also leaves the previous valid calibration untouched.
 
@@ -973,7 +977,7 @@ The normal telemetry exposes several values from the phase-control path. For day
 |---|---|
 | `Vphase` | analog output of the LTIC phase detector |
 | `qErr` | receiver-reported timing error of the physical GPS PPS edge |
-| `dph` | measured phase offset from the calibrated LTIC zero, with qErr correction when available and enabled |
+| `dph` | measured phase offset from the calibrated LTIC reference, with qErr correction when available and enabled |
 | `phase` | the selected algorithm's filtered or estimated phase used for control |
 | `PWM` | digital OCXO steering command |
 | `Vctl` | filtered analog control voltage applied to the OCXO EFC input |

@@ -14,10 +14,10 @@ double ltic_phase_raw_ns(bool *valid, float *sample_voltage)
 
     /* SATURATION GUARD for the Kaashoek RC detector.
      *
-     * LC stores zero_offset at the exponential operating-point anchor
+     * LC stores reference_voltage_v at the exponential operating-point anchor
      * Vsat*(1 - 1/e) ~= 0.63212*Vsat, NOT at the midpoint of a linear
      * voltage span. range_ns/ns_per_volt therefore cannot be used to build
-     * symmetric voltage limits around zero_offset.
+     * symmetric voltage limits around reference_voltage_v.
      *
      * Recover Vsat from the calibrated anchor and use the same physical
      * 15%..85% detector band as the display path. Outside this region the
@@ -25,10 +25,10 @@ double ltic_phase_raw_ns(bool *valid, float *sample_voltage)
      * phase measurement.
      */
     if (ok &&
-        g_ltic_cal.zero_offset > 0.001f &&
+        g_ltic_cal.reference_voltage_v > 0.001f &&
         g_ltic_cal.ns_per_volt > 1.0f) {
 
-        const double vsat = (double)g_ltic_cal.zero_offset / 0.63212;
+        const double vsat = (double)g_ltic_cal.reference_voltage_v / 0.63212;
         const double lo   = 0.15 * vsat;
         const double hi   = 0.85 * vsat;
 
@@ -38,13 +38,13 @@ double ltic_phase_raw_ns(bool *valid, float *sample_voltage)
 
     if (valid) *valid = ok;
 
-    /* Use the calibrated detector zero whenever available. LC can establish
-     * zero/range before a trusted slope exists, so zero_offset remains useful
+    /* Use the calibrated detector reference whenever available. LC can establish
+     * reference/range before a trusted slope exists, so reference_voltage_v remains useful
      * even while ns_per_volt is zero. The coarse fallback matches the narrow
      * low-band detectors seen on real boards.
      */
-    const double centre = (g_ltic_cal.zero_offset > 0.001f)
-                        ? (double)g_ltic_cal.zero_offset : 0.22;
+    const double centre = (g_ltic_cal.reference_voltage_v > 0.001f)
+                        ? (double)g_ltic_cal.reference_voltage_v : 0.22;
     const double slope  = (g_ltic_cal.ns_per_volt != 0.0f)
                         ? (double)g_ltic_cal.ns_per_volt : 100.0;
 

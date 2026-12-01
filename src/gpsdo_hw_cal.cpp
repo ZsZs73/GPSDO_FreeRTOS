@@ -14,7 +14,7 @@ typedef struct {
     uint16_t reserved0;       /* reserved */
     float k_hz_per_lsb;
     float ltic_ns_per_volt;
-    float ltic_zero_offset;
+    float ltic_reference_voltage_v; /* same field/layout as the former zero offset */
     float ltic_range_ns;
     int8_t ltic_polarity;
     uint8_t reserved1[3];
@@ -34,19 +34,19 @@ static bool s_have_ltic = false;
 static bool k_ok(double k) {
     return isfinite(k) && k >= HW_CAL_K_MIN_HZ_PER_LSB && k <= HW_CAL_K_MAX_HZ_PER_LSB;
 }
-static bool ltic_data_ok(float nsv, float zero, float range) {
+static bool ltic_data_ok(float nsv, float reference_v, float range) {
     return isfinite(nsv) && nsv > 0.0f && nsv <= 1.0e6f &&
-           isfinite(zero) && zero >= 0.0f && zero <= 3.3f &&
+           isfinite(reference_v) && reference_v >= 0.0f && reference_v <= 3.3f &&
            isfinite(range) && range > 0.0f && range <= 1.0e9f;
 }
 
-static bool ltic_store_ok(float nsv, float zero, float range, int8_t pol) {
-    return ltic_data_ok(nsv, zero, range) &&
+static bool ltic_store_ok(float nsv, float reference_v, float range, int8_t pol) {
+    return ltic_data_ok(nsv, reference_v, range) &&
            (pol == -1 || pol == 0 || pol == 1);
 }
 
-static bool ltic_ok(float nsv, float zero, float range, int8_t pol) {
-    return ltic_data_ok(nsv, zero, range) &&
+static bool ltic_ok(float nsv, float reference_v, float range, int8_t pol) {
+    return ltic_data_ok(nsv, reference_v, range) &&
            (pol == -1 || pol == 1);
 }
 
@@ -63,7 +63,7 @@ double hw_cal_lsb_per_hz(void) { return hw_cal_k_valid() ? 1.0 / s_k : 0.0; }
 
 
 bool hw_cal_ltic_valid(void) {
-    return s_have_ltic && ltic_ok(g_ltic_cal.ns_per_volt, g_ltic_cal.zero_offset,
+    return s_have_ltic && ltic_ok(g_ltic_cal.ns_per_volt, g_ltic_cal.reference_voltage_v,
                                   g_ltic_cal.range_ns, g_ltic_cal.polarity);
 }
 static void clear_timing(LticCal_t &cal) {
@@ -75,16 +75,16 @@ static void clear_timing(LticCal_t &cal) {
  * LC 15% model-consistency warning threshold. A failed timing check does
  * not invalidate the ordinary detector calibration. */
 static bool timing_geometry_ok(const LticCal_t &cal) {
-    if (!ltic_ok(cal.ns_per_volt, cal.zero_offset, cal.range_ns, cal.polarity) ||
+    if (!ltic_ok(cal.ns_per_volt, cal.reference_voltage_v, cal.range_ns, cal.polarity) ||
         !isfinite(cal.vsat) || cal.vsat > 3.3f ||
-        cal.zero_offset <= 0.0f || cal.zero_offset >= cal.vsat ||
+        cal.reference_voltage_v <= 0.0f || cal.reference_voltage_v >= cal.vsat ||
         !isfinite(cal.tau_ns) || cal.tau_ns <= 0.0f) return false;
-    const double local_tau = (double)cal.ns_per_volt * ((double)cal.vsat - cal.zero_offset);
+    const double local_tau = (double)cal.ns_per_volt * ((double)cal.vsat - cal.reference_voltage_v);
     return fabs(local_tau / cal.tau_ns - 1.0) <= 0.15;
 }
 
 static double timing_offset(const LticCal_t &cal) {
-    return -(double)cal.tau_ns * log(1.0 - (double)cal.zero_offset / cal.vsat);
+    return -(double)cal.tau_ns * log(1.0 - (double)cal.reference_voltage_v / cal.vsat);
 }
 
 static bool timing_ok(const LticCal_t &cal) {
@@ -120,7 +120,7 @@ bool hw_cal_ltic_timing_valid(void) {
 void hw_cal_ltic_clear_timing(void) { clear_timing(g_ltic_cal); }
 
 bool hw_cal_set_ltic(const LticCal_t &cal) {
-    if (!ltic_store_ok(cal.ns_per_volt, cal.zero_offset, cal.range_ns, cal.polarity)) return false;
+    if (!ltic_store_ok(cal.ns_per_volt, cal.reference_voltage_v, cal.range_ns, cal.polarity)) return false;
     g_ltic_cal = cal;
     if (!timing_ok(g_ltic_cal)) clear_timing(g_ltic_cal);
     s_have_ltic = true;
@@ -132,9 +132,9 @@ bool hw_cal_save(void) {
     r.ver = HW_CAL_REC_VER;
     if (hw_cal_k_valid()) { r.flags |= HW_CAL_HAVE_K; r.k_hz_per_lsb = (float)s_k; }
     const LticCal_t cal = g_ltic_cal;
-    if (s_have_ltic && ltic_store_ok(cal.ns_per_volt, cal.zero_offset, cal.range_ns, cal.polarity)) {
+    if (s_have_ltic && ltic_store_ok(cal.ns_per_volt, cal.reference_voltage_v, cal.range_ns, cal.polarity)) {
         r.flags |= HW_CAL_HAVE_LTIC;
-        r.ltic_ns_per_volt = cal.ns_per_volt; r.ltic_zero_offset = cal.zero_offset;
+        r.ltic_ns_per_volt = cal.ns_per_volt; r.ltic_reference_voltage_v = cal.reference_voltage_v;
         r.ltic_range_ns = cal.range_ns; r.ltic_polarity = cal.polarity;
         if (timing_ok(cal)) {
             r.flags |= HW_CAL_HAVE_TIMING;
@@ -171,7 +171,7 @@ hw_cal_status_t hw_cal_load_status(uint8_t *stored_version) {
     if (r.flags & HW_CAL_HAVE_LTIC) {
         LticCal_t cal = {};
         cal.ns_per_volt = r.ltic_ns_per_volt;
-        cal.zero_offset = r.ltic_zero_offset;
+        cal.reference_voltage_v = r.ltic_reference_voltage_v;
         cal.range_ns = r.ltic_range_ns;
         cal.polarity = r.ltic_polarity;
         if (r.flags & HW_CAL_HAVE_TIMING) {
