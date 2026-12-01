@@ -12,7 +12,7 @@
  * triggering record is appended last.
  *
  *   REC_SETTINGS   common user settings + selected algorithm
- *   REC_HW_CAL     plant K + LTIC detector calibration + AV scale
+ *   REC_HW_CAL     plant K + LTIC and digital PPS timing calibration
  *   REC_LIVE       last operating PWM
  *   REC_AL11/12/13 per-algorithm configuration
  *
@@ -53,7 +53,7 @@
 #define REC_AL13    2u
 #define REC_AL11    4u
 #define REC_AL12    5u
-/* Shared board calibration: plant K, LTIC detector data and AV scale. */
+/* Shared board calibration: plant K, LTIC and digital PPS timing data. */
 #define REC_HW_CAL  3u
 
 /* Initialise: validate header, scan slots. Call once at boot before the

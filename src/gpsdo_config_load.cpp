@@ -462,6 +462,25 @@ static void log_hardware_calibration_values(void)
             GPSDO_LOG_INFO, "CONFIG",
             "LTIC calibration: not set.");
     }
+    const PpsTimingCal_t pps_cal = hw_cal_pps_timing();
+    if (pps_cal.picpps_valid || pps_cal.utcpps_valid) {
+        char lrv[16], picpps[20], utcpps[20];
+        cfg_fmt_float(lrv, sizeof(lrv), pps_cal.reference_voltage_v, 4u);
+        if (pps_cal.picpps_valid) cfg_fmt_float(picpps, sizeof(picpps), pps_cal.picpps_delay_ns, 1u);
+        else snprintf(picpps, sizeof(picpps), "unavailable");
+        if (pps_cal.utcpps_valid) cfg_fmt_float(utcpps, sizeof(utcpps), pps_cal.utcpps_delay_ns, 1u);
+        else snprintf(utcpps, sizeof(utcpps), "unavailable");
+        gpsdo_logf(GPSDO_LOG_INFO, "CONFIG",
+                   "Digital PPS calibration at LRV %s V: PICPPS %s%s, UTCPPS %s%s relative to GPSPPS.",
+                   lrv, picpps, pps_cal.picpps_valid ? " ns" : "",
+                   utcpps, pps_cal.utcpps_valid ? " ns" : "");
+    }
+#if defined(GPSDO_PPS_CAPTURE) && defined(GPSDO_LTIC)
+    else if (hw_cal_ltic_valid()) {
+        gpsdo_log_event(GPSDO_LOG_INFO, "CONFIG",
+                        "Digital PPS calibration not available; run LC to measure it if needed.");
+    }
+#endif
 }
 
 static void log_active_algorithm_values(void)

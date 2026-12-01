@@ -446,14 +446,19 @@ CT
 LC
 LC R
 LL
+PPL
 LRV [V]
 ```
 
-`LL` lists the shared detector calibration. `LRV` reads the reference voltage; `LRV <volts>` changes it in RAM and invalidates the RC timing model if the value changes. Prefer LC over manual edits. The former `LZO` command is accepted as a compatibility alias.
+`LL` lists LTIC calibration and its RC timing model. `PPL` lists digital PPS timing calibration at LRV. `LRV` reads the reference voltage; `LRV <volts>` changes it in RAM and invalidates both timing models if the value changes. Prefer LC over manual edits. The former `LZO` command is accepted as a compatibility alias.
 
 Use `LC` for routine service recalibration; it retains the existing anchor. Use `LC R` when deliberately establishing a new operating point, for example after detector hardware changes. Both require valid calibration measurements before saving. An unsuccessful attempt to choose a new anchor also leaves the previous valid calibration untouched.
 
-When digital PPS capture is available, a successful `LC` or `LC R` also reports the measured PICPPS and UTCPPS delays at the calibrated reference voltage (LRV). The two results are checked independently. If a digital fit is unreliable or an output is missing, LC still uses its existing analog calibration and RC timing model. For now the measured delays are reported in the calibration log only; they are not saved or used for automatic receiver timing adjustment.
+When digital PPS capture is available, `LC` and `LC R` use one sweep for both LTIC and digital TIC calibration. The two measurement paths, calibration models and readout commands remain separate. Passing PICPPS and UTCPPS delays at LRV are saved automatically and restored on reboot. Each digital result is checked independently; a failed or missing result does not invalidate a passing analog calibration.
+
+A successful LC replaces the digital results, marking a failed or missing fit unavailable instead of keeping an older delay. A failed analog LC keeps the previous valid calibration, including its associated digital delays. Manual changes to LNV, LRV, LRN or LPOL invalidate digital calibration in RAM until LC is run again. LNV/LRV changes are RAM-only until a later hardware-calibration save; LRN/LPOL request a save.
+
+If upgrading from firmware without saved digital timing calibration, use `LC` to measure it when needed. Missing digital calibration does not prevent normal discipline. The saved delays are not yet used for automatic GPSPPS timing adjustment.
 
 Allow the OCXO to warm up and ensure the GPS/PPS reference is stable before manually starting calibration. Calibration interrupts normal discipline and disturbs PICPPS and UTCPPS timing.
 
@@ -1118,7 +1123,7 @@ Therefore:
 - missing settings do not necessarily mean calibration is missing;
 - missing calibration does not necessarily mean settings are missing.
 
-Passing CT and LC results are saved automatically.
+Passing CT and LC results are saved automatically. LC stores LTIC calibration and available digital PPS timing calibration together so their LRV remains consistent across reboots. `LL` and `PPL` read the separate models. Existing CT/LTIC calibration is preserved when upgrading from the previous version 3 hardware-calibration record. After a new save, older firmware may no longer be able to restore the version 4 record.
 
 ## 14. Factory reset
 
@@ -1134,7 +1139,7 @@ After factory reset, expect:
 
 1. built-in defaults;
 2. no valid CT calibration;
-3. no valid LC calibration;
+3. no valid LTIC or digital PPS timing calibration;
 4. automatic CT;
 5. automatic LC on LTIC builds;
 6. fresh 100-second frequency average;
@@ -1176,9 +1181,11 @@ Calibration does not silently alter the operator's report pause/resume setting.
 CT          Run CT manually
 LC          Run LC; retain existing anchor
 LC R        Run LC; determine a new anchor
+LL          List LTIC calibration and RC timing model
+PPL         List digital PPS timing calibration at LRV
 ```
 
-These are service commands; missing calibration is handled automatically.
+These are service commands; missing required calibration is handled automatically. Digital timing calibration is optional.
 
 ### 15.4 Algorithm selection
 
@@ -1237,6 +1244,16 @@ PA6 may share the existing GPSPPS connection at PB10 after its 100 Ω resistor. 
 PC13 (`PIN_UTCPPS_EN` in firmware) is the active-high UTCPPS output gate enable. Firmware drives it high at startup, even when digital capture is disabled. The blue LED is active-low: off means the gate is enabled, on means it is inhibited. The previous heartbeat and fault blink are removed. Automatic output gating is not implemented yet; the existing picDIV startup sequence is unchanged.
 
 Running `PPD` does not change `LC`, `PPT` or the discipline loop. It measures the relative board delay, not absolute UTC alignment. The reported digital delays are raw; qErr is not subtracted.
+
+`PPL` is the separate read-only calibration command. Unlike `PPD`, it shows the calibrated delays at LRV, not the current PPS interval. The results are available even if reports are paused or GPSPPS is temporarily absent. For example:
+
+```text
+Digital PPS timing calibration at LRV 1.9343 V (saved)
+  PICPPS - GPSPPS: +1145.8 ns
+  UTCPPS - GPSPPS: +1147.4 ns
+```
+
+A failed save is reported as `RAM only`; reboot may restore the earlier matching calibration. A missing result is shown as unavailable. Neither `LL` nor `PPL` adjusts signal timing.
 
 The digital TIC measures PPS delays continuously, independently of LTIC. When both features are enabled, fresh LTIC readings and the receiver's latched qErr are also matched to the digital measurements from the same PPS event. LC also uses these synchronized measurements to estimate the PICPPS and UTCPPS delays relative to GPSPPS at LRV. Digital capture remains independent of LTIC for diagnostics and possible future discipline modes.
 

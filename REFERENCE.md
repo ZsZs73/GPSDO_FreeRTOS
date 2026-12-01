@@ -205,6 +205,9 @@ measure these delays.
           PICPPS delay at LRV (ns)
           UTCPPS delay at LRV (ns)
           Fit sensitivity and quality diagnostics
+                      |
+                      v
+          Valid delays saved with LRV --> PPL
 ```
 
 GPSPPS also feeds picDIV synchronization, the LTIC detector and the existing
@@ -225,9 +228,11 @@ LC collects fresh synchronized samples during its sweep. After analog LC
 passes, it estimates the physical delay of each PPS signal at LRV. It fits raw voltage against raw
 physical delay; qErr is not subtracted from either measurement in this fit.
 
-These digital LC results are currently diagnostic only. They are neither
-saved to flash nor used to steer the OCXO, adjust GPSPPS timing automatically,
-or control the output gate. For implementation details, see
+The two calibration models share one LC sweep, but their calculations,
+validity and readouts are separate (`LL` for LTIC and `PPL` for digital TIC).
+Passing digital delays are saved with their associated LRV. They are not yet
+used to steer the OCXO, adjust GPSPPS timing automatically, or control the
+output gate. For implementation details, see
 [Digital PPS delay measurement](#digital-pps-delay-measurement-ppd),
 [Synchronized LTIC and digital PPS samples](#synchronized-ltic-and-digital-pps-samples),
 and [LC calibration](#102-lc--ltic-detector-calibration).
@@ -252,7 +257,7 @@ and [LC calibration](#102-lc--ltic-detector-calibration).
 | PICPPS − GPSPPS | TIM3 CH3 and CH1 | `PPD`, synchronized sample and LC | Raw signed PICPPS delay in ns (`PICPPS` in `PPSsync`) |
 | UTCPPS − GPSPPS | TIM3 CH2 and CH1 | `PPD`, synchronized sample and LC | Raw signed UTCPPS delay in ns (`UTCPPS` in `PPSsync`) |
 | Synchronized PPS sample | GPSDO firmware | `PPSsync` telemetry and LC | Accepted Vphase, acquisition sequence, available raw digital delays and paired qErr when valid |
-| Digital LC delays at LRV | LC digital fits | Calibration log | Independently estimated physical PICPPS and UTCPPS delays relative to GPSPPS at LRV |
+| Digital LC delays at LRV | LC digital fits | Calibration log, saved hardware calibration and `PPL` | Independently estimated physical PICPPS and UTCPPS delays relative to GPSPPS at LRV |
 
 ### 2.4 LTIC feedback loop sequence
 
@@ -878,7 +883,7 @@ With `GPSDO_PPS_CAPTURE` enabled, TIM3 captures rising edges on PA6 (GPSPPS, CH1
 
 The 16-bit TIM3 counter wraps every 682.67 µs at 96 MHz (10.42 ns/tick). No rollover interrupts are used; only the three rising-edge captures generate callbacks. The CPU cycle counter checks the capture epoch, while a short millisecond timeout prevents reuse of stale edges. Only pairs within ±100 µs are accepted. Overcaptures and excessive apparent service latency are rejected. The epoch check assumes the capture is serviced within one timer period; a longer interrupt blockage can alias a capture by whole wraps. Each result becomes stale after 1.5 s without a valid pair. `PPD` reports PICPPS minus GPSPPS and UTCPPS minus GPSPPS (labelled `PICPPS - GPSPPS` and `UTCPPS - GPSPPS`), their separate ages and pairing counters, and shared overcapture and timing-fault counters. The difference between the two displayed delays is not a calibrated gate propagation-delay measurement. Capture servicing and interaction with LTIC sampling must be validated on hardware. Digital PPS measurement uses TIM3 exclusively and cannot coexist with the PB5 test signal generator.
 
-PC13 (`UTCPPS_EN`, firmware `PIN_UTCPPS_EN`) is initialized high as a push-pull output at setup entry, independent of capture enable. The active-low onboard blue LED now indicates gate inhibition (on = disabled). The previous LED heartbeat and fault blink writes are removed; the 2 Hz uptime interrupt and alarm LED remain. No automatic gate control is introduced. The digital TIC runs continuously, independently of LTIC. It provides read-only measurements in this implementation: no qErr correction is applied to the digital delay, and no flash storage or automatic receiver timing adjustment is introduced. Input thresholds and wiring contribute measurement uncertainty. The board delay does not independently establish absolute UTC alignment.
+PC13 (`UTCPPS_EN`, firmware `PIN_UTCPPS_EN`) is initialized high as a push-pull output at setup entry, independent of capture enable. The active-low onboard blue LED now indicates gate inhibition (on = disabled). The previous LED heartbeat and fault blink writes are removed; the 2 Hz uptime interrupt and alarm LED remain. No automatic gate control is introduced. The digital TIC runs continuously, independently of LTIC. Live measurements remain read-only and uncorrected by qErr. LC stores measured delays at LRV separately from the live captures; no automatic receiver timing adjustment is introduced. Input thresholds and wiring contribute measurement uncertainty. The board delay does not independently establish absolute UTC alignment.
 
 #### Synchronized LTIC and digital PPS samples
 
@@ -1202,9 +1207,21 @@ Normal disciplined control is not allowed until CT succeeds.
 
 ### 10.2 LC — LTIC detector calibration
 
-LC characterises the detector that maps phase difference to Vphase.
+LC characterises the detector that maps phase difference to Vphase. When both measurement paths are enabled, the same controlled phase sweep also supplies synchronized digital TIC samples. There is no second sweep.
 
-The stored calibration model contains:
+The measurement paths and calibration models remain separate:
+
+| | LTIC | Digital TIC |
+|---|---|---|
+| Calibration input | Vphase and verified sweep rate | Synchronized raw Vphase and raw digital delay |
+| Calibration result | LRV, LNV, LRN, polarity and optional RC timing model | Measured PICPPS and UTCPPS delays at the final LRV |
+| Validation | Existing analog LC guards | Independent digital fit guards for each signal |
+| Persistence | LTIC calibration block | Optional digital calibration block associated with the same LRV |
+| Calibration readout | `LL` | `PPL` |
+
+`LC` and `LC R` share the sweep and acquisition. A digital fit failure does not invalidate a passing LTIC calibration. Digital results are accepted only after analog LC has established a valid LRV. `PPD` remains the independent live digital measurement command, not a calibration readout.
+
+The stored LTIC calibration model contains:
 
 ```text
 ns_per_volt
@@ -1221,7 +1238,7 @@ For example, with `1000 ns/V`, a 1 mV change near the operating point represents
 
 #### 10.2.2 `reference_voltage_v`
 
-`reference_voltage_v` (CLI: `LRV`, LTIC Reference Voltage) is the calibrated detector voltage relative to which raw phase deviations are measured before qErr correction. It is not zero volts, necessarily mid-ADC, or a voltage at which GPSPPS and PICPPS edges coincide. The detector measures on either side of this reference. The former `LZO` command remains a compatibility alias; `LL` reports `LRV`. The flash record layout and version are unchanged.
+`reference_voltage_v` (CLI: `LRV`, LTIC Reference Voltage) is the calibrated detector voltage relative to which raw phase deviations are measured before qErr correction. It is not zero volts, necessarily mid-ADC, or a voltage at which GPSPPS and PICPPS edges coincide. The detector measures on either side of this reference. The former `LZO` command remains a compatibility alias; `LL` reports `LRV`. The existing LTIC fields retain their layout in the expanded hardware-calibration record (see [Flash storage](#16-flash-storage)).
 
 LC fits the exponential charging response `V = Vsat * (1 - exp(-t/tau))`, where `t` is the detector charging interval and `tau` its time constant. The preferred anchor is the voltage at `t = tau`:
 
@@ -1237,7 +1254,17 @@ The anchor is persisted in the shared hardware-calibration record. The retained 
 
 After analog LC passes its existing guards, PICPPS and UTCPPS are fitted independently by local least squares in the ±0.10 V window around the final LRV. The fit requires at least 12 samples, at least four on each side and a bracket reaching at least 0.05 V on each side; no extrapolation is accepted. The fitted slope must have the sign implied by the measured sweep polarity (increasing OCXO frequency advances PICPPS and UTCPPS) and agree in magnitude with LC sensitivity within 20%. RMS and peak residual limits are two and four timer ticks respectively. A changed timer clock or a failed guard makes that fit unavailable; these are initial diagnostic quality criteria, not board-specific delay constants. The fit intercept at LRV is the measured delay of PICPPS or UTCPPS relative to GPSPPS. qErr is not subtracted: the raw voltage and raw PICPPS delay share the same GPSPPS reference. The raw UTCPPS delay shares that reference too, but additionally includes gate and signal-path delay. The output delay is not an independent UTC calibration.
 
-The calibration log reports the PICPPS and UTCPPS intercepts, fitted sensitivity, residual RMS and local sample count (or a reason for rejection). The existing analog result and RC timing model are still calculated and stored exactly as before. Digital results are report-only; no flash record change, compensation, output gate change or control-loop feedback is introduced. The timer epoch/interrupt-latency limitations described in the digital capture section still apply.
+The calibration log reports the PICPPS and UTCPPS intercepts, fitted sensitivity, residual RMS and local sample count (or a reason for rejection). The existing analog result and RC timing model are unchanged. The digital block stores the final LRV, each passing delay in ns, and an independent validity flag for each signal; the fit sensitivity and quality diagnostics remain in the calibration log.
+
+**Digital calibration lifecycle:**
+
+- A passing analog LC replaces both digital results at its final LRV. A missing or failed digital fit is marked unavailable, even if an earlier fit passed at the same LRV. LC without digital capture also clears the digital results.
+- A failed analog LC preserves the previous valid LTIC and associated digital calibration. CT alone does not invalidate either LC model.
+- Changing LNV, LRV, LRN or LPOL manually invalidates digital calibration in RAM, as it does the RC timing model. LNV/LRV edits remain RAM-only until a later hardware-calibration save; LRN/LPOL request a save. Setting an unchanged value does not invalidate calibration.
+- Boot accepts older version 3 hardware-calibration records without digital results. In version 4, missing, nonfinite, out-of-range or mismatched-LRV digital data is unavailable without invalidating valid analog calibration. Factory reset removes both models.
+- `PPL` lists the active digital delays at LRV and indicates whether they were saved or are available only in RAM. The startup CONFIG log separately reports restored digital calibration. Missing digital results do not trigger automatic LC on an otherwise calibrated unit.
+
+Both models are committed in one CRC-protected flash record to avoid combining a newly saved LRV with older digital delays after an interrupted write. No automatic compensation, output gate change or control-loop feedback is introduced. The timer epoch/interrupt-latency limitations described in the digital capture section still apply.
 
 #### 10.2.3 `range_ns`
 
@@ -1824,13 +1851,15 @@ Different kinds of information are saved separately:
 | Record | What it stores |
 |---|---|
 | `REC_SETTINGS` | General settings and selected discipline algorithm |
-| `REC_HW_CAL` | CT calibration and LC calibration |
+| `REC_HW_CAL` | CT calibration, LTIC calibration and optional digital PPS timing calibration |
 | `REC_LIVE` | Learned operating values and the last PWM value |
 | `REC_AL11` | Algorithm 11 settings |
 | `REC_AL12` | Algorithm 12 settings |
 | `REC_AL13` | Algorithm 13 settings |
 
-Keeping these records separate means that changing one type of information does not require rewriting everything else. The hardware-calibration payload uses a single 36-byte version 3 record, whether or not LTIC timing data is available. The flash-ring format and sector allocation are unchanged.
+Keeping these records separate means that changing one type of information does not require rewriting everything else. The hardware-calibration payload is version 4 (52 bytes). It retains the existing 36-byte version 3 prefix and appends a 16-byte optional digital calibration block: validity flags, reserved bytes, LRV, PICPPS delay and UTCPPS delay.
+
+The LTIC and digital models are separate in RAM and have independent validity and readout commands. They share one physical flash record so the associated LRV and delays are committed together, with no additional slot write per LC. The flash-ring format, record type and sector allocation are unchanged. Version 3 records are accepted and restore CT/LTIC/RC calibration with digital calibration unavailable; the next successful hardware-calibration save writes version 4. Older firmware that only understands version 3 cannot restore a version 4 payload, so downgrade after a new save may require recalibration.
 
 ### 16.2 Protecting saved data
 

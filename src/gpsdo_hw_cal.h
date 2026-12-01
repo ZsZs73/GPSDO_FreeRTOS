@@ -24,6 +24,24 @@ typedef struct {
 
 extern LticCal_t g_ltic_cal;
 
+/* Optional digital TIC calibration from the same LC sweep. Independent
+ * validity per output; delays are raw physical intervals relative to GPSPPS.
+ * Not a UTC correction, and not part of the LTIC conversion model. */
+struct PpsTimingCal_t {
+    float reference_voltage_v;
+    float picpps_delay_ns;
+    float utcpps_delay_ns;
+    bool picpps_valid;
+    bool utcpps_valid;
+    bool saved;              /* runtime status; not a stored field */
+};
+
+PpsTimingCal_t hw_cal_pps_timing(void);
+void hw_cal_pps_clear(void);
+/* Install the results of a passing LC together; failed analog validation
+ * leaves both previous models untouched. Saving is a separate operation. */
+bool hw_cal_set_lc(const LticCal_t &ltic, const PpsTimingCal_t &pps);
+
 typedef enum {
     HW_CAL_OK = 0,
     HW_CAL_RECOVERED,

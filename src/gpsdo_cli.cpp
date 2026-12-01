@@ -330,6 +330,7 @@ static void print_help(void)
     cli_putln("  TLM [PPD [0|1]]  List or configure PPS telemetry");
 #endif
 #endif
+    cli_putln("  PPL         List digital PPS timing calibration at LRV");
     cli_putln("  SP <n>      Set PWM DAC directly (1-65535)");
     cli_putln("  DAC [PWM|DITH]  output path (no arg = report + Vctl check)");
     cli_putln("  -- Manual control --");
@@ -883,6 +884,9 @@ static void dispatch(char *line)
         cli_putln(reanchor ? "LC: calibration requested; determine a new anchor."
                           : "LC: calibration requested; retain existing anchor if calibrated.");
         cli_putln("Measures sensitivity and range; saves only if calibration passes.");
+#ifdef GPSDO_PPS_CAPTURE
+        cli_putln("Also measures digital PPS delays at LRV during the same sweep.");
+#endif
         return;
     }
 #endif
@@ -906,6 +910,31 @@ static void dispatch(char *line)
         return;
     }
 #endif
+
+    /* ---- PPL: calibrated digital delays, not live TIM3 captures ---- */
+    if (cli_ieq(verb, "PPL")) {
+        if (arg) { cli_reject("PPL: no argument required."); return; }
+        const PpsTimingCal_t cal = hw_cal_pps_timing();
+        if (!cal.picpps_valid && !cal.utcpps_valid) {
+            cli_putln("Digital PPS timing calibration: unavailable; run LC with digital capture enabled.");
+            return;
+        }
+        char lrv[24], picpps[24], utcpps[24];
+        static char report[240];
+        cli_fmt_fixed(lrv, sizeof(lrv), cal.reference_voltage_v, 4);
+        if (cal.picpps_valid) cli_fmt_fixed(picpps, sizeof(picpps), cal.picpps_delay_ns, 1, true);
+        else snprintf(picpps, sizeof(picpps), "unavailable");
+        if (cal.utcpps_valid) cli_fmt_fixed(utcpps, sizeof(utcpps), cal.utcpps_delay_ns, 1, true);
+        else snprintf(utcpps, sizeof(utcpps), "unavailable");
+        snprintf(report, sizeof(report),
+                 "Digital PPS timing calibration at LRV %s V (%s)\r\n"
+                 "  PICPPS - GPSPPS: %s%s\r\n"
+                 "  UTCPPS - GPSPPS: %s%s",
+                 lrv, cal.saved ? "saved" : "RAM only", picpps, cal.picpps_valid ? " ns" : "",
+                 utcpps, cal.utcpps_valid ? " ns" : "");
+        cli_putln(report);
+        return;
+    }
 
     /* ---- PPD: read-only digital PPS delay ---- */
     if (cli_ieq(verb, "PPD")) {
@@ -1307,7 +1336,10 @@ static void dispatch(char *line)
             else {
                 double v = atof(arg);
                 if (v >= lo && v <= hi) {
-                    if (*fp != (float)v) hw_cal_ltic_clear_timing();
+                    if (*fp != (float)v) {
+                        hw_cal_ltic_clear_timing();
+                        hw_cal_pps_clear();
+                    }
                     *fp = (float)v;
                     cli_puts(lbl); cli_puts("="); cli_putfloat((float)v, 6);
                 }
@@ -1326,7 +1358,10 @@ static void dispatch(char *line)
             double v = atof(arg);
             if (v > 0.0 && v <= 1.0e9) {
                 if (xSemaphoreTake(xCtrlMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-                    if (g_ltic_cal.range_ns != (float)v) hw_cal_ltic_clear_timing();
+                    if (g_ltic_cal.range_ns != (float)v) {
+                        hw_cal_ltic_clear_timing();
+                        hw_cal_pps_clear();
+                    }
                     g_ltic_cal.range_ns = (float)v;
                     xSemaphoreGive(xCtrlMutex);
                     cli_puts("range_ns=");
@@ -1379,7 +1414,10 @@ static void dispatch(char *line)
         } else {
             int v = atoi(arg);
             if (v == -1 || v == 0 || v == 1) {
-                if (g_ltic_cal.polarity != (int8_t)v) hw_cal_ltic_clear_timing();
+                if (g_ltic_cal.polarity != (int8_t)v) {
+                    hw_cal_ltic_clear_timing();
+                    hw_cal_pps_clear();
+                }
                 g_ltic_cal.polarity = (int8_t)v;
                 cli_puts("polarity="); cli_putint(v);
             }

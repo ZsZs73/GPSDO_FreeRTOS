@@ -4,7 +4,7 @@
 #include <math.h>
 #include <stdint.h>
 
-/* Independent LC diagnostic fit. Raw Vphase and raw hardware delay describe
+/* Independent digital fit during LC. Raw Vphase and raw hardware delay describe
  * the same physical interval; correcting only one would distort that
  * relationship. qErr is not needed to fit the physical delay at LRV.
  * Never feed this fit back into the existing analog LC. */

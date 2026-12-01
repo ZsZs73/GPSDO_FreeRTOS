@@ -568,7 +568,7 @@ static void do_calibrate_tune(void)
     g_calib_kind   = CALIB_NONE;
     g_calib_remaining = 0;
     /* Auto-save the hardware fact CT just measured. hw_cal_save() preserves
-     * the already-loaded LTIC and AV calibration in REC_HW_CAL, while the new
+     * the already-loaded LTIC and digital timing calibration in REC_HW_CAL, while the new
      * centred PWM is saved independently as live operating state. */
     const bool plant_saved = hw_cal_save();
     live_store_request_save();  /* CT's new operating PWM is live state. */
@@ -785,8 +785,8 @@ static const char *lc_select_rate(const LcRateTrace &trace, unsigned span,
 }
 
 #ifdef GPSDO_PPS_CAPTURE
-/* Report-only Stage 3 fit; persist measured delays in a separate change
- * after LC hardware validation. No modification of the analog calibration. */
+/* Report each independent digital fit. Valid intercepts are stored with
+ * the analog calibration at the end of the same LC sweep. */
 static __attribute__((noinline)) void lc_report_digital(const LcDigitalFit &fit,
                                                         const char *path)
 {
@@ -1822,19 +1822,48 @@ static __attribute__((noinline)) void do_ltic_calibrate(void)
             if (isfinite(fitted_b) && fabs(fitted_b) > 1e-9)
                 hw_cal_ltic_set_model(cal, fitted_vsat, fabs(phase_rate / fitted_b));
 
+            PpsTimingCal_t pps_cal = {};
+            pps_cal.reference_voltage_v = cal.reference_voltage_v;
 #ifdef GPSDO_PPS_CAPTURE
             // Increasing OCXO frequency advances its PPS; digital delay
             // therefore has the opposite sign to the analog PWM-phase polarity.
             // Both paths fit the final reference voltage independently.
-            lc_report_digital(digital_trace.fit(false, cal.reference_voltage_v,
-                                                cal.ns_per_volt, -detected_polarity), "PICPPS");
-            lc_report_digital(digital_trace.fit(true, cal.reference_voltage_v,
-                                                cal.ns_per_volt, -detected_polarity), "UTCPPS");
+            {
+                const LcDigitalFit fit = digital_trace.fit(false, cal.reference_voltage_v,
+                                                           cal.ns_per_volt, -detected_polarity);
+                lc_report_digital(fit, "PICPPS");
+                if (fit.valid()) {
+                    pps_cal.picpps_delay_ns = (float)fit.delay_ns;
+                    pps_cal.picpps_valid = true;
+                }
+            }
+            {
+                const LcDigitalFit fit = digital_trace.fit(true, cal.reference_voltage_v,
+                                                           cal.ns_per_volt, -detected_polarity);
+                lc_report_digital(fit, "UTCPPS");
+                if (fit.valid()) {
+                    pps_cal.utcpps_delay_ns = (float)fit.delay_ns;
+                    pps_cal.utcpps_valid = true;
+                }
+            }
 #endif
             gpsdo_logf(GPSDO_LOG_INFO, "CAL",
                        "LTIC detector polarity: %d.", (int)cal.polarity);
-            /* Detector calibration and timing model belong only to REC_HW_CAL. */
-            const bool hw_cal_saved = hw_cal_set_ltic(cal) && hw_cal_save();
+            /* The models are logically separate but must be saved together.
+             * Replace both digital results on every passing analog LC, even
+             * if a fit failed or digital capture was not compiled in. A failed
+             * analog LC never reaches this update. */
+            const bool installed = hw_cal_set_lc(cal, pps_cal);
+            const bool hw_cal_saved = installed && hw_cal_save();
+#ifdef GPSDO_PPS_CAPTURE
+            const PpsTimingCal_t current_pps = hw_cal_pps_timing();
+            if (installed && (current_pps.picpps_valid || current_pps.utcpps_valid)) {
+                if (hw_cal_saved)
+                    gpsdo_log_event(GPSDO_LOG_INFO, "CAL", "Digital PPS timing calibration saved.");
+                else
+                    gpsdo_log_event(GPSDO_LOG_WARN, "CAL", "Digital PPS timing calibration available in RAM; saving failed.");
+            }
+#endif
             if (hw_cal_ltic_timing_valid()) {
                 char tau[20], offset[20];
                 cal_fmt_float(tau, sizeof(tau), g_ltic_cal.tau_ns, 1u);
@@ -1850,9 +1879,11 @@ static __attribute__((noinline)) void do_ltic_calibrate(void)
             /* Valid in RAM is enough to operate this boot. A save failure is
              * reported separately and will cause calibration to be retried on
              * the next boot, but it is not a detector-calibration failure. */
-            s_lc_last_passed = hw_cal_ltic_valid();
+            s_lc_last_passed = installed && hw_cal_ltic_valid();
 
-            if (hw_cal_saved)
+            if (!installed)
+                gpsdo_log_event(GPSDO_LOG_ERROR, "CAL", "LTIC calibration result could not be installed.");
+            else if (hw_cal_saved)
                 gpsdo_log_event(GPSDO_LOG_INFO, "CAL",
                                 "LTIC calibration passed and was saved.");
             else
@@ -1904,6 +1935,7 @@ static void handle_lc_failure(void)
     g_ltic_cal.range_ns    = 0.0f;
     g_ltic_cal.polarity    = 0;
     hw_cal_ltic_clear_timing();
+    hw_cal_pps_clear();
 
     gpsdo_log_event(GPSDO_LOG_ERROR, "CAL",
                     "LTIC calibration failed; Algorithms 11-13 are unavailable for this boot.");
