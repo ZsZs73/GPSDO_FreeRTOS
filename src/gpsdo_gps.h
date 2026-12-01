@@ -19,7 +19,7 @@ typedef struct {
 void gpsdo_gps_init(void);
 const gpsdo_gnss_info_t *gpsdo_gps_info(void);
 
-/* Receiver PPS timing request, executed by the GPS task (runtime only). */
+/* GPSPPS timing request, executed by the GPS task (runtime only). */
 bool gpsdo_pps_timing_request(bool query, int32_t relative_ns);
 
 #endif

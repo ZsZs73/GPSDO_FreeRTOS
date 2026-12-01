@@ -21,7 +21,7 @@ constexpr uint32_t COARSE_TOLERANCE_CYCLES = 256u;
 HardwareTimer *s_timer = nullptr;
 uint32_t s_hz = 0, s_ratio = 0, s_window = 0;
 PpsCaptureTracks s_tracks;
-volatile uint32_t s_gps = 0;
+volatile uint32_t s_gpspps = 0;
 volatile uint32_t s_overcaptures = 0, s_faults = 0;
 
 void invalidate_timing() {
@@ -33,9 +33,9 @@ void on_capture(uint8_t ch) {
     const uint32_t entry_cycles = DWT->CYCCNT;
     const uint16_t captured = (uint16_t)(ch == 1 ? TIM3->CCR1 :
                                         ch == 2 ? TIM3->CCR2 : TIM3->CCR3);
-    if (ch == 1) ++s_gps;
-    else if (ch == 2) ++s_tracks.external.edges;
-    else ++s_tracks.internal.edges;
+    if (ch == 1) ++s_gpspps;
+    else if (ch == 2) ++s_tracks.utcpps.edges;
+    else ++s_tracks.picpps.edges;
     const uint32_t over = TIM3->SR & (TIM_SR_CC1OF | TIM_SR_CC2OF | TIM_SR_CC3OF);
     if (over) {
         // Reject ambiguous captures conservatively on both paths. Let each
@@ -63,9 +63,9 @@ void on_capture(uint8_t ch) {
     }
     s_tracks.edge(ch, stamp, s_window, s_ratio, COARSE_TOLERANCE_CYCLES, FRESH_MS);
 }
-void on_gps() { on_capture(1); }
-void on_utc() { on_capture(2); }
-void on_internal() { on_capture(3); }
+void on_gpspps() { on_capture(1); }
+void on_utcpps() { on_capture(2); }
+void on_picpps() { on_capture(3); }
 
 uint32_t tim3_clock_hz() {
     const uint32_t hclk = HAL_RCC_GetHCLKFreq();
@@ -89,8 +89,8 @@ bool gpsdo_pps_capture_begin() {
     s_window = window;
     s_hz = hz;
 
-    static_assert(PIN_PPS_DIGITAL_GPS == PA6 && PIN_PPS_DIGITAL_UTC == PA7 &&
-                  PIN_PPS_DIGITAL_INT == PB0,
+    static_assert(PIN_GPSPPS_TIM3 == PA6 && PIN_UTCPPS_TIM3 == PA7 &&
+                  PIN_PICPPS_TIM3 == PB0,
                   "TIM3 capture uses PA6/PA7/PB0; review GPIO setup if pins change");
     s_timer = new HardwareTimer(TIM3);
     s_timer->setPrescaleFactor(1);
@@ -116,9 +116,9 @@ bool gpsdo_pps_capture_begin() {
     TIM3->CCMR1 &= ~(TIM_CCMR1_IC1F | TIM_CCMR1_IC2F |
                      TIM_CCMR1_IC1PSC | TIM_CCMR1_IC2PSC);
     TIM3->CCMR2 &= ~(TIM_CCMR2_IC3F | TIM_CCMR2_IC3PSC);
-    s_timer->attachInterrupt(1, on_gps);
-    s_timer->attachInterrupt(2, on_utc);
-    s_timer->attachInterrupt(3, on_internal);
+    s_timer->attachInterrupt(1, on_gpspps);
+    s_timer->attachInterrupt(2, on_utcpps);
+    s_timer->attachInterrupt(3, on_picpps);
     s_timer->setInterruptPriority((1u << __NVIC_PRIO_BITS) - 1u, 0);
     s_timer->resume();
     // Only capture interrupts are needed; UIF may remain set harmlessly.
@@ -139,13 +139,13 @@ PpsCaptureStatus gpsdo_pps_capture_status() {
     const uint32_t primask = __get_PRIMASK();
     __disable_irq();
     result.timer_hz = s_hz;
-    result.gps_edges = s_gps;
+    result.gpspps_edges = s_gpspps;
     result.overcaptures = s_overcaptures;
     result.timing_faults = s_faults;
     const uint32_t now_ms = HAL_GetTick();
     s_tracks.expire(now_ms, FRESH_MS);
-    result.external = s_tracks.external.status(now_ms, FRESH_MS);
-    result.internal = s_tracks.internal.status(now_ms, FRESH_MS);
+    result.utcpps = s_tracks.utcpps.status(now_ms, FRESH_MS);
+    result.picpps = s_tracks.picpps.status(now_ms, FRESH_MS);
     __set_PRIMASK(primask);
     return result;
 }
@@ -171,8 +171,8 @@ PpsCaptureMatch gpsdo_pps_capture_match(uint32_t tim2_capture) {
     __disable_irq();
     if (g_pps_ccr3 == tim2_capture) {
         result.timer_hz = s_hz;
-        result.internal_ok = s_tracks.internal.match(epoch, cpu_hz, result.internal_ticks);
-        result.external_ok = s_tracks.external.match(epoch, cpu_hz, result.external_ticks);
+        result.picpps_ok = s_tracks.picpps.match(epoch, cpu_hz, result.picpps_ticks);
+        result.utcpps_ok = s_tracks.utcpps.match(epoch, cpu_hz, result.utcpps_ticks);
     }
     __set_PRIMASK(primask);
     return result;

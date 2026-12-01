@@ -13,11 +13,11 @@ struct PpsCapturePathStatus {
 
 struct PpsCaptureStatus {
     uint32_t timer_hz;
-    uint32_t gps_edges;
+    uint32_t gpspps_edges;
     uint32_t overcaptures;
     uint32_t timing_faults;
-    PpsCapturePathStatus external;  // CH2 - CH1
-    PpsCapturePathStatus internal;  // CH3 - CH1
+    PpsCapturePathStatus utcpps;  // CH2 - CH1
+    PpsCapturePathStatus picpps;  // CH3 - CH1
 };
 
 /* Call after cpu_trace_begin(), before the scheduler starts. */
@@ -28,8 +28,8 @@ PpsCaptureStatus gpsdo_pps_capture_status();
  * resettable frequency-average PPS count. The paths are independent. */
 struct PpsCaptureMatch {
     uint32_t timer_hz;
-    int32_t internal_ticks, external_ticks;
-    bool internal_ok, external_ok;
+    int32_t picpps_ticks, utcpps_ticks;
+    bool picpps_ok, utcpps_ok;
 };
 PpsCaptureMatch gpsdo_pps_capture_match(uint32_t tim2_capture);
 

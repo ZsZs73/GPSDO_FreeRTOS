@@ -742,7 +742,7 @@ static void tp5_timing_step(void)
                 const bool changed = !tp5_equal(before, desired);
                 if (changed) {
                     gpsdo_log_event(GPSDO_LOG_WARN, "GPS",
-                                    "Changing receiver PPS timing may disturb phase lock and require reacquisition.");
+                                    "Changing GPSPPS timing may disturb phase lock and require reacquisition.");
                 }
                 if (!changed || tp5_write_verify(desired, true)) {
                     gpsdo_logf(GPSDO_LOG_INFO, "GPS",

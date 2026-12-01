@@ -322,10 +322,10 @@ static void print_help(void)
     cli_putln("  CT          Calibrate PWM centre + plant gain");
     cli_putln("  T [baud]    GPS tunnel on USB (300s; opt. GPS UART baud for u-center)");
 #ifdef GPSDO_UBX_CONFIG
-    cli_putln("  PPT [ns]    Query or adjust receiver PPS timing (-5000..5000 ns)");
+    cli_putln("  PPT [ns]    Query or adjust GPSPPS timing (-5000..5000 ns)");
 #endif
 #ifdef GPSDO_PPS_CAPTURE
-    cli_putln("  PPD         Show internal and external PPS delay");
+    cli_putln("  PPD         Show PICPPS and UTCPPS delays relative to GPSPPS");
 #ifdef GPSDO_LTIC
     cli_putln("  TLM [PPD [0|1]]  List or configure PPS telemetry");
 #endif
@@ -888,7 +888,7 @@ static void dispatch(char *line)
 #endif
 
 #ifdef GPSDO_UBX_CONFIG
-    /* ---- PPT: receiver PPS timing, relative to startup delay (runtime only) ---- */
+    /* ---- PPT: GPSPPS timing, relative to startup delay (runtime only) ---- */
     if (cli_ieq(verb, "PPT")) {
         long ns = 0;
         if (arg) {
@@ -918,13 +918,13 @@ static void dispatch(char *line)
         cli_fmt_fixed(resolution, sizeof(resolution), 1e9 / pps.timer_hz, 2);
         snprintf(line, sizeof(line), "Digital PPS measurement (%s ns/tick)", resolution);
         cli_putln(line);
-        const PpsCapturePathStatus *paths[] = {&pps.internal, &pps.external};
-        const char *names[] = {"Internal PPS", "External PPSUTC"};
+        const PpsCapturePathStatus *paths[] = {&pps.picpps, &pps.utcpps};
+        const char *names[] = {"PICPPS", "UTCPPS"};
         for (unsigned i = 0; i < 2; ++i) {
             const PpsCapturePathStatus &path = *paths[i];
             if (path.fresh) {
                 cli_fmt_fixed(delay, sizeof(delay), path.delay_ticks * (1e9 / pps.timer_hz), 1, true);
-                snprintf(line, sizeof(line), "  %s - GPS PPS: %s ns (%+ld ticks, age %lu ms)",
+                snprintf(line, sizeof(line), "  %s - GPSPPS: %s ns (%+ld ticks, age %lu ms)",
                          names[i], delay, (long)path.delay_ticks, (unsigned long)path.age_ms);
             } else {
                 snprintf(line, sizeof(line), "  %s: no fresh PPS pair within +/-100 us.", names[i]);
@@ -934,8 +934,8 @@ static void dispatch(char *line)
                      (unsigned long)path.edges, (unsigned long)path.pairs, (unsigned long)path.unpaired);
             cli_putln(line);
         }
-        snprintf(line, sizeof(line), "  GPS edges: %lu; overcaptures: %lu; timing faults: %lu",
-                 (unsigned long)pps.gps_edges, (unsigned long)pps.overcaptures, (unsigned long)pps.timing_faults);
+        snprintf(line, sizeof(line), "  GPSPPS edges: %lu; overcaptures: %lu; timing faults: %lu",
+                 (unsigned long)pps.gpspps_edges, (unsigned long)pps.overcaptures, (unsigned long)pps.timing_faults);
         cli_putln(line);
 #else
         cli_reject("PPD: digital PPS measurement not compiled (GPSDO_PPS_CAPTURE).");

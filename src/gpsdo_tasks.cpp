@@ -127,7 +127,7 @@ ltic_cal_sample_t ltic_cal_sample()
 }
 
 /* ltic_read_fast — read PA1 (the TIC ramp) ~50 µs after the PPS edge, from
- * vFreqRelayTask (which is woken directly by the GPS-PPS ISR). Oversamples
+ * vFreqRelayTask (which is woken directly by the GPSPPS ISR). Oversamples
  * within the one PPS slot, takes the median, applies an outlier/dead-zone
  * gate, and publishes g_ltic_voltage. Crucially it does NOT discharge and
  * NEVER switches the pin to open-drain: the Kaashoek detector self-clears
@@ -1954,14 +1954,14 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
                 if (sample.qerr_ok) {
                     p = sd(buf,p,sample.qerr_ns,1); p = sa(buf,p,"ns");
                 } else p = sa(buf,p,"---");
-                p = sa(buf,p," in=");
-                if (sample.digital.internal_ok && sample.digital.timer_hz) {
-                    p = sd(buf,p,(double)sample.digital.internal_ticks * 1.0e9 /
+                p = sa(buf,p," PICPPS=");
+                if (sample.digital.picpps_ok && sample.digital.timer_hz) {
+                    p = sd(buf,p,(double)sample.digital.picpps_ticks * 1.0e9 /
                                  sample.digital.timer_hz,1); p = sa(buf,p,"ns");
                 } else p = sa(buf,p,"---");
-                p = sa(buf,p," out=");
-                if (sample.digital.external_ok && sample.digital.timer_hz) {
-                    p = sd(buf,p,(double)sample.digital.external_ticks * 1.0e9 /
+                p = sa(buf,p," UTCPPS=");
+                if (sample.digital.utcpps_ok && sample.digital.timer_hz) {
+                    p = sd(buf,p,(double)sample.digital.utcpps_ticks * 1.0e9 /
                                  sample.digital.timer_hz,1); p = sa(buf,p,"ns");
                 } else p = sa(buf,p,"---");
             }

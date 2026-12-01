@@ -100,11 +100,11 @@ struct PpsCapturePairer {
     }
 };
 
-/* Each output has its own pending GPS edge, counters and freshness.
- * Disabling the external output cannot consume the internal GPS edge. */
+/* Each output has its own pending GPSPPS edge, counters and freshness.
+ * Disabling UTCPPS cannot consume the GPSPPS edge needed for PICPPS. */
 struct PpsCaptureTrack {
     PpsCapturePairer pair;
-    PpsCaptureStamp last_gps = {};
+    PpsCaptureStamp last_gpspps = {};
     uint32_t edges = 0, pairs = 0, last_ms = 0;
     int32_t delay = 0;
     bool have_pair = false;
@@ -121,11 +121,11 @@ struct PpsCaptureTrack {
 
     void edge(uint8_t ch, const PpsCaptureStamp &stamp, uint32_t window,
               uint32_t ratio, uint32_t tolerance) {
-        // pair.first is the GPS candidate if the output callback arrives
-        // second. Preserve the actual GPS stamp, not the last callback time.
-        const PpsCaptureStamp gps = ch == 1 ? stamp : pair.first;
+        // pair.first is the GPSPPS candidate if the output callback arrives
+        // second. Preserve the actual GPSPPS stamp, not the last callback time.
+        const PpsCaptureStamp gpspps = ch == 1 ? stamp : pair.first;
         if (pair.edge(ch, stamp, window, ratio, tolerance, delay)) {
-            last_gps = gps;
+            last_gpspps = gpspps;
             ++pairs;
             last_ms = stamp.ms;
             have_pair = true;
@@ -134,7 +134,7 @@ struct PpsCaptureTrack {
 
     bool match(const PpsCaptureEpoch &epoch, uint32_t cpu_hz,
                int32_t &ticks) const {
-        if (!have_pair || !pps_capture_same_epoch(last_gps, epoch, cpu_hz))
+        if (!have_pair || !pps_capture_same_epoch(last_gpspps, epoch, cpu_hz))
             return false;
         ticks = delay;
         return true;
@@ -148,22 +148,22 @@ struct PpsCaptureTrack {
 };
 
 struct PpsCaptureTracks {
-    PpsCaptureTrack external, internal;
+    PpsCaptureTrack utcpps, picpps;
 
     void edge(uint8_t ch, const PpsCaptureStamp &stamp, uint32_t window,
               uint32_t ratio, uint32_t tolerance, uint32_t fresh_ms) {
         expire(stamp.ms, fresh_ms);
-        if (ch == 1 || ch == 2) external.edge(ch, stamp, window, ratio, tolerance);
-        if (ch == 1 || ch == 3) internal.edge(ch == 1 ? 1 : 2, stamp, window, ratio, tolerance);
+        if (ch == 1 || ch == 2) utcpps.edge(ch, stamp, window, ratio, tolerance);
+        if (ch == 1 || ch == 3) picpps.edge(ch == 1 ? 1 : 2, stamp, window, ratio, tolerance);
     }
 
     void invalidate() {
-        external.invalidate();
-        internal.invalidate();
+        utcpps.invalidate();
+        picpps.invalidate();
     }
 
     void expire(uint32_t now_ms, uint32_t fresh_ms) {
-        external.expire(now_ms, fresh_ms);
-        internal.expire(now_ms, fresh_ms);
+        utcpps.expire(now_ms, fresh_ms);
+        picpps.expire(now_ms, fresh_ms);
     }
 };

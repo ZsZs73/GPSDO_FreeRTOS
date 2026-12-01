@@ -9,8 +9,8 @@ constexpr uint32_t hz = 96000000u;
 constexpr double tick_ns = 1.0e9 / hz;
 using Trace = LcDigitalTrace<300>;
 
-PpsLticSyncSample sample(uint32_t seq, float voltage, double in_ns, double out_ns,
-                         bool out_ok = true) {
+PpsLticSyncSample sample(uint32_t seq, float voltage, double picpps_ns, double utcpps_ns,
+                         bool utcpps_ok = true) {
     PpsLticSyncSample s = {};
     s.sequence = seq;
     s.sampled_ms = seq * 1000u;
@@ -18,23 +18,23 @@ PpsLticSyncSample sample(uint32_t seq, float voltage, double in_ns, double out_n
     s.voltage_ok = true;
     // qErr deliberately absent: the fit uses raw physical measurements.
     s.digital.timer_hz = hz;
-    s.digital.internal_ok = true;
-    s.digital.external_ok = out_ok;
-    s.digital.internal_ticks = (int32_t)lround(in_ns / tick_ns);
-    s.digital.external_ticks = (int32_t)lround(out_ns / tick_ns);
+    s.digital.picpps_ok = true;
+    s.digital.utcpps_ok = utcpps_ok;
+    s.digital.picpps_ticks = (int32_t)lround(picpps_ns / tick_ns);
+    s.digital.utcpps_ticks = (int32_t)lround(utcpps_ns / tick_ns);
     return s;
 }
 
-void populate(Trace &trace, double slope = sensitivity, bool out_ok = true,
-              double internal_ref = 1145.0, double external_ref = 1148.0,
+void populate(Trace &trace, double slope = sensitivity, bool utcpps_ok = true,
+              double picpps_ref = 1145.0, double utcpps_ref = 1148.0,
               bool outlier = false) {
     trace.reset();
     // Quantized samples over the full transit, including the local window.
     for (unsigned i = 0; i < 161; ++i) {
         const float v = (float)(reference_v + ((int)i - 80) * 0.008);
         const double x = v - reference_v;
-        auto s = sample(i + 1, v, internal_ref + slope*x,
-                        external_ref + slope*x + (outlier && i == 80 ? 100.0 : 0.0), out_ok);
+        auto s = sample(i + 1, v, picpps_ref + slope*x,
+                        utcpps_ref + slope*x + (outlier && i == 80 ? 100.0 : 0.0), utcpps_ok);
         trace.add(s, s.sequence, s.voltage, s.sampled_ms + 25u);
     }
 }
@@ -43,12 +43,12 @@ void populate(Trace &trace, double slope = sensitivity, bool out_ok = true,
 int main() {
     Trace trace;
     populate(trace);
-    auto in = trace.fit(false, reference_v, sensitivity, +1);
-    auto out = trace.fit(true, reference_v, sensitivity, +1);
-    assert(in.valid() && out.valid());
-    assert(in.n == 25 && out.n == 25);
-    assert(fabs(in.delay_ns - 1145.0) < 2.0 && fabs(out.delay_ns - 1148.0) < 2.0);
-    assert(fabs(in.slope_ns_v - sensitivity) < 30.0 && in.rms_ns < tick_ns);
+    auto picpps = trace.fit(false, reference_v, sensitivity, +1);
+    auto utcpps = trace.fit(true, reference_v, sensitivity, +1);
+    assert(picpps.valid() && utcpps.valid());
+    assert(picpps.n == 25 && utcpps.n == 25);
+    assert(fabs(picpps.delay_ns - 1145.0) < 2.0 && fabs(utcpps.delay_ns - 1148.0) < 2.0);
+    assert(fabs(picpps.slope_ns_v - sensitivity) < 30.0 && picpps.rms_ns < tick_ns);
 
     // Independent OCXO sweep plus GPS edge jitter: the same physical
     // delay change must appear in both raw Vphase and raw TIM3 captures.
@@ -70,12 +70,12 @@ int main() {
         mixed_qerr.add(s, s.sequence, s.voltage, s.sampled_ms);
     }
     for (unsigned path = 0; path < 2; ++path) {
-        const bool external = path != 0;
-        const auto a = no_qerr.fit(external, reference_v, sensitivity, +1);
-        const auto b = with_qerr.fit(external, reference_v, sensitivity, +1);
-        const auto c = mixed_qerr.fit(external, reference_v, sensitivity, +1);
+        const bool utcpps = path != 0;
+        const auto a = no_qerr.fit(utcpps, reference_v, sensitivity, +1);
+        const auto b = with_qerr.fit(utcpps, reference_v, sensitivity, +1);
+        const auto c = mixed_qerr.fit(utcpps, reference_v, sensitivity, +1);
         assert(a.valid() && b.valid() && c.valid());
-        assert(fabs(a.delay_ns - (external ? 1148.0 : 1145.0)) < 2.0);
+        assert(fabs(a.delay_ns - (utcpps ? 1148.0 : 1145.0)) < 2.0);
         assert(fabs(a.slope_ns_v - sensitivity) < 30.0);
         assert(a.n == b.n && a.n == c.n);
         assert(a.delay_ns == b.delay_ns && a.delay_ns == c.delay_ns);
@@ -84,12 +84,12 @@ int main() {
         assert(a.peak_ns == b.peak_ns && a.peak_ns == c.peak_ns);
     }
 
-    // Missing external PPS does not prevent internal calibration.
+    // Missing UTCPPS does not prevent PICPPS calibration.
     populate(trace, sensitivity, false);
     assert(trace.fit(false, reference_v, sensitivity, +1).valid());
     assert(!trace.fit(true, reference_v, sensitivity, +1).valid());
 
-    // Independent bad external fit cannot invalidate the internal result.
+    // A bad UTCPPS fit cannot invalidate the PICPPS result.
     populate(trace, sensitivity, true, 1145.0, 1148.0, true);
     assert(trace.fit(false, reference_v, sensitivity, +1).valid());
     assert(!trace.fit(true, reference_v, sensitivity, +1).valid());
@@ -97,8 +97,8 @@ int main() {
     // Both signs are supported, and the analog polarity and magnitude
     // constrain the fit rather than being used to compute its intercept.
     populate(trace, -sensitivity, true, -500.0, -497.0);
-    in = trace.fit(false, reference_v, sensitivity, -1);
-    assert(in.valid() && fabs(in.delay_ns + 500.0) < 2.0);
+    picpps = trace.fit(false, reference_v, sensitivity, -1);
+    assert(picpps.valid() && fabs(picpps.delay_ns + 500.0) < 2.0);
     assert(!trace.fit(false, reference_v, sensitivity, +1).valid());
     populate(trace, sensitivity * 1.5);
     assert(!trace.fit(false, reference_v, sensitivity, +1).valid());
@@ -142,7 +142,7 @@ int main() {
     s.sequence = 0; s.sampled_ms = 1000u;
     trace.add(s, 0, s.voltage, 1000u);
     assert(trace.n == 2);
-    s.sequence = 1; s.digital.internal_ticks = 20000; s.digital.external_ok = false;
+    s.sequence = 1; s.digital.picpps_ticks = 20000; s.digital.utcpps_ok = false;
     trace.add(s, 1, s.voltage, 1000u);
     assert(trace.n == 2);
     puts("LC digital timing fit tests passed");

@@ -243,16 +243,16 @@ extern "C" {
 #define GPSDO_SERIAL2_LINE_GAP_MS      0u
 
 /* ── Pin definitions ─────────────────────────────────────────────────── */
-#define PIN_PPSUTC_EN    PC13  /* Active high output gate; held high for now */
+#define PIN_UTCPPS_EN    PC13  /* Active high output gate; held high for now */
 #define PIN_ALARM_LED   PB8
 #define PIN_VCTL_PWM     PB9
 #define PIN_VCTL_ADC     PB1
 #define PIN_VCC_DIV2     PA0
 #define PIN_OCXO_ETR     PA15
-#define PIN_PPS_CAPTURE  PB10
-#define PIN_PPS_DIGITAL_GPS PA6  /* TIM3 CH1: physical receiver PPS */
-#define PIN_PPS_DIGITAL_UTC PA7  /* TIM3 CH2: PPSUTC after output gate */
-#define PIN_PPS_DIGITAL_INT PB0  /* TIM3 CH3: PPSUTC before output gate */
+#define PIN_GPSPPS_TIM2  PB10 /* TIM2 CH3: GPSPPS */
+#define PIN_GPSPPS_TIM3  PA6  /* TIM3 CH1: GPSPPS */
+#define PIN_UTCPPS_TIM3  PA7  /* TIM3 CH2: UTCPPS after output gate */
+#define PIN_PICPPS_TIM3  PB0  /* TIM3 CH3: PICPPS before output gate */
 #define PIN_TEST_2KHZ    PB5
 #define PIN_PICDIV_ARM   PB3
 #define PIN_BT_RX        PA3   /* Bluetooth UART (Serial2) RX — module TX  */

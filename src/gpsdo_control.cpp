@@ -1122,7 +1122,7 @@ static __attribute__((noinline)) void do_ltic_calibrate(void)
      * DSO captures, EEVblog msg4111609):
      *
      *   The 74HC74 pair emits a PULSE whose width equals the phase interval
-     *   between the GPS-PPS edge and the picDIV-PPS edge. That pulse charges
+     *   between the GPSPPS edge and the PICPPS edge. That pulse charges
      *   C13 (1 nF) through D2+R8 (1 kΩ, τ≈1 µs) — the scope shows 0→1.75 V
      *   in ~600 ns. Vphase is sampled on the ramp PEAK ~300 µs after each
      *   PPS edge (ltic_read_fast in vFreqRelayTask); the cap self-clears
@@ -1169,7 +1169,7 @@ static __attribute__((noinline)) void do_ltic_calibrate(void)
      * the LTIC ramp.  avg100 is adequate for steering toward the desired
      * sweep rate, but its 0.01 Hz grid is 1 ns/s at 10 MHz — too coarse for
      * the final ns/V calibration.  fcount64 is the cumulative TIM2 count at
-     * GPS PPS; differencing it over the whole transit gives one-count
+     * GPSPPS; differencing it over the whole transit gives one-count
      * resolution over the complete measurement interval. */
     double ramp_endpoint_rate = 0.0;
     static LcRateTrace rate_trace;
@@ -1265,7 +1265,7 @@ static __attribute__((noinline)) void do_ltic_calibrate(void)
     }
 
     /* Refine the sweep rate from the raw cumulative counter over the complete
-     * ramp.  The two snapshots refer to GPS-PPS capture points, so dividing
+     * ramp.  The two snapshots refer to GPSPPS capture points, so dividing
      * their count difference by the PPS difference gives the true average
      * OCXO frequency over exactly that interval. */
     uint64_t ramp_count1 = 0;
@@ -1827,9 +1827,9 @@ static __attribute__((noinline)) void do_ltic_calibrate(void)
             // therefore has the opposite sign to the analog PWM-phase polarity.
             // Both paths fit the final reference voltage independently.
             lc_report_digital(digital_trace.fit(false, cal.reference_voltage_v,
-                                                cal.ns_per_volt, -detected_polarity), "internal PPS");
+                                                cal.ns_per_volt, -detected_polarity), "PICPPS");
             lc_report_digital(digital_trace.fit(true, cal.reference_voltage_v,
-                                                cal.ns_per_volt, -detected_polarity), "external PPSUTC");
+                                                cal.ns_per_volt, -detected_polarity), "UTCPPS");
 #endif
             gpsdo_logf(GPSDO_LOG_INFO, "CAL",
                        "LTIC detector polarity: %d.", (int)cal.polarity);
@@ -2049,7 +2049,7 @@ static void do_warmup(void)
 
 /* ---- Control task ----------------------------------------------------- */
 #ifdef GPSDO_PICDIV
-/* Automatic reference recovery normally preserves the running PPSUTC.
+/* Automatic reference recovery normally preserves the running PICPPS.
  * Algorithm 0 has no phase loop, so after a recovered reference it gets
  * one delayed picDIV re-arm, but only after frequency has re-qualified.
  *
@@ -2409,7 +2409,7 @@ void vControlTask(void *pvParameters)
                     }
 
 #ifdef GPSDO_PICDIV
-                    /* Preserve PPSUTC for phase-capable algorithms. Algorithm 0
+                    /* Preserve PICPPS for phase-capable algorithms. Algorithm 0
                      * cannot steer phase, so queue one re-arm after its frequency
                      * has met the normal FLCK entry condition. */
                     s_algo0_rearm_pending = (active_algo == 0u);
@@ -2480,7 +2480,7 @@ void vControlTask(void *pvParameters)
 #ifdef GPSDO_PICDIV
             /* Algorithm 0 post-recovery re-arm.
              *
-             * Do not reset PPSUTC merely because GPS returned. First let the
+             * Do not reset PICPPS merely because GPS returned. First let the
              * frequency-only controller recover the OCXO. Arm once only after:
              *   - Algorithm 0 is still selected,
              *   - holdover is no longer active,
@@ -2524,7 +2524,7 @@ void vControlTask(void *pvParameters)
                             s_algo0_freq_good_since_ms = 0u;
                             gpsdo_log_event(
                                 GPSDO_LOG_INFO, "PICDIV",
-                                "Algorithm 0 frequency recovered; re-synchronizing PPSUTC.");
+                                "Algorithm 0 frequency recovered; re-synchronizing PICPPS.");
                         }
                     } else {
                         s_algo0_freq_good_since_ms = 0u;

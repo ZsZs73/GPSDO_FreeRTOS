@@ -48,6 +48,7 @@ Once calibrated, the GPSDO is designed to operate largely automatically. Startup
 | `GPSPPS` | Physical 1 PPS from the GPS receiver |
 | `PICPPS` | OCXO-derived 1 PPS from picDIV, before the output gate; used by LTIC |
 | `UTCPPS` | PICPPS after the output gate, at the front-panel BNC; intended UTC timing output |
+| `UTCPPS_EN` | Active-high output gate enable on PC13; independent of TIM3 |
 | `qErr` | GPSPPS quantization/sawtooth correction |
 | `dph` | current corrected instantaneous phase sample |
 | `phase` | filtered/estimated phase used by the active algorithm |
@@ -1221,7 +1222,7 @@ The value in the example is not a universal correction. Verify the actual UTCPPS
 
 #### PPS delay measurement (PPD)
 
-`PPD` shows two independent raw delays relative to GPSPPS: PICPPS (before the output gate) and UTCPPS (after it). The current CLI labels these `Internal PPS - GPS PPS` and `External PPSUTC - GPS PPS`, respectively. Positive means PICPPS or UTCPPS arrives later than GPSPPS. Each path reports its own measurement age and capture counters; missing or out-of-range pulses (outside ±100 µs) do not produce a fresh pair. Resolution is approximately 10.42 ns at 96 MHz, not a guarantee of absolute accuracy.
+`PPD` shows two independent raw delays relative to GPSPPS: PICPPS (before the output gate) and UTCPPS (after it). The CLI labels these `PICPPS - GPSPPS` and `UTCPPS - GPSPPS`, respectively. Positive means PICPPS or UTCPPS arrives later than GPSPPS. Each path reports its own measurement age and capture counters; missing or out-of-range pulses (outside ±100 µs) do not produce a fresh pair. Resolution is approximately 10.42 ns at 96 MHz, not a guarantee of absolute accuracy.
 
 Digital PPS measurement requires the `GPSDO_PPS_CAPTURE` compile-time option and the following hardware connections:
 
@@ -1233,7 +1234,7 @@ Digital PPS measurement requires the `GPSDO_PPS_CAPTURE` compile-time option and
 
 PA6 may share the existing GPSPPS connection at PB10 after its 100 Ω resistor. Use short wires, verify input voltage limits and common ground, and leave PA1 (LTIC) unchanged. Do not drive the inputs while the MCU is unpowered. Series resistors do not provide voltage protection.
 
-PC13 (`PPSUTC_EN` in firmware) is the active-high UTCPPS output gate enable. Firmware drives it high at startup, even when digital capture is disabled. The blue LED is active-low: off means the gate is enabled, on means it is inhibited. The previous heartbeat and fault blink are removed. Automatic output gating is not implemented yet; the existing picDIV startup sequence is unchanged.
+PC13 (`PIN_UTCPPS_EN` in firmware) is the active-high UTCPPS output gate enable. Firmware drives it high at startup, even when digital capture is disabled. The blue LED is active-low: off means the gate is enabled, on means it is inhibited. The previous heartbeat and fault blink are removed. Automatic output gating is not implemented yet; the existing picDIV startup sequence is unchanged.
 
 Running `PPD` does not change `LC`, `PPT` or the discipline loop. It measures the relative board delay, not absolute UTC alignment. The reported digital delays are raw; qErr is not subtracted.
 
@@ -1251,10 +1252,10 @@ TLM PPD 0   Disable synchronized PPS reporting
 Reporting is off after every reboot and does not change measurement or calibration. Use `RH` and `RR` if reports are tab-delimited or paused. When enabled, the additional line looks like:
 
 ```text
-PPSsync: seq=573 V=1.9710V qErr=4.4ns in=1177.1ns out=1177.1ns
+PPSsync: seq=573 V=1.9710V qErr=4.4ns PICPPS=1177.1ns UTCPPS=1177.1ns
 ```
 
-`seq` identifies the LTIC acquisition (deduplicate repeated sequence numbers within a boot). `V` is the accepted LTIC voltage, `qErr` is its latched receiver correction, and `in` and `out` are the raw PICPPS and UTCPPS delays relative to the same GPSPPS pulse. `---` means the corresponding value was unavailable or could not be matched. Held or invalid voltages are not reported as new measurements. Tab-delimited telemetry is unchanged.
+`seq` identifies the LTIC acquisition (deduplicate repeated sequence numbers within a boot). `V` is the accepted LTIC voltage, `qErr` is its latched receiver correction, and `PICPPS` and `UTCPPS` are the raw PICPPS and UTCPPS delays relative to the same GPSPPS pulse. `---` means the corresponding value was unavailable or could not be matched. Held or invalid voltages are not reported as new measurements. Tab-delimited telemetry is unchanged.
 
 ### 15.6 Holdover
 

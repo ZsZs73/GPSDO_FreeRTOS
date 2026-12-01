@@ -18,7 +18,7 @@ struct LcDigitalFit {
 template <unsigned Capacity> struct LcDigitalTrace {
     // TIM3's pair window is less than 16384 ticks; reserve INT16_MIN for
     // a missing path. One shared voltage and clock keep the buffer compact.
-    struct Point { float voltage; int16_t internal, external; };
+    struct Point { float voltage; int16_t picpps, utcpps; };
     Point points[Capacity];
     unsigned n;
     uint32_t hz, last_sequence;
@@ -38,16 +38,16 @@ template <unsigned Capacity> struct LcDigitalTrace {
         const auto ticks = [](bool ok, int32_t t) -> int16_t {
             return ok && t > -16384 && t < 16384 ? (int16_t)t : INT16_MIN;
         };
-        const int16_t in = ticks(s.digital.internal_ok, s.digital.internal_ticks);
-        const int16_t out = ticks(s.digital.external_ok, s.digital.external_ticks);
-        if (in == INT16_MIN && out == INT16_MIN) return;
+        const int16_t picpps = ticks(s.digital.picpps_ok, s.digital.picpps_ticks);
+        const int16_t utcpps = ticks(s.digital.utcpps_ok, s.digital.utcpps_ticks);
+        if (picpps == INT16_MIN && utcpps == INT16_MIN) return;
         if (hz && hz != s.digital.timer_hz) { clock_changed = true; return; }
         hz = s.digital.timer_hz;
         last_sequence = sequence;
-        points[n++] = {voltage, in, out};
+        points[n++] = {voltage, picpps, utcpps};
     }
 
-    LcDigitalFit fit(bool external, double reference_v, double analog_ns_v,
+    LcDigitalFit fit(bool utcpps, double reference_v, double analog_ns_v,
                      int expected_sign) const {
         LcDigitalFit r = {};
         if (clock_changed) { r.fault = "timer clock changed"; return r; }
@@ -61,13 +61,13 @@ template <unsigned Capacity> struct LcDigitalTrace {
         double sx = 0, sy = 0, lo = 0, hi = 0;
         const auto local = [&](const Point &p) {
             return fabs((double)p.voltage - reference_v) <= window &&
-                   (external ? p.external : p.internal) != INT16_MIN;
+                   (utcpps ? p.utcpps : p.picpps) != INT16_MIN;
         };
         for (unsigned i = 0; i < n; ++i) {
             const Point &p = points[i];
             if (!local(p)) continue;
             const double x = p.voltage - reference_v;
-            const double y = (external ? p.external : p.internal) * tick_ns;
+            const double y = (utcpps ? p.utcpps : p.picpps) * tick_ns;
             sx += x; sy += y; ++r.n;
             if (x < 0) ++r.below;
             if (x > 0) ++r.above;
@@ -82,7 +82,7 @@ template <unsigned Capacity> struct LcDigitalTrace {
             const Point &p = points[i];
             if (!local(p)) continue;
             const double x = p.voltage - reference_v - mx;
-            const double y = (external ? p.external : p.internal) * tick_ns - my;
+            const double y = (utcpps ? p.utcpps : p.picpps) * tick_ns - my;
             xx += x*x; xy += x*y;
         }
         if (xx <= 0) { r.fault = "no local voltage variation"; return r; }
@@ -92,7 +92,7 @@ template <unsigned Capacity> struct LcDigitalTrace {
         for (unsigned i = 0; i < n; ++i) {
             const Point &p = points[i];
             if (!local(p)) continue;
-            const double y = (external ? p.external : p.internal) * tick_ns;
+            const double y = (utcpps ? p.utcpps : p.picpps) * tick_ns;
             const double e = y - r.delay_ns - r.slope_ns_v * (p.voltage - reference_v);
             sse += e*e; r.peak_ns = fmax(r.peak_ns, fabs(e));
         }

@@ -135,10 +135,10 @@ extern "C" void vApplicationMallocFailedHook(void)
 
 void setup()
 {
-    /* PC13 is now PPSUTC_EN, not a heartbeat/fault LED. Preload the
+    /* PC13 is now UTCPPS_EN, not a heartbeat/fault LED. Preload the
      * output latch before enabling the driver to avoid a low-going glitch.
      * Keep the gate enabled independently of capture and discipline state. */
-    static_assert(PIN_PPSUTC_EN == PC13, "Review PPSUTC gate GPIO setup");
+    static_assert(PIN_UTCPPS_EN == PC13, "Review UTCPPS gate GPIO setup");
     __HAL_RCC_GPIOC_CLK_ENABLE();
     GPIOC->BSRR = GPIO_PIN_13;
     GPIO_InitTypeDef gate = {};
@@ -340,7 +340,7 @@ void setup()
      * calling xQueueSendFromISR(NULL,...) causes an immediate hard fault.
      * Timers are started after all RTOS objects exist (see below). */
     HardwareTimer *FreqTim = new HardwareTimer(TIM2);
-    FreqTim->setMode(3, TIMER_INPUT_CAPTURE_RISING, PIN_PPS_CAPTURE);
+    FreqTim->setMode(3, TIMER_INPUT_CAPTURE_RISING, PIN_GPSPPS_TIM2);
     TIM2->ARR = 0xFFFFFFFF;
     FreqTim->attachInterrupt(Timer2_Overflow_ISR);
     FreqTim->attachInterrupt(3, Timer2_Capture_ISR);

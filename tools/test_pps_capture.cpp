@@ -72,22 +72,22 @@ int main() {
     tracks.edge(1, stamp(100000, 100), window, 1, tolerance, fresh);
     tracks.edge(3, stamp(100100, 100), window, 1, tolerance, fresh);
     tracks.edge(2, stamp(100101, 100), window, 1, tolerance, fresh);
-    assert(tracks.internal.pairs == 1 && tracks.internal.delay == 100);
-    assert(tracks.external.pairs == 1 && tracks.external.delay == 101);
-    // External output absent: internal captures still work; stale external
+    assert(tracks.picpps.pairs == 1 && tracks.picpps.delay == 100);
+    assert(tracks.utcpps.pairs == 1 && tracks.utcpps.delay == 101);
+    // UTCPPS absent: PICPPS captures still work; stale UTCPPS
     // state and pending edge eventually expire. Re-enable independently.
     tracks.edge(1, stamp(96100000, 1100), window, 1, tolerance, fresh);
     tracks.edge(3, stamp(96100101, 1100), window, 1, tolerance, fresh);
     tracks.expire(1601, fresh);
-    assert(tracks.internal.status(1601, fresh).fresh);
-    assert(!tracks.external.status(1601, fresh).fresh);
-    assert(tracks.external.pair.channel == 0 && tracks.external.pair.rejected == 1);
+    assert(tracks.picpps.status(1601, fresh).fresh);
+    assert(!tracks.utcpps.status(1601, fresh).fresh);
+    assert(tracks.utcpps.pair.channel == 0 && tracks.utcpps.pair.rejected == 1);
     tracks.edge(1, stamp(192100000, 2100), window, 1, tolerance, fresh);
     tracks.edge(2, stamp(192100110, 2100), window, 1, tolerance, fresh);
     tracks.edge(3, stamp(192100109, 2100), window, 1, tolerance, fresh);
-    assert(tracks.internal.pairs == 3 && tracks.external.pairs == 2);
+    assert(tracks.picpps.pairs == 3 && tracks.utcpps.pairs == 2);
     tracks.invalidate();
-    assert(!tracks.external.status(2100, fresh).fresh && !tracks.internal.status(2100, fresh).fresh);
+    assert(!tracks.utcpps.status(2100, fresh).fresh && !tracks.picpps.status(2100, fresh).fresh);
     // Cross-timer matching: TIM2 is a full 32-bit 10 MHz counter. The
     // two outputs must retain the actual GPS stamp even when the output
     // callback arrives before the GPS callback.
@@ -99,22 +99,22 @@ int main() {
     sync.edge(3, stamp(100099, 100), window, 1, tolerance, fresh);
     assert(pps_capture_tim2_epoch(50000, 51000, 109600, 101, ref_hz, cpu_hz, epoch));
     assert(epoch.cycles == 100000);
-    assert(sync.internal.match(epoch, cpu_hz, delay) && delay == 99);
-    assert(sync.external.match(epoch, cpu_hz, delay) && delay == 100);
+    assert(sync.picpps.match(epoch, cpu_hz, delay) && delay == 99);
+    assert(sync.utcpps.match(epoch, cpu_hz, delay) && delay == 100);
     // The full-wrap alias cannot be accepted by the independent TIM2 epoch.
     epoch.cycles += 65536u;
-    assert(!sync.internal.match(epoch, cpu_hz, delay));
+    assert(!sync.picpps.match(epoch, cpu_hz, delay));
     // A DWT alias with a stale millisecond stamp must also be rejected.
     epoch = {100000, 44840};
-    assert(!sync.external.match(epoch, cpu_hz, delay));
-    // New GPS event with no external edge: no reuse of the previous result.
+    assert(!sync.utcpps.match(epoch, cpu_hz, delay));
+    // New GPSPPS event with no UTCPPS edge: no reuse of the previous result.
     sync.edge(1, stamp(96100000, 1100), window, 1, tolerance, fresh);
     sync.edge(3, stamp(96100102, 1100), window, 1, tolerance, fresh);
     epoch = {96100000, 1100};
-    assert(sync.internal.match(epoch, cpu_hz, delay) && delay == 102);
-    assert(!sync.external.match(epoch, cpu_hz, delay));
+    assert(sync.picpps.match(epoch, cpu_hz, delay) && delay == 102);
+    assert(!sync.utcpps.match(epoch, cpu_hz, delay));
     sync.invalidate();
-    assert(!sync.internal.match(epoch, cpu_hz, delay));
+    assert(!sync.picpps.match(epoch, cpu_hz, delay));
     // Wrap TIM2, DWT and milliseconds; the signed delay is still from CCR.
     PpsCaptureTracks wrapped;
     wrapped.edge(1, stamp(UINT32_MAX - 100, UINT32_MAX), window, 1, tolerance, fresh);
@@ -122,7 +122,7 @@ int main() {
     assert(pps_capture_tim2_epoch(UINT32_MAX - 49, 50, 859, 0,
                                   ref_hz, cpu_hz, epoch));
     assert(epoch.cycles == UINT32_MAX - 100);
-    assert(wrapped.internal.match(epoch, cpu_hz, delay) && delay == 5);
+    assert(wrapped.picpps.match(epoch, cpu_hz, delay) && delay == 5);
     // A late analog acquisition must be rejected, even if its modulo
     // timestamp looks plausible; clocks and offsets cannot be zero.
     assert(!pps_capture_tim2_epoch(0, 100001, 0, 0, ref_hz, cpu_hz, epoch));
