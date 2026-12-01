@@ -326,6 +326,9 @@ static void print_help(void)
 #endif
 #ifdef GPSDO_PPS_CAPTURE
     cli_putln("  PPD         Show internal and external PPS delay");
+#ifdef GPSDO_LTIC
+    cli_putln("  TLM [PPD [0|1]]  List or configure PPS telemetry");
+#endif
 #endif
     cli_putln("  SP <n>      Set PWM DAC directly (1-65535)");
     cli_putln("  DAC [PWM|DITH]  output path (no arg = report + Vctl check)");
@@ -936,6 +939,36 @@ static void dispatch(char *line)
         cli_putln(line);
 #else
         cli_reject("PPD: digital PPS measurement not compiled (GPSDO_PPS_CAPTURE).");
+#endif
+        return;
+    }
+
+    /* ---- TLM: optional telemetry sections ---- */
+    if (cli_ieq(verb, "TLM")) {
+        char *section = arg;
+        char *value = NULL;
+        if (section) {
+            char *sep = strchr(section, ' ');
+            if (sep) {
+                *sep = '\0';
+                value = sep + 1;
+                while (*value == ' ') ++value;
+                if (!*value) value = NULL;
+            }
+            if (!cli_ieq(section, "PPD") ||
+                (value && !cli_ieq(value, "0") && !cli_ieq(value, "1"))) {
+                cli_reject("TLM: use TLM [PPD [0|1]].");
+                return;
+            }
+        }
+#if defined(GPSDO_LTIC) && defined(GPSDO_PPS_CAPTURE)
+        if (value) gpsdo_pps_sync_report_set(cli_ieq(value, "1"));
+        cli_putln(gpsdo_pps_sync_report_enabled()
+                  ? "PPD telemetry: enabled."
+                  : "PPD telemetry: disabled.");
+#else
+        if (section) cli_reject("TLM PPD: requires LTIC and digital PPS capture.");
+        else cli_putln("No optional telemetry sections available.");
 #endif
         return;
     }

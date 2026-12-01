@@ -7,6 +7,8 @@
 #include <Arduino.h>
 #include "stm32f4xx_hal.h"
 
+extern volatile uint32_t g_pps_ccr3;  // published by the existing TIM2 ISR
+
 namespace {
 constexpr uint32_t COUNTER_PERIOD = 65536u;
 constexpr uint32_t WINDOW_US = 100u;
@@ -147,7 +149,36 @@ PpsCaptureStatus gpsdo_pps_capture_status() {
     __set_PRIMASK(primask);
     return result;
 }
+PpsCaptureMatch gpsdo_pps_capture_match(uint32_t tim2_capture) {
+    PpsCaptureMatch result = {};
+    if (!s_hz) return result;
+    const uint32_t cpu_hz = s_hz * s_ratio;
+    // Never read TIM2->CCR3 here: doing so could clear its capture flag.
+    // Bracket the free-running counter with DWT reads and verify that the
+    // ISR-published TIM2 capture still belongs to the voltage being sampled.
+    const uint32_t before = DWT->CYCCNT;
+    const uint32_t counter = TIM2->CNT;
+    const uint32_t after = DWT->CYCCNT;
+    const uint32_t now_ms = HAL_GetTick();
+    PpsCaptureEpoch epoch;
+    if (after - before > COARSE_TOLERANCE_CYCLES ||
+        !pps_capture_tim2_epoch(tim2_capture, counter,
+                                before + (after - before) / 2u, now_ms,
+                                BASE_FREQ, cpu_hz, epoch)) return result;
+    // Short atomic snapshot of both independent pair results. A new PPS
+    // arriving before the snapshot invalidates this attempt, not discipline.
+    const uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    if (g_pps_ccr3 == tim2_capture) {
+        result.timer_hz = s_hz;
+        result.internal_ok = s_tracks.internal.match(epoch, cpu_hz, result.internal_ticks);
+        result.external_ok = s_tracks.external.match(epoch, cpu_hz, result.external_ticks);
+    }
+    __set_PRIMASK(primask);
+    return result;
+}
 #else
 bool gpsdo_pps_capture_begin() { return false; }
 PpsCaptureStatus gpsdo_pps_capture_status() { return {}; }
+PpsCaptureMatch gpsdo_pps_capture_match(uint32_t) { return {}; }
 #endif

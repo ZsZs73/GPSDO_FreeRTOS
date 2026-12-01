@@ -1188,6 +1188,7 @@ Algorithms 11-13 are rejected if LTIC calibration is not valid.
 AP          Request picDIV synchronization (temporarily interrupts PPSUTC)
 PPT [ns]    Query or adjust GPS receiver PPS timing (-5000..5000 ns)
 PPD         Show internal and external PPS delay (optional hardware)
+TLM [PPD [0|1]]  List or configure PPS telemetry
 F           Flush frequency averaging data
 SP <n>      Set PWM directly
 up1 / up10  Increase PWM
@@ -1226,7 +1227,26 @@ PA6 may share the existing GPS PPS connection at PB10 after its 100 Ω resistor.
 
 PC13 is now the active-high PPSUTC output gate enable. Firmware drives it high at startup, even when digital capture is disabled. The blue LED is active-low: off means the gate is enabled, on means it is inhibited. The previous heartbeat and fault blink are removed. Automatic output gating is not implemented yet; the existing picDIV startup sequence is unchanged.
 
-This diagnostic does not change `LC`, `PPT` or the discipline loop. It measures the relative board delay, not absolute UTC alignment; qErr is not applied in this first implementation.
+This diagnostic does not change `LC`, `PPT` or the discipline loop. It measures the relative board delay, not absolute UTC alignment. The reported digital delays are raw; qErr is not subtracted.
+
+The digital TIC measures PPS delays continuously, independently of LTIC. When both features are enabled, fresh LTIC readings and the receiver's latched qErr are also matched to the digital measurements from the same PPS event. This supports diagnostics now and future calibration or discipline modes.
+
+Use `TLM` to configure optional human-readable telemetry sections:
+
+```text
+TLM         List optional telemetry sections and their status
+TLM PPD     Show synchronized PPS reporting status
+TLM PPD 1   Enable synchronized PPS reporting
+TLM PPD 0   Disable synchronized PPS reporting
+```
+
+Reporting is off after every reboot and does not change measurement or calibration. Use `RH` and `RR` if reports are tab-delimited or paused. When enabled, the additional line looks like:
+
+```text
+PPSsync: seq=573 V=1.9710V qErr=4.4ns in=1177.1ns out=1177.1ns
+```
+
+`seq` identifies the LTIC acquisition (deduplicate repeated sequence numbers within a boot). `V` is the accepted LTIC voltage, `qErr` is its latched receiver correction, and `in`/`out` are raw digital delays matched to that GPS pulse. `---` means the corresponding value was unavailable or could not be matched. Held or invalid voltages are not reported as new measurements. Tab-delimited telemetry is unchanged.
 
 ### 15.6 Holdover
 

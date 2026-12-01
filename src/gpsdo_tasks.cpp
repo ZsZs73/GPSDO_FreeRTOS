@@ -29,6 +29,7 @@
 #include "gpsdo_health.h"
 #include "gpsdo_ubx_timtp.h"
 #include "gpsdo_ltic.h"
+#include "gpsdo_pps_capture.h"
 #include "gpsdo_algorithms.h"
 #include "gpsdo_hw_cal.h"      /* shared LTIC detector calibration */
 #include "gpsdo_dac.h"
@@ -78,6 +79,36 @@ static uint32_t s_ltic_lc_sequence = 0;
 static uint32_t s_ltic_lc_last_frame = 0;
 static float s_ltic_lc_bend_voltage = 0.0f, s_ltic_lc_bend_qerr_ns = 0.0f;
 static bool s_ltic_lc_bend_ok = false, s_ltic_lc_bend_qerr_ok = false;
+
+#ifdef GPSDO_PPS_CAPTURE
+/* Synchronized measurement snapshot. Written by FreqRelay after the existing
+ * LTIC publication; read by DisplayTask under a short task critical section.
+ * Do not use the report time, gFreqSnap.ppscount, or a separate PPD query
+ * as a sample identifier. The frequency counter can be flushed by F. */
+struct PpsLticSyncSample {
+    PpsCaptureMatch digital;
+    uint32_t sequence, sampled_ms;
+    float voltage, qerr_ns;
+    bool voltage_ok, qerr_ok;
+};
+static PpsLticSyncSample s_pps_ltic_sync = {};
+
+/* Reporting is opt-in and volatile. Acquisition is independent of this flag. */
+static bool s_pps_sync_report_enabled = false;
+
+bool gpsdo_pps_sync_report_enabled() {
+    taskENTER_CRITICAL();
+    const bool enabled = s_pps_sync_report_enabled;
+    taskEXIT_CRITICAL();
+    return enabled;
+}
+
+void gpsdo_pps_sync_report_set(bool enabled) {
+    taskENTER_CRITICAL();
+    s_pps_sync_report_enabled = enabled;
+    taskEXIT_CRITICAL();
+}
+#endif
 
 ltic_cal_sample_t ltic_cal_sample()
 {
@@ -1121,6 +1152,33 @@ void ltic_read_fast(bool synced)
     delayMicroseconds(LTIC_RESET_US);
     pinMode(PIN_LTIC_VPHASE, INPUT_ANALOG);
 #endif
+
+#ifdef GPSDO_PPS_CAPTURE
+    // Reuse the LC acceptance criteria without feeding anything back into LC.
+    // A held, fallback, railed or mistimed voltage is not a new measurement.
+    // The full-width TIM2 count and DWT epoch must identify the same GPS edge
+    // that was used by TIM3, independently for each output path.
+    // FreqRelay is the sole writer and remains the highest-priority task.
+    static PpsLticSyncSample next;
+    next = {};
+    next.sequence = s_ltic_lc_sequence;
+    next.sampled_ms = millis();
+    next.voltage_ok = s_ltic_lc_voltage_ok && s_ltic_cap_ok &&
+                      isfinite(g_ltic_voltage) &&
+                      g_ltic_voltage > 0.02f && g_ltic_voltage < 3.28f;
+    if (next.voltage_ok) {
+        next.voltage = g_ltic_voltage;
+        // This is the correction already latched with the accepted voltage,
+        // not an independently proven receiver TIM-TP-to-UTC association.
+        next.qerr_ok = s_ltic_lc_qerr_ok && isfinite(s_ltic_qerr_ns) &&
+                       next.sampled_ms - g_qerr_last_ms <= 1500u;
+        next.qerr_ns = next.qerr_ok ? s_ltic_qerr_ns : 0.0f;
+        next.digital = gpsdo_pps_capture_match(cap);
+    }
+    taskENTER_CRITICAL();
+    s_pps_ltic_sync = next;
+    taskEXIT_CRITICAL();
+#endif
 }
 
 
@@ -1873,9 +1931,42 @@ static void print_human_report(const GpsData_t *g, const FreqSnap_t *f,
         }
     }
     buf[p++]='\r'; buf[p++]='\n';
-    buf[p++]='\r'; buf[p++]='\n';
-
     if (xSemaphoreTake(xSerialMutex, portMAX_DELAY) == pdTRUE) {
+#if defined(GPSDO_LTIC) && defined(GPSDO_PPS_CAPTURE)
+        // Reuse the existing buffer and keep the whole report under one lock.
+        // Reporting is optional; the synchronized snapshot is always updated.
+        if (gpsdo_pps_sync_report_enabled()) {
+            report_write((const uint8_t *)buf, p);
+            static PpsLticSyncSample sample;
+            taskENTER_CRITICAL();
+            sample = s_pps_ltic_sync;
+            taskEXIT_CRITICAL();
+            p = 0;
+            p = sa(buf,p,"PPSsync: ");
+            if (millis() - sample.sampled_ms > 1500u || !sample.voltage_ok) {
+                p = sa(buf,p,"no fresh LTIC sample");
+            } else {
+                p = sa(buf,p,"seq="); p = su64(buf,p,sample.sequence);
+                p = sa(buf,p," V="); p = sd(buf,p,sample.voltage,4); p = sa(buf,p,"V");
+                p = sa(buf,p," qErr=");
+                if (sample.qerr_ok) {
+                    p = sd(buf,p,sample.qerr_ns,1); p = sa(buf,p,"ns");
+                } else p = sa(buf,p,"---");
+                p = sa(buf,p," in=");
+                if (sample.digital.internal_ok && sample.digital.timer_hz) {
+                    p = sd(buf,p,(double)sample.digital.internal_ticks * 1.0e9 /
+                                 sample.digital.timer_hz,1); p = sa(buf,p,"ns");
+                } else p = sa(buf,p,"---");
+                p = sa(buf,p," out=");
+                if (sample.digital.external_ok && sample.digital.timer_hz) {
+                    p = sd(buf,p,(double)sample.digital.external_ticks * 1.0e9 /
+                                 sample.digital.timer_hz,1); p = sa(buf,p,"ns");
+                } else p = sa(buf,p,"---");
+            }
+            buf[p++]='\r'; buf[p++]='\n';
+        }
+#endif
+        buf[p++]='\r'; buf[p++]='\n';
         report_write((const uint8_t *)buf, p);
         xSemaphoreGive(xSerialMutex);
     }

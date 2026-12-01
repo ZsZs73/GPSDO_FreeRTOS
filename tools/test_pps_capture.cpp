@@ -88,5 +88,44 @@ int main() {
     assert(tracks.internal.pairs == 3 && tracks.external.pairs == 2);
     tracks.invalidate();
     assert(!tracks.external.status(2100, fresh).fresh && !tracks.internal.status(2100, fresh).fresh);
+    // Cross-timer matching: TIM2 is a full 32-bit 10 MHz counter. The
+    // two outputs must retain the actual GPS stamp even when the output
+    // callback arrives before the GPS callback.
+    constexpr uint32_t cpu_hz = 96000000u, ref_hz = 10000000u;
+    PpsCaptureEpoch epoch;
+    PpsCaptureTracks sync;
+    sync.edge(2, stamp(100100, 100), window, 1, tolerance, fresh);
+    sync.edge(1, stamp(100000, 100), window, 1, tolerance, fresh);
+    sync.edge(3, stamp(100099, 100), window, 1, tolerance, fresh);
+    assert(pps_capture_tim2_epoch(50000, 51000, 109600, 101, ref_hz, cpu_hz, epoch));
+    assert(epoch.cycles == 100000);
+    assert(sync.internal.match(epoch, cpu_hz, delay) && delay == 99);
+    assert(sync.external.match(epoch, cpu_hz, delay) && delay == 100);
+    // The full-wrap alias cannot be accepted by the independent TIM2 epoch.
+    epoch.cycles += 65536u;
+    assert(!sync.internal.match(epoch, cpu_hz, delay));
+    // A DWT alias with a stale millisecond stamp must also be rejected.
+    epoch = {100000, 44840};
+    assert(!sync.external.match(epoch, cpu_hz, delay));
+    // New GPS event with no external edge: no reuse of the previous result.
+    sync.edge(1, stamp(96100000, 1100), window, 1, tolerance, fresh);
+    sync.edge(3, stamp(96100102, 1100), window, 1, tolerance, fresh);
+    epoch = {96100000, 1100};
+    assert(sync.internal.match(epoch, cpu_hz, delay) && delay == 102);
+    assert(!sync.external.match(epoch, cpu_hz, delay));
+    sync.invalidate();
+    assert(!sync.internal.match(epoch, cpu_hz, delay));
+    // Wrap TIM2, DWT and milliseconds; the signed delay is still from CCR.
+    PpsCaptureTracks wrapped;
+    wrapped.edge(1, stamp(UINT32_MAX - 100, UINT32_MAX), window, 1, tolerance, fresh);
+    wrapped.edge(3, stamp(UINT32_MAX - 95, 0), window, 1, tolerance, fresh);
+    assert(pps_capture_tim2_epoch(UINT32_MAX - 49, 50, 859, 0,
+                                  ref_hz, cpu_hz, epoch));
+    assert(epoch.cycles == UINT32_MAX - 100);
+    assert(wrapped.internal.match(epoch, cpu_hz, delay) && delay == 5);
+    // A late analog acquisition must be rejected, even if its modulo
+    // timestamp looks plausible; clocks and offsets cannot be zero.
+    assert(!pps_capture_tim2_epoch(0, 100001, 0, 0, ref_hz, cpu_hz, epoch));
+    assert(!pps_capture_tim2_epoch(0, 1, 0, 0, 0, cpu_hz, epoch));
     puts("PPS capture core tests passed");
 }

@@ -27,6 +27,34 @@ inline bool pps_capture_stamp(uint16_t captured, uint16_t counter,
     return true;
 }
 
+/* For cross-timer matching, reconstruct the GPS edge epoch from TIM2's
+ * full-width captured count and its current count. No fine timing depends
+ * on the CPU clock or the nominal reference frequency. Only accept recent
+ * captures; uint32_t subtraction handles wrap of both counters. */
+struct PpsCaptureEpoch {
+    uint32_t cycles, ms;
+};
+
+inline bool pps_capture_tim2_epoch(uint32_t captured, uint32_t counter,
+                                   uint32_t cycles, uint32_t ms,
+                                   uint32_t reference_hz, uint32_t cpu_hz,
+                                   PpsCaptureEpoch &out) {
+    const uint32_t age = counter - captured;
+    if (!reference_hz || !cpu_hz || age > reference_hz / 100u) return false;
+    out = {cycles - (uint32_t)((uint64_t)age * cpu_hz / reference_hz), ms};
+    return true;
+}
+
+inline bool pps_capture_same_epoch(const PpsCaptureStamp &gps,
+                                    const PpsCaptureEpoch &epoch,
+                                    uint32_t cpu_hz) {
+    // 10 ms TIM2 age limit, plus tick-boundary allowance. The coarse 10 us
+    // tolerance covers sampling skew and nominal OCXO frequency error,
+    // not the measured PPS delay. A full TIM3 wrap cannot pass this test.
+    return cpu_hz && pps_capture_close(gps.ms, epoch.ms, 12u) &&
+           pps_capture_close(gps.cycles, epoch.cycles, cpu_hz / 100000u);
+}
+
 constexpr uint32_t PPS_CAPTURE_PENDING_MS = 2u;
 
 struct PpsCapturePairer {
@@ -76,6 +104,7 @@ struct PpsCapturePairer {
  * Disabling the external output cannot consume the internal GPS edge. */
 struct PpsCaptureTrack {
     PpsCapturePairer pair;
+    PpsCaptureStamp last_gps = {};
     uint32_t edges = 0, pairs = 0, last_ms = 0;
     int32_t delay = 0;
     bool have_pair = false;
@@ -92,11 +121,23 @@ struct PpsCaptureTrack {
 
     void edge(uint8_t ch, const PpsCaptureStamp &stamp, uint32_t window,
               uint32_t ratio, uint32_t tolerance) {
+        // pair.first is the GPS candidate if the output callback arrives
+        // second. Preserve the actual GPS stamp, not the last callback time.
+        const PpsCaptureStamp gps = ch == 1 ? stamp : pair.first;
         if (pair.edge(ch, stamp, window, ratio, tolerance, delay)) {
+            last_gps = gps;
             ++pairs;
             last_ms = stamp.ms;
             have_pair = true;
         }
+    }
+
+    bool match(const PpsCaptureEpoch &epoch, uint32_t cpu_hz,
+               int32_t &ticks) const {
+        if (!have_pair || !pps_capture_same_epoch(last_gps, epoch, cpu_hz))
+            return false;
+        ticks = delay;
+        return true;
     }
 
     PpsCapturePathStatus status(uint32_t now_ms, uint32_t fresh_ms) const {

@@ -23,3 +23,19 @@ struct PpsCaptureStatus {
 /* Call after cpu_trace_begin(), before the scheduler starts. */
 bool gpsdo_pps_capture_begin();
 PpsCaptureStatus gpsdo_pps_capture_status();
+
+/* Match the digital results to one actual TIM2 GPS capture, not to the
+ * resettable frequency-average PPS count. The paths are independent. */
+struct PpsCaptureMatch {
+    uint32_t timer_hz;
+    int32_t internal_ticks, external_ticks;
+    bool internal_ok, external_ok;
+};
+PpsCaptureMatch gpsdo_pps_capture_match(uint32_t tim2_capture);
+
+/* Runtime reporting option only (implemented in gpsdo_tasks.cpp).
+ * Requires both LTIC and digital PPS capture; never controls acquisition. */
+#if defined(GPSDO_LTIC) && defined(GPSDO_PPS_CAPTURE)
+bool gpsdo_pps_sync_report_enabled();
+void gpsdo_pps_sync_report_set(bool enabled);
+#endif
