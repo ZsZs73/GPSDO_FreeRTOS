@@ -58,6 +58,7 @@ Recent work has focused on making the GPSDO behave more like an appliance:
 - loss of a previously established GPS reference enters holdover instead of being treated like first acquisition; reference restoration and return to active discipline are logged separately
 - only the algorithms used by this fork are exposed: 0, 11, 12 and 13
 - manual GPS receiver PPS timing adjustment (`PPT`) on compatible u-blox receivers; see [Useful commands](MANUAL.md#15-useful-commands)
+- optional digital measurement of the board's PPS delay (`PPD`) using three TIM3 inputs (before and after the output gate); see [PPS delay measurement](MANUAL.md#pps-delay-measurement-ppd)
 
 ### Improved LTIC self-calibration
 

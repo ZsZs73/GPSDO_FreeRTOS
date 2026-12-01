@@ -14,7 +14,7 @@
  * TIM2 overflow ISR  — flags 32-bit counter wrap
  * TIM2 CH3 capture ISR — reads TIM2 value on GPS 1PPS rising edge,
  *                       posts PpsEvent_t to xPpsQueue
- * Timer4 2Hz ISR     — gives xHalfSecondSem for uptime and LED blink
+ * Timer4 2Hz ISR     — gives xHalfSecondSem for uptime
  */
 
 #include "gpsdo_config.h"
@@ -83,7 +83,7 @@ extern "C" void Timer2_Capture_ISR(void)
 }
 
 /* -----------------------------------------------------------------------
- * 2 Hz timer ISR — used for uptime clock and LED blink tick
+ * 2 Hz timer ISR — used for uptime clock
  * ----------------------------------------------------------------------- */
 extern "C" void Timer_ISR_2Hz(void)
 {
@@ -91,8 +91,6 @@ extern "C" void Timer_ISR_2Hz(void)
     if (xTwoHzSemaphore == NULL) return;
 
     BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-
-    GPIOC->ODR ^= (1u << 13);   /* PC13: toggle blue LED */
 
     xSemaphoreGiveFromISR(xTwoHzSemaphore, &xHigherPriorityTaskWoken);
 

@@ -1187,6 +1187,7 @@ Algorithms 11-13 are rejected if LTIC calibration is not valid.
 ```text
 AP          Request picDIV synchronization (temporarily interrupts PPSUTC)
 PPT [ns]    Query or adjust GPS receiver PPS timing (-5000..5000 ns)
+PPD         Show internal and external PPS delay (optional hardware)
 F           Flush frequency averaging data
 SP <n>      Set PWM directly
 up1 / up10  Increase PWM
@@ -1208,6 +1209,24 @@ PPT 0       Restore the startup baseline
 The value is relative to the startup baseline, not to the previous adjustment. Changes are temporary and are not saved to nonvolatile memory. Manual holdover is optional. Changing timing during discipline may disturb phase lock; adjustments are blocked during warmup, calibration and picDIV arming. Check the GPS log for the result.
 
 The value in the example is not a universal correction. Verify the actual PPSUTC timing before selecting an adjustment.
+
+#### PPS delay measurement (PPD)
+
+`PPD` shows two independent raw delays relative to GPS PPS: internal PPS (before the output gate) and external PPSUTC (after it). Positive means the measured PPS is later than GPS PPS. Each path reports its own measurement age and capture counters; missing or out-of-range pulses (outside ±100 µs) do not produce a fresh pair. Resolution is approximately 10.42 ns at 96 MHz, not a guarantee of absolute accuracy.
+
+Digital PPS measurement requires the `GPSDO_PPS_CAPTURE` compile-time option and the following hardware connections:
+
+| Signal | STM32 input |
+|---|---|
+| Physical GPS PPS | PA6 (TIM3 CH1) |
+| External PPSUTC, after output gate | PA7 (TIM3 CH2) |
+| Internal PPS, before output gate | PB0 (TIM3 CH3) |
+
+PA6 may share the existing GPS PPS connection at PB10 after its 100 Ω resistor. Use short wires, verify input voltage limits and common ground, and leave PA1 (LTIC) unchanged. Do not drive the inputs while the MCU is unpowered. Series resistors do not provide voltage protection.
+
+PC13 is now the active-high PPSUTC output gate enable. Firmware drives it high at startup, even when digital capture is disabled. The blue LED is active-low: off means the gate is enabled, on means it is inhibited. The previous heartbeat and fault blink are removed. Automatic output gating is not implemented yet; the existing picDIV startup sequence is unchanged.
+
+This diagnostic does not change `LC`, `PPT` or the discipline loop. It measures the relative board delay, not absolute UTC alignment; qErr is not applied in this first implementation.
 
 ### 15.6 Holdover
 

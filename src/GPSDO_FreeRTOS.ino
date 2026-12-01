@@ -43,6 +43,7 @@
 #include "gpsdo_build.h"
 #include "gpsdo_log.h"
 #include "gpsdo_hw.h"
+#include "gpsdo_pps_capture.h"
 #include "gpsdo_config_load.h"
 #include <Arduino.h>
 #include <Wire.h>
@@ -97,12 +98,6 @@ extern "C" void gpsdo_assert_diagnostic(const char *file, int line)
     Serial.print("!!! file: "); Serial.println(file);
     Serial.print("!!! line: "); Serial.println(line);
     Serial.flush();
-    /* Rapid LED blink so the fault is visible even without the console. */
-    for (int i = 0; i < 40; i++) {
-        digitalWrite(PIN_BLUE_LED, (i & 1) ? HIGH : LOW);
-        for (volatile uint32_t d = 0; d < 200000; d++) { /* busy-wait, no delay() */
-        }
-    }
     interrupts();
 }
 
@@ -118,11 +113,6 @@ extern "C" void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskNa
     Serial.print("!!! task: ");
     Serial.println(pcTaskName ? pcTaskName : "(null)");
     Serial.flush();
-    for (int i = 0; i < 60; i++) {
-        digitalWrite(PIN_BLUE_LED, (i & 1) ? HIGH : LOW);
-        for (volatile uint32_t d = 0; d < 300000; d++) {
-        }
-    }
     interrupts();
 }
 
@@ -134,11 +124,6 @@ extern "C" void vApplicationMallocFailedHook(void)
     noInterrupts();
     Serial.println("\r\n!!! FreeRTOS MALLOC FAILED (heap exhausted)");
     Serial.flush();
-    for (int i = 0; i < 60; i++) {
-        digitalWrite(PIN_BLUE_LED, (i & 1) ? HIGH : LOW);
-        for (volatile uint32_t d = 0; d < 300000; d++) {
-        }
-    }
     interrupts();
 }
 
@@ -150,6 +135,19 @@ extern "C" void vApplicationMallocFailedHook(void)
 
 void setup()
 {
+    /* PC13 is now PPSUTC_EN, not a heartbeat/fault LED. Preload the
+     * output latch before enabling the driver to avoid a low-going glitch.
+     * Keep the gate enabled independently of capture and discipline state. */
+    static_assert(PIN_PPSUTC_EN == PC13, "Review PPSUTC gate GPIO setup");
+    __HAL_RCC_GPIOC_CLK_ENABLE();
+    GPIOC->BSRR = GPIO_PIN_13;
+    GPIO_InitTypeDef gate = {};
+    gate.Pin = GPIO_PIN_13;
+    gate.Mode = GPIO_MODE_OUTPUT_PP;
+    gate.Pull = GPIO_NOPULL;
+    gate.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(GPIOC, &gate);
+
     delay(500);   /* let power stabilise */
 
     /* ---- Serial ports ---- */
@@ -260,7 +258,6 @@ void setup()
     Wire.setClock(400000);
 
     /* ---- GPIO ---- */
-    pinMode(PIN_BLUE_LED,   OUTPUT);
     pinMode(PIN_ALARM_LED, OUTPUT);
     digitalWrite(PIN_ALARM_LED, HIGH);    /* Alarm ON at boot until GPSDO is synchronized */
 
@@ -396,6 +393,17 @@ void setup()
     /* The DWT cycle counter, before any context switch can happen: it is what
      * the per-task load accounting measures with. */
     cpu_trace_begin();
+#ifdef GPSDO_PPS_CAPTURE
+    if (gpsdo_pps_capture_begin()) {
+        const PpsCaptureStatus pps = gpsdo_pps_capture_status();
+        gpsdo_logf(GPSDO_LOG_INFO, "PPS",
+                   "Digital PPS measurement enabled (timer clock %lu Hz).",
+                   (unsigned long)pps.timer_hz);
+    } else {
+        gpsdo_log_event(GPSDO_LOG_WARN, "PPS",
+                        "Digital PPS measurement unavailable; normal discipline unchanged.");
+    }
+#endif
 
     OUT_SERIAL.println("Starting FreeRTOS scheduler");
 

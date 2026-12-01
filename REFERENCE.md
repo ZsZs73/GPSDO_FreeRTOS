@@ -780,6 +780,14 @@ The 1.2 µs value is a board-specific observation, not an absolute UTC measureme
 
 Changing the receiver PPS shifts the reference, not the LTIC anchor. Manual holdover is not required, but a change can disturb phase lock and require reacquisition. Adjustments are blocked during warmup, calibration and divider arming. See [Useful commands](MANUAL.md#15-useful-commands).
 
+#### Digital PPS delay measurement (`PPD`)
+
+With `GPSDO_PPS_CAPTURE` enabled, TIM3 captures rising edges on PA6 (receiver PPS, CH1), PA7 (external PPSUTC, CH2) and PB0 (internal PPS, CH3) against one free-running counter. The clock frequency is derived from the APB1 clock and timer multiplier, with no counter prescaler, input prescaler or digital filter. At 96 MHz one tick is approximately 10.42 ns. Each output is paired independently with GPS PPS using signed differences of hardware capture timestamps, not interrupt arrival times. Positive delay means the output edge is later. A missing external edge does not prevent internal measurements. No change is made to TIM2 or the existing PPS capture on PB10.
+
+The 16-bit TIM3 counter wraps every 682.67 µs at 96 MHz (10.42 ns/tick). No rollover interrupts are used; only the three rising-edge captures generate callbacks. The CPU cycle counter checks the capture epoch, while a short millisecond timeout prevents reuse of stale edges. Only pairs within ±100 µs are accepted. Overcaptures and excessive apparent service latency are rejected. The epoch check assumes the capture is serviced within one timer period; a longer interrupt blockage can alias a capture by whole wraps. Each result becomes stale after 1.5 s without a valid pair. `PPD` reports the two raw delays, their separate ages and pairing counters, and shared overcapture and timing-fault counters. The difference between the two displayed delays is not a calibrated gate propagation-delay measurement. Capture servicing and interaction with LTIC sampling must be validated on hardware. Digital PPS measurement uses TIM3 exclusively and cannot coexist with the PB5 test signal generator.
+
+PC13 (`PPSUTC_EN`) is initialized high as a push-pull output at setup entry, independent of capture enable. The active-low onboard blue LED now indicates gate inhibition (on = disabled). The previous LED heartbeat and fault blink writes are removed; the 2 Hz uptime interrupt and alarm LED remain. No automatic gate control is introduced. The capture remains a read-only diagnostic: no qErr correction, pairing with LTIC voltage samples, flash storage or automatic receiver timing adjustment is introduced. Input thresholds and wiring contribute measurement uncertainty. The board delay does not independently establish absolute UTC alignment.
+
 ### 8.3 GPS reference loss and re-synchronization
 
 Once synchronized, picDIV continues generating `PPSUTC` from the local OCXO even if the GPS fix or physical GPS PPS reference is later lost.
