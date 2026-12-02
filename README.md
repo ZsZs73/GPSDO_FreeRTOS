@@ -48,7 +48,7 @@ The `zz` suffix distinguishes this fork from the original upstream firmware.
 Recent work has focused on making the GPSDO behave more like an appliance:
 
 - missing OCXO calibration is detected and `CT` is started automatically
-- missing LTIC calibration is detected and `LC` follows automatically
+- missing LTIC calibration, or a missing UTCPPS delay measurement needed for automatic compensation, triggers `LC` automatically
 - the post-warmup frequency qualification is always built from fresh data
 - the operator-facing control states clearly distinguish waiting, discipline and holdover
 - `ACQ`, `FLCK` and `PLCK` report lock state separately from the control state
@@ -57,8 +57,7 @@ Recent work has focused on making the GPSDO behave more like an appliance:
 - changing calibration activity is shown in the normal 1 Hz telemetry
 - loss of a previously established GPS reference enters holdover instead of being treated like first acquisition; reference restoration and return to active discipline are logged separately
 - only the algorithms used by this fork are exposed: 0, 11, 12 and 13
-- manual GPSPPS timing adjustment (`PPT`) on compatible u-blox receivers; see [Useful commands](MANUAL.md#15-useful-commands)
-- optional digital measurement of the board's PPS delay (`PPD`) using three TIM3 inputs (GPSPPS, PICPPS and UTCPPS); see [PPS delay measurement](MANUAL.md#pps-delay-measurement-ppd)
+- self-measuring PPS timing and automatic UTCPPS delay compensation; see [Features developed in this fork](#features-developed-in-this-fork)
 
 ### Improved LTIC self-calibration
 
@@ -69,10 +68,27 @@ The aim is to obtain more consistent and trustworthy calibration results without
 - **More reliable sensitivity measurement:** LC uses a series of frequency-counter readings rather than relying only on the start and end readings to estimate how quickly the phase changes. This reduces errors caused by the limited resolution of the counter.
 - **Protection against bad calibration:** LC checks that the measurements are trustworthy and cover the required part of the detector's operating range. If recalibration fails, the last valid calibration is kept.
 - **Stable phase-lock target:** Normal `LC` recalculates the detector sensitivity and range without moving the saved LTIC reference voltage (LRV). The first calibration chooses this voltage automatically. `LC R` deliberately chooses a new one, for example after a hardware change.
-- **Direct PPS delay measurement:** When digital capture is fitted, LC uses the same phase sweep for both measurement methods, while retaining separate calibration models. Passing PICPPS and UTCPPS delays relative to GPSPPS at LRV are saved automatically. Use `LL` for LTIC calibration, `PPL` for digital timing calibration and `PPD` for live delays. No automatic PPS timing adjustment is applied yet.
+- **Direct PPS delay measurement:** When digital capture is fitted, LC uses the same phase sweep for analog and digital measurements, while retaining separate calibration models. See the fork-developed PPS timing features below.
 - **Clearer diagnostics:** Calibration messages explain what was measured, whether corrections were used, and whether the result was saved or the previous calibration kept.
 
 The final firmware passed two consecutive calibrations with the same operating point, and restored the saved calibration after a restart. These improvements make calibration more dependable; their effect on absolute PPS timing accuracy and long-term frequency stability has not yet been measured independently.
+
+## Features developed in this fork
+
+The following contributions were developed in this fork, building on the upstream GPSDO, picDIV and LTIC design rather than replacing the upstream discipline algorithms.
+
+### Digital PPS measurement and automatic UTCPPS delay compensation
+
+Phase lock at the LTIC reference voltage (LRV) does not by itself align the front-panel PPS output with UTC: the detector's operating point corresponds to a nonzero physical delay. This fork measures that delay on the actual hardware and uses it to compensate the output timing automatically.
+
+- **Three-channel digital PPS measurement:** TIM3 independently captures GPSPPS, PICPPS and UTCPPS, with a nominal resolution of 10.42 ns per tick on the current board. Digital measurements are synchronized with fresh LTIC voltage samples; the analog LTIC remains the fine phase detector used for discipline.
+- **Self-measuring timing calibration:** The existing `LC` sweep measures the PICPPS and UTCPPS delays relative to GPSPPS at LRV using separate digital fits. The measured delays are saved with the calibration, without relying on a fixed board-specific delay or an assumed RC model.
+- **Automatic UTCPPS delay compensation:** Enabled by default on compatible receivers, the firmware advances GPSPPS by the measured UTCPPS delay without changing LRV. It restores the compensation at startup and updates it after successful recalibration. If the required delay is missing, LC is started automatically when the hardware and receiver support it.
+- **Manual adjustment and safe fallback:** `PPT` provides an independent persistent manual offset. Timing changes temporarily pause discipline and frequency averaging so the transition cannot contaminate the normal measurements. Incompatible receivers disable compensation with a warning while normal discipline remains available.
+
+Use `PPD` for live digital delays, `PPL` for the saved digital calibration, `LL` for analog LTIC calibration and `PPT` for timing compensation. See [PPS delay measurement](MANUAL.md#pps-delay-measurement-ppd) and [Useful commands](MANUAL.md#15-useful-commands).
+
+Hardware tests have verified repeatable delay calibration, automatic compensation and restoration after reboot. Absolute UTC alignment has not yet been verified against an independent timing reference.
 
 ## Hardware
 
@@ -95,7 +111,7 @@ The current board includes:
 
 ## How it works
 
-Signal names used in this documentation: **GPSPPS** is the physical 1 PPS from the GPS receiver, **PICPPS** is the OCXO-derived picDIV output before the output gate, and **UTCPPS** is the gated PPS at the front-panel BNC. LTIC compares GPSPPS and PICPPS; UTCPPS is intended for UTC timing but is not yet calibrated for absolute alignment.
+Signal names used in this documentation: **GPSPPS** is the physical 1 PPS from the GPS receiver, **PICPPS** is the OCXO-derived picDIV output before the output gate, and **UTCPPS** is the gated PPS at the front-panel BNC. LTIC compares GPSPPS and PICPPS; UTCPPS is intended for UTC timing; its measured board-level delay is compensated on compatible receivers, but absolute UTC alignment has not yet been verified independently.
 
 On power-up, the firmware first checks the hardware it depends on and identifies the capabilities of the connected GPS receiver.
 
@@ -140,7 +156,7 @@ Missing calibration is handled automatically:
 
 ```text
 missing CT -> automatic CT
-missing LC -> automatic LC
+missing LC or required UTCPPS delay -> automatic LC
 ```
 
 Typical calibration times are approximately:
@@ -148,7 +164,7 @@ Typical calibration times are approximately:
 - **CT:** about 1 minute
 - **LC:** typically 5-10 minutes
 
-LC takes longer because it adaptively measures and adjusts the phase sweep before collecting the detector transit, so its exact duration varies from run to run. Normal operation needs no repeated calibration. For manual recalibration use `LC` to retain the saved anchor, or `LC R` to establish a new one deliberately.
+LC takes longer because it adaptively measures and adjusts the phase sweep before collecting the detector transit, so its exact duration varies from run to run. Normal operation needs no repeated calibration. A missing digital result on an otherwise calibrated board triggers LC once when automatic compensation is enabled, phase discipline and digital capture are available, and the receiver is compatible. For manual recalibration use `LC` to retain the saved anchor, or `LC R` to establish a new one deliberately.
 
 After warm-up and any required calibration, the firmware deliberately builds a fresh 100-second frequency qualification window before steering is enabled.
 
@@ -203,9 +219,9 @@ The detailed transition rules and qualification conditions are described in `MAN
 
 3. **Connect** — open the USB/serial interface at 115200 baud, or use the optional PC tuner. The tuner can connect either to a local serial device or to a raw TCP serial bridge using its `ser2net` mode. `H` lists the available firmware commands.
 
-4. **Calibrate** — normally, do nothing. On a new or factory-reset board the firmware automatically runs `CT` if OCXO calibration is missing, then `LC` if LTIC calibration is missing. Expect roughly **1 minute for CT** and typically **5-10 minutes for LC**. Passing calibration is stored and restored on later starts.
+4. **Calibrate** — normally, do nothing. On a new or factory-reset board the firmware automatically runs `CT` if OCXO calibration is missing, then `LC` if LTIC calibration or the required UTCPPS delay measurement is missing. Expect roughly **1 minute for CT** and typically **5-10 minutes for LC**. Passing calibration is stored and restored on later starts.
 
-5. **Operate** — after warm-up and any required calibration, the firmware builds a fresh frequency average and enters discipline automatically. The serial output and OLED show whether the GPSDO is waiting for GPS fix or GPSPPS, calibrating, building its frequency average, acquiring, frequency-locked, phase-locked or in holdover.
+5. **Operate** — after warm-up, any required calibration and automatic timing compensation, the firmware builds a fresh frequency average and enters discipline automatically. The serial output and OLED show whether the GPSDO is waiting for GPS fix or GPSPPS, calibrating, building its frequency average, acquiring, frequency-locked, phase-locked or in holdover.
 
 See `MANUAL.md` for first-start behavior, calibration details, control and lock states, telemetry, holdover, configuration options and command descriptions.
 

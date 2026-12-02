@@ -2,6 +2,7 @@
 #define GPSDO_GPS_H
 
 #include <stdint.h>
+#include "gpsdo_pps_offset.h"
 
 typedef struct {
     bool     detected;          /* valid receiver traffic seen           */
@@ -19,7 +20,19 @@ typedef struct {
 void gpsdo_gps_init(void);
 const gpsdo_gnss_info_t *gpsdo_gps_info(void);
 
-/* GPSPPS timing request, executed by the GPS task (runtime only). */
-bool gpsdo_pps_timing_request(bool query, int32_t relative_ns);
+/* Effective automatic contribution plus the requested manual offset.
+ * An unsupported receiver never receives this requested timing plan. */
+struct PpsTimingCal_t;
+PpsOffsetPlan gpsdo_pps_timing_plan(const PpsTimingCal_t &cal);
+bool gpsdo_pps_timing_supported(void);
+bool gpsdo_pps_timing_query(void);
+bool gpsdo_pps_timing_busy(void);
+/* ControlTask alone queues writes, with the transition guard already set.
+ * GPS task owns Serial1; no blocking UART transactions in ControlTask. */
+/* Check pending work and clear a redundant retry when the mailbox is idle. */
+bool gpsdo_pps_timing_check_update(int32_t receiver_ns);
+bool gpsdo_pps_timing_apply(int32_t receiver_ns);
+void gpsdo_pps_timing_retry(void);
+extern volatile bool g_pps_timing_transition;
 
 #endif

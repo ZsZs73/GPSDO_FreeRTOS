@@ -9,7 +9,7 @@
  * guarantees the ring already provides for live data: per-slot CRC16,
  * sequence-numbered newest-wins, read-back verify, power-loss safety.
  *
- * Layout version (SETTINGS_VER) is the first byte of the payload. A mismatch
+ * Layout version (SETTINGS_VER) is the first byte of the payload. An unknown version
  * on recall rejects the stored block, leaving the runtime defaults in force.
  * The next save writes a block using the current layout.
  *
@@ -25,9 +25,12 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 
-/* Settings payload layout version. Development builds do not migrate old layouts. */
-#define SETTINGS_VER  106u
+/* v107 appends PPT preferences; v106 is migrated without losing settings. */
+#define SETTINGS_VER  107u
+#define SETTINGS_VER_PRE_PPT 106u
+#define SETTINGS_SIZE_PRE_PPT 72u
 /* The flat on-flash block. Total size must stay <= FR_PAYLOAD (504 B).
  * Stored using the native STM32 struct layout; SETTINGS_VER and payload size
  * must both match exactly on recall. Individual values are range-checked. */
@@ -51,7 +54,28 @@ typedef struct {
     uint8_t  dac_path;       /* 0=unset 1=PWM 2=DITH (g_dac_path+1) */
     /* Legacy TFT backlight byte. Kept only to preserve the settings layout. */
     uint8_t reserved0;       /* reserved; written as 0                       */
+    int32_t ppt_manual_ns;   /* signed physical GPSPPS offset, ns */
+    uint8_t ppt_auto;        /* 0=disabled, 1=enabled (default) */
 } SettingsBlock_t;
+
+#ifdef __cplusplus
+static_assert(offsetof(SettingsBlock_t, ppt_manual_ns) == SETTINGS_SIZE_PRE_PPT,
+              "v106 prefix must remain unchanged");
+static_assert(sizeof(SettingsBlock_t) == 80u, "v107 settings layout");
+/* Old record prefix is preserved exactly; only seed newly appended fields. */
+inline bool settings_upgrade_record(SettingsBlock_t &s, uint16_t len) {
+    if (s.ver == SETTINGS_VER_PRE_PPT && len == SETTINGS_SIZE_PRE_PPT) {
+        s.ppt_auto = 1u;
+        s.ppt_manual_ns = 0;
+        s.ver = SETTINGS_VER;
+        return true;
+    }
+    return s.ver == SETTINGS_VER && len == sizeof(SettingsBlock_t);
+}
+#endif
+
+extern bool g_ppt_auto;
+extern int32_t g_ppt_manual_ns;
 
 /* Which group of fields a partial save should update. Used by `ES <object>`. */
 typedef enum {
@@ -59,6 +83,7 @@ typedef enum {
     SET_TZ     = 1,   /* tz_mode, tz_manual_min, tz_str                   */
     SET_FLAGS  = 3,   /* warmup_en, splash_en, saw_en, svin_en          */
     SET_ALGO   = 4,   /* algo, dac_path                                   */
+    SET_PPT    = 6,   /* automatic and manual PPS timing offsets */
     SET_PO     = 5,   /* press_off, alt_off                               */
 } settings_partial_t;
 

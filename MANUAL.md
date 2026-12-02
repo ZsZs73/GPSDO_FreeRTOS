@@ -233,7 +233,7 @@ The unit detects missing calibration automatically. Once both warm-up and GPS/PP
 CT -> LC
 ```
 
-`CT` is required by all supported discipline algorithms. `LC` is additionally required by LTIC phase algorithms 11-13.
+`CT` is required by all supported discipline algorithms. `LC` is additionally required by LTIC phase algorithms 11-13. If automatic PPS compensation is enabled (default), a compatible receiver and enabled digital capture also cause LC to run when the saved UTCPPS delay is missing, including after an upgrade from an older calibration record.
 
 Typical calibration times are approximately:
 
@@ -458,7 +458,7 @@ When digital PPS capture is available, `LC` and `LC R` use one sweep for both LT
 
 A successful LC replaces the digital results, marking a failed or missing fit unavailable instead of keeping an older delay. A failed analog LC keeps the previous valid calibration, including its associated digital delays. Manual changes to LNV, LRV, LRN or LPOL invalidate digital calibration in RAM until LC is run again. LNV/LRV changes are RAM-only until a later hardware-calibration save; LRN/LPOL request a save. Manual writes to `LNV`, `LRV` (including `LZO`), `LRN` and `LPOL` are rejected while CT or LC is pending or running, including result saving and failure recovery. Read-only queries remain available.
 
-If upgrading from firmware without saved digital timing calibration, use `LC` to measure it when needed. Missing digital calibration does not prevent normal discipline. The saved delays are not yet used for automatic GPSPPS timing adjustment.
+If upgrading from firmware without a saved UTCPPS delay measurement, LC starts automatically when the measurement is needed for automatic compensation. If the digital fit fails, a valid analog calibration still permits normal discipline without automatic compensation. The firmware does not repeat failed automatic LC attempts indefinitely.
 
 Allow the OCXO to warm up and ensure the GPS/PPS reference is stable before manually starting calibration. Calibration interrupts normal discipline and disturbs PICPPS and UTCPPS timing.
 
@@ -1015,7 +1015,7 @@ Lock status:                       Phase lock
 
 This is not a contradiction: `dph` measures the error relative to the calibrated target, and that target itself corresponds to a delay. The ±100 ns phase-lock entry threshold therefore does not mean that UTCPPS is within 100 ns of UTC.
 
-UTCPPS at the front-panel BNC is intended to represent the UTC second. It is not yet a calibrated absolute UTC timing output. The example is specific to the tested hardware; it is not a guaranteed delay or a correction value for every board. Receiver timing errors and signal-path delays must also be considered. If an application requires accurate absolute UTC timing, measure and verify UTCPPS against an independent timing reference. The `PPT` command allows manual adjustment of GPSPPS timing. Automatic compensation of the board-specific delay is not yet implemented.
+UTCPPS at the front-panel BNC is intended to represent the UTC second. It is not yet a calibrated absolute UTC timing output. The example is specific to the tested hardware; it is not a guaranteed delay or a correction value for every board. Receiver timing errors and signal-path delays must also be considered. If an application requires accurate absolute UTC timing, measure and verify UTCPPS against an independent timing reference. Without compensation, UTCPPS on the tested hardware is typically about 1.2 µs late relative to GPSPPS (and approximately that late relative to UTC if GPSPPS itself is UTC-aligned). Automatic compensation is enabled by default on compatible receivers and uses the measured UTCPPS delay at LRV, not a fixed 1.2 µs correction.
 
 Use `AP` to request manual synchronization when GPSPPS is available. This interrupts PICPPS and UTCPPS temporarily. Allow several PPS periods for synchronization and a fresh detector reading; `LTIC:held` indicates a reused reading and `dph:ovf` indicates an out-of-range or invalid measurement. Neither confirms the new phase alignment.
 
@@ -1123,7 +1123,7 @@ Therefore:
 - missing settings do not necessarily mean calibration is missing;
 - missing calibration does not necessarily mean settings are missing.
 
-Passing CT and LC results are saved automatically. LC stores LTIC calibration and available digital PPS timing calibration together so their LRV remains consistent across reboots. `LL` and `PPL` read the separate models. Existing CT/LTIC calibration is preserved when upgrading from the previous version 3 hardware-calibration record. After a new save, older firmware may no longer be able to restore the version 4 record.
+Passing CT and LC results are saved automatically. LC stores LTIC calibration and available digital PPS timing calibration together so their LRV remains consistent across reboots. `LL` and `PPL` read the separate models. Existing CT/LTIC calibration is preserved when upgrading from the previous version 3 hardware-calibration record. After a new save, older firmware may no longer be able to restore the version 4 record. PPT preferences are stored in common settings version 107; version 106 is accepted with AUTO enabled and manual offset zero, preserving other settings.
 
 ## 14. Factory reset
 
@@ -1185,7 +1185,7 @@ LL          List LTIC calibration and RC timing model
 PPL         List digital PPS timing calibration at LRV
 ```
 
-These are service commands; missing required calibration is handled automatically. Digital timing calibration is optional.
+These are service commands; missing required calibration is handled automatically. Digital timing calibration is optional for normal discipline, but required for automatic UTC compensation.
 
 ### 15.4 Algorithm selection
 
@@ -1202,7 +1202,8 @@ Algorithms 11-13 are rejected if LTIC calibration is not valid.
 
 ```text
 AP          Request picDIV synchronization (temporarily interrupts PICPPS and UTCPPS)
-PPT [ns]    Query or adjust GPSPPS timing (-5000..5000 ns)
+PPT [ns]    Show timing offsets or set manual offset (-5000..5000 ns)
+PPT AUTO [0|1]  Automatic compensation (1=default)
 PPD         Show PICPPS and UTCPPS delays (optional hardware)
 TLM [PPD [0|1]]  List or configure PPS telemetry
 F           Flush frequency averaging data
@@ -1215,17 +1216,20 @@ These commands are for service and manual adjustment, not required for normal op
 
 **PPT — PPS timing adjustment**
 
-Use `PPT` to shift GPSPPS without changing the calibrated LTIC operating point. Available on compatible u-blox receivers; support is checked at startup.
+Automatic compensation is enabled by default. With a compatible receiver and LTIC phase discipline, the firmware advances GPSPPS by the measured UTCPPS delay at LRV. It automatically measures that delay through LC if it is missing and digital capture is fitted. Simply power on and wait for phase lock; no timing command is required. If the receiver cannot apply the offset or a digital fit fails, normal discipline remains available, but UTCPPS is not automatically aligned to UTC. An incompatible receiver produces a startup warning and disables automatic compensation for the current session, without changing the saved AUTO preference. Neither automatic nor manual timing changes are sent to that receiver, and missing digital calibration alone does not trigger LC.
 
 ```text
-PPT         Show current receiver delay and startup baseline
-PPT 1200    Set an adjustment of +1200 ns relative to the startup baseline
-PPT 0       Restore the startup baseline
+PPT         Show timing offsets and actual receiver userConfigDelay
+PPT AUTO    Query automatic compensation (same detailed report)
+PPT AUTO 1  Enable automatic compensation (default)
+PPT AUTO 0  Disable only automatic compensation
+PPT -50     Set independent manual offset to -50 ns (earlier GPSPPS)
+PPT 0       Clear only the manual offset
 ```
 
-The value is relative to the startup baseline, not to the previous adjustment. Changes are temporary and are not saved to nonvolatile memory. Manual holdover is optional. Changing timing during discipline may disturb phase lock; adjustments are blocked during warmup, calibration and picDIV arming. Check the GPS log for the result.
+A negative offset advances GPSPPS; a positive offset delays it. The automatic offset is the negative of the measured UTCPPS delay, rounded to integer ns. The manual offset (-5000 to +5000 ns) is added independently. Both settings are automatically saved to STM32 flash; the receiver is configured with an absolute runtime value and is not saved to receiver nonvolatile memory. An MCU-only reboot cannot accumulate the adjustment. For the tested M8 receivers, `userConfigDelay` has the opposite sign from the physical offset. Other receiver profiles require sign verification before use.
 
-The value in the example is not a universal correction. Verify the actual UTCPPS timing before selecting an adjustment.
+PPT displays the effective automatic compensation state, the measured UTCPPS delay to one decimal place, applied/requested offsets and actual receiver readback in integer ns (or `unknown` if readback fails). A verified configuration does not prove absolute UTC timing. Changing timing pauses discipline and discards transitional frequency counts, then rebuilds the frequency average and reacquires phase. Manual holdover remains manual; the user may return to discipline with `MD`. Settings writes are deferred or refused while calibration or an incompatible receiver operation is in progress. Read-only queries remain available. Automatic compensation is not available in frequency-only Algorithm 0, which does not hold the LTIC phase reference. The output gate is not yet automatically controlled, so UTCPPS must not be treated as aligned until phase lock is re-established.
 
 #### PPS delay measurement (PPD)
 

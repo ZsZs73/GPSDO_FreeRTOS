@@ -109,11 +109,12 @@ static void cli_reject(const char *msg)
  * section closes the gap between the check and the reservation. */
 class CliLticEditGuard {
 public:
-    explicit CliLticEditGuard(bool requested) : held_(false), allowed_(!requested)
+    explicit CliLticEditGuard(bool requested, bool allow_settling = false) : held_(false), allowed_(!requested)
     {
         if (!requested) return;
         taskENTER_CRITICAL();
         if (!g_calib_active && !g_calib_edit_active &&
+            (allow_settling || !g_pps_timing_transition) &&
             !(xEventGroupGetBits(xSysEvents) & (EVT_NEED_CT | EVT_NEED_LTIC_CAL))) {
             g_calib_edit_active = true;
             held_ = allowed_ = true;
@@ -355,7 +356,8 @@ static void print_help(void)
     cli_putln("  CT          Calibrate PWM centre + plant gain");
     cli_putln("  T [baud]    GPS tunnel on USB (300s; opt. GPS UART baud for u-center)");
 #ifdef GPSDO_UBX_CONFIG
-    cli_putln("  PPT [ns]    Query or adjust GPSPPS timing (-5000..5000 ns)");
+    cli_putln("  PPT [ns]    Show timing offsets or set manual offset (-5000..5000 ns)");
+    cli_putln("  PPT AUTO [0|1]  Automatic UTCPPS compensation (1=default; auto-saved)");
 #endif
 #ifdef GPSDO_PPS_CAPTURE
     cli_putln("  PPD         Show PICPPS and UTCPPS delays relative to GPSPPS");
@@ -879,6 +881,7 @@ static void dispatch(char *line)
 
     /* ---- CT: centre PWM + measure plant K -------------------------- */
     if (cli_ieq(verb, "CT")) {
+        if (g_pps_timing_transition) { cli_reject("CT: wait for PPS timing adjustment to finish."); return; }
         xEventGroupSetBits(xSysEvents, EVT_NEED_CT);
         cli_putln("CT: plant calibration started (~3 min, 3 PWM points)");
         cli_putln("Measures PWM centre and K (Hz/LSB); hardware calibration is auto-saved.");
@@ -888,6 +891,7 @@ static void dispatch(char *line)
 #ifdef GPSDO_LTIC
     /* ---- LC: LTIC self-calibration (ns_per_volt, reference_voltage_v, range_ns) ---- */
     if (cli_ieq(verb, "LC")) {
+        if (g_pps_timing_transition) { cli_reject("LC: wait for PPS timing adjustment to finish."); return; }
         const bool reanchor = arg != NULL && cli_ieq(arg, "R");
         if (arg != NULL && !reanchor) {
             cli_putln("LC: use LC to retain the anchor, or LC R to determine a new anchor.");
@@ -925,21 +929,64 @@ static void dispatch(char *line)
 #endif
 
 #ifdef GPSDO_UBX_CONFIG
-    /* ---- PPT: GPSPPS timing, relative to startup delay (runtime only) ---- */
+    /* ---- PPT: independent persistent automatic and manual offsets ---- */
     if (cli_ieq(verb, "PPT")) {
-        long ns = 0;
+        bool automatic = g_ppt_auto;
+        int32_t manual = g_ppt_manual_ns;
+        bool query = arg == nullptr;
         if (arg) {
-            char *end = nullptr;
-            ns = strtol(arg, &end, 10);
-            if (end == arg || *end != '\0' || ns < -5000 || ns > 5000) {
-                cli_reject("PPT: signed integer -5000..5000 ns; 0 restores startup delay.");
-                return;
+            char *value = strchr(arg, ' ');
+            if (value) {
+                *value++ = '\0';
+                while (*value == ' ') ++value;
+            }
+            if (cli_ieq(arg, "AUTO")) {
+                if (!value || !*value) query = true;
+                else if (cli_ieq(value, "0") || cli_ieq(value, "1")) automatic = *value == '1';
+                else { cli_reject("PPT AUTO: use 0 or 1."); return; }
+            } else {
+                char *end = nullptr;
+                const long ns = strtol(arg, &end, 10);
+                if (value || end == arg || *end != '\0' || ns < -PPT_MANUAL_LIMIT_NS || ns > PPT_MANUAL_LIMIT_NS) {
+                    cli_reject("PPT: signed integer -5000..5000 ns; negative advances GPSPPS.");
+                    return;
+                }
+                manual = (int32_t)ns;
             }
         }
-        if (!gpsdo_pps_timing_request(arg == nullptr, (int32_t)ns))
-            cli_reject("PPT: another PPS timing request is still running.");
-        else
-            cli_putln("PPT: requested; see GPS result.");
+        if (query) {
+            if (!gpsdo_pps_timing_query()) cli_reject("PPT: another PPS timing request is running.");
+            return;
+        }
+        /* Prevent a setting change from racing LC or an ongoing TP5 write.
+         * Control defers all changes while this same short-lived reservation
+         * protects the settings record, including flash verification. */
+        const CliLticEditGuard guard(true, true);
+        if (!guard.allowed() || g_warmup_active || gpsdo_pps_timing_busy() ||
+            (xEventGroupGetBits(xSysEvents) & (EVT_ARM_PICDIV | EVT_TUNNEL_MODE))) {
+            cli_reject("PPT: busy; wait for warmup, calibration, divider arming or timing adjustment to finish.");
+            return;
+        }
+        const bool old_auto = g_ppt_auto;
+        const int32_t old_manual = g_ppt_manual_ns;
+        if (automatic != old_auto || manual != old_manual) {
+            g_ppt_auto = automatic;
+            g_ppt_manual_ns = manual;
+            if (!settings_save_partial(SET_PPT)) {
+                g_ppt_auto = old_auto;
+                g_ppt_manual_ns = old_manual;
+                cli_reject("PPT: saving failed; previous settings retained.");
+                return;
+            }
+            cli_putln("PPT: settings saved.");
+        } else {
+            cli_putln("PPT: settings unchanged.");
+        }
+        gpsdo_pps_timing_retry();
+        if (!gpsdo_pps_timing_supported())
+            cli_putln("PPT: timing adjustment disabled; settings retained for a compatible receiver.");
+        else if (gpsdo_pps_timing_check_update(gpsdo_pps_timing_plan(hw_cal_pps_timing()).receiver_ns))
+            cli_putln("PPT: timing offset will be applied when the GPS reference is ready; use PPT to check.");
         return;
     }
 #endif
@@ -1037,6 +1084,10 @@ static void dispatch(char *line)
 
     /* ---- tunnel mode ---- */
     if (cli_ieq(verb, "T")) {
+        if (gpsdo_pps_timing_busy()) {
+            cli_reject("T: wait for PPS timing adjustment to finish.");
+            return;
+        }
         /* Optional baud: "T 115200" reopens the GPS UART at that rate for the
          * bridge AND keeps it afterwards — needed when u-center reconfigures
          * the receiver's port speed (the firmware must follow to keep parsing
@@ -1104,6 +1155,7 @@ static void dispatch(char *line)
 
     /* ---- arm picDIV ---- */
     if (cli_ieq(verb, "AP")) {
+        if (g_pps_timing_transition) { cli_reject("AP: wait for PPS timing adjustment to finish."); return; }
 #ifdef GPSDO_PICDIV
         xEventGroupSetBits(xSysEvents, EVT_ARM_PICDIV);
         cli_putln("picDIV arm requested (1.0-1.2s output gap, then syncs to 1PPS)");
@@ -1355,7 +1407,9 @@ static void dispatch(char *line)
          cli_ieq(verb, "LRN") || cli_ieq(verb, "LPOL"));
     const CliLticEditGuard ltic_edit_guard(ltic_edit);
     if (!ltic_edit_guard.allowed()) {
-        cli_reject("Busy: calibration requested or running; wait for CT/LC to finish before changing LTIC calibration.");
+        cli_reject(g_pps_timing_transition
+            ? "Busy: wait for PPS timing adjustment to finish before changing LTIC calibration."
+            : "Busy: calibration requested or running; wait for CT/LC to finish before changing LTIC calibration.");
         return;
     }
 
@@ -2233,8 +2287,14 @@ static void dispatch(char *line)
         return;
     }
     if (cli_ieq(verb, "ER")) {
+        const CliLticEditGuard guard(true, true);
+        if (!guard.allowed() || gpsdo_pps_timing_busy()) {
+            cli_reject("ER: wait for calibration or PPS timing adjustment to finish.");
+            return;
+        }
         cli_putln("Recalling settings...");
         persist_recall();
+        gpsdo_pps_timing_retry();
         return;
     }
     if (cli_ieq(verb, "EE")) {

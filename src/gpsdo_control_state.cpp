@@ -3,6 +3,7 @@
 #include "gpsdo_state.h"
 #include "gpsdo_algorithms.h"
 #include "gpsdo_hw_cal.h"
+#include "gpsdo_gps.h"
 #include <Arduino.h>
 #include <math.h>
 
@@ -48,6 +49,9 @@ gpsdo_control_stage_t gpsdo_control_stage(void)
 
     /* Calibration is a prerequisite for discipline, but GPS/PPS are checked
      * first because automatic CT/LC cannot run without that reference. */
+    if (g_pps_timing_transition)
+        return GPSDO_CONTROL_WAIT_FREQ;
+
     if (!hw_cal_k_valid())
         return GPSDO_CONTROL_CALIBRATION;
 

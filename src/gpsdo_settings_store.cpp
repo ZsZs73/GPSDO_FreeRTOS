@@ -14,6 +14,7 @@
  * ====================================================================== */
 
 #include "gpsdo_settings_store.h"
+#include "gpsdo_pps_offset.h"
 #include "gpsdo_dac.h"
 #include "gpsdo_flash_ring.h"
 #include "gpsdo_state.h"
@@ -34,6 +35,9 @@ extern float g_altitude_offset;
 /* LT flag, defined in gpsdo_control.cpp; same local-extern pattern. */
 extern bool  g_show_local_time;
 
+bool g_ppt_auto = true;
+int32_t g_ppt_manual_ns = 0;
+
 
 /* ---- field groups shared by more than one save ----
  *
@@ -46,6 +50,8 @@ static void snapshot_full(SettingsBlock_t *s)
 {
     memset(s, 0, sizeof(*s));
     s->ver = SETTINGS_VER;
+    s->ppt_auto = g_ppt_auto ? 1u : 0u;
+    s->ppt_manual_ns = g_ppt_manual_ns;
     s->algo = gCtrl.active_algo;
     s->dac_path = (uint8_t)(g_dac_path + 1u);   /* +1 reserves 0 as unset */
     s->reserved0   = 0u;   /* reserved legacy TFT byte */
@@ -71,6 +77,8 @@ static bool is_finite_pos(float v, float lo, float hi)
 
 static void apply_full(const SettingsBlock_t *s)
 {
+    g_ppt_auto = s->ppt_auto != 0u;
+    g_ppt_manual_ns = ppt_manual_valid(s->ppt_manual_ns) ? s->ppt_manual_ns : 0;
     /* PWM & algo (PWM applied later by the boot sequence after live_store) */
     /* Accept only algorithms implemented by this firmware. */
     if (s->algo == 0u || (s->algo >= 11u && s->algo <= 13u))
@@ -134,10 +142,9 @@ settings_load_status_t settings_recall_status(uint8_t *stored_version)
     if (n == 0u) return SETTINGS_LOAD_SIZE;
     if (stored_version) *stored_version = s.ver;
 
-    if (s.ver != SETTINGS_VER)
+    if (s.ver != SETTINGS_VER && s.ver != SETTINGS_VER_PRE_PPT)
         return SETTINGS_LOAD_VERSION;
-
-    if (n != sizeof(s))
+    if (!settings_upgrade_record(s, n))
         return SETTINGS_LOAD_SIZE;
     apply_full(&s);
     return recovered ? SETTINGS_LOAD_RECOVERED : SETTINGS_LOAD_OK;
@@ -160,10 +167,11 @@ bool settings_save_partial(settings_partial_t which)
 {
     SettingsBlock_t s;
     memset(&s, 0, sizeof(s));
-    uint16_t n = flash_ring_read_newest(REC_SETTINGS, (uint8_t *)&s, sizeof(s));
-
-    bool have_stored = (s.ver == SETTINGS_VER &&
-                        n == sizeof(s));
+    uint16_t n = 0;
+    const flash_ring_read_status_t rs = flash_ring_read_newest_ex(
+        REC_SETTINGS, (uint8_t *)&s, sizeof(s), &n);
+    const bool have_stored = (rs == FLASH_RING_READ_OK || rs == FLASH_RING_READ_RECOVERED) &&
+                             settings_upgrade_record(s, n);
 
     if (!have_stored)
         snapshot_full(&s);
@@ -192,6 +200,10 @@ bool settings_save_partial(settings_partial_t which)
     case SET_ALGO:
         s.algo     = gCtrl.active_algo;
         s.dac_path = (uint8_t)(g_dac_path + 1u);
+        break;
+    case SET_PPT:
+        s.ppt_auto = g_ppt_auto ? 1u : 0u;
+        s.ppt_manual_ns = g_ppt_manual_ns;
         break;
     case SET_PO:
         s.press_off = g_pressure_offset;

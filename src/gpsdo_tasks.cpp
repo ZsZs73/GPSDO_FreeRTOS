@@ -31,6 +31,7 @@
 #include "gpsdo_ltic.h"
 #include "gpsdo_pps_capture.h"
 #include "gpsdo_algorithms.h"
+#include "gpsdo_gps.h"
 #include "gpsdo_hw_cal.h"      /* shared LTIC detector calibration */
 #include "gpsdo_dac.h"
 #include "gpsdo_adc.h"
@@ -1658,6 +1659,10 @@ static void control_progress_text(char *out, size_t n, const CtrlData_t *c,
 
     case GPSDO_CONTROL_WAIT_FREQ:
         {
+            if (g_pps_timing_transition) {
+                snprintf(out, n, "Control: settling GPSPPS timing");
+                break;
+            }
             const uint32_t have = gFreqSnap.ppscount;
             const uint32_t remaining = (have < 100u) ? (100u - have) : 0u;
             snprintf(out, n, "Control: waiting for frequency average (%lus)",

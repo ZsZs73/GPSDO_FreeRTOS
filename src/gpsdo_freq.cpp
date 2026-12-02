@@ -16,6 +16,7 @@
 
 #include "gpsdo_config.h"
 #include "gpsdo_state.h"
+#include "gpsdo_gps.h"
 #include <string.h>
 
 /* -----------------------------------------------------------------------
@@ -147,6 +148,7 @@ void vFreqRelayTask(void *pvParameters)
 {
     (void)pvParameters;
     PpsEvent_t evt;
+    bool transition_flushed = false;
 
     for (;;)
     {
@@ -180,6 +182,23 @@ void vFreqRelayTask(void *pvParameters)
 
             FreqData_t *f = &gFreq;
 
+            const bool transition = g_pps_timing_transition;
+            if (transition && (!transition_flushed || f->flush_requested)) {
+                // Clear averages, but retain the raw TIM2 count and wrap
+                // history so discarded intervals do not break edge tracking.
+                const uint64_t previous64 = f->prevfcount64;
+                const uint32_t previous32 = f->previousfcount;
+                flush_ring_buffers_locked(f);
+                f->prevfcount64 = previous64;
+                f->previousfcount = previous32;
+                f->calcfreq64 = 0;
+                f->calcfreqint = 0;
+                transition_flushed = true;
+                update_snap(f);
+            } else if (!transition) {
+                transition_flushed = false;
+            }
+
             if (f->flush_requested) {
                 flush_ring_buffers_locked(f);
                 update_snap(f);
@@ -199,7 +218,12 @@ void vFreqRelayTask(void *pvParameters)
 
             if (f->fcount64 > f->prevfcount64) {
                 uint64_t diff = f->fcount64 - f->prevfcount64;
-                if (diff > FREQ_LOWER && diff < FREQ_UPPER) {
+                if (diff > FREQ_LOWER && diff < FREQ_UPPER && transition) {
+                    // The edge is still useful for uptime and the settling
+                    // guard, but its count must never enter an average.
+                    uptime_tick_pps();
+                    update_snap(f);
+                } else if (diff > FREQ_LOWER && diff < FREQ_UPPER) {
                     f->calcfreq64     = diff;
                     f->calcfreqint    = (uint32_t)diff;
                     f->instant_offset = (int16_t)((int64_t)diff - (int64_t)BASE_FREQ);

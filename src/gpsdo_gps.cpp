@@ -22,6 +22,8 @@
 #include "gpsdo_state.h"
 #include "gpsdo_ubx_timtp.h"
 #include "gpsdo_gps.h"
+#include "gpsdo_hw_cal.h"
+#include "gpsdo_settings_store.h"
 #include "gpsdo_log.h"
 #include <Arduino.h>
 #include <TinyGPS++.h>
@@ -44,6 +46,26 @@ const gpsdo_gnss_info_t *gpsdo_gps_info(void)
 #else
   #define CLI_SER Serial
 #endif
+
+/* Shared policy and transition indication. The control task owns runtime
+ * changes; the GPS task alone owns Serial1 transactions. */
+volatile bool g_pps_timing_transition = false;
+
+static bool pps_phase_control(void)
+{
+#ifdef GPSDO_LTIC
+    return gCtrl.active_algo >= 11u && gCtrl.active_algo <= 13u;
+#else
+    return false;
+#endif
+}
+
+PpsOffsetPlan gpsdo_pps_timing_plan(const PpsTimingCal_t &cal)
+{
+    return ppt_plan(g_ppt_auto && gpsdo_pps_timing_supported(),
+                    pps_phase_control(), cal.utcpps_valid,
+                    cal.utcpps_delay_ns, g_ppt_manual_ns);
+}
 
 /* ---- UBX configuration ------------------------------------------------ */
 #ifdef GPSDO_UBX_CONFIG
@@ -587,7 +609,18 @@ static int8_t get_ubx_ack(const uint8_t *msg, uint32_t timeout_ms = 1500, bool l
  * No CFG-CFG save: these are receiver runtime settings only. */
 struct tp5_config_t { uint8_t bytes[32]; };
 static bool s_tp5_supported = false;
-static int32_t s_tp5_baseline_ns = 0;
+static bool s_tp5_have_readback = false;
+static int32_t s_tp5_readback_ns = 0;
+static int32_t s_tp5_attempted_ns = 0;
+static bool s_tp5_retry = false;
+
+/* The two tested M8 profiles have a verified physical sign. Do not write a
+ * sign-dependent compensation on an unidentified generation just because
+ * it ACKs CFG-TP5 (F9 documentation uses a different convention). */
+static bool tp5_known_sign(void)
+{
+    return ppt_m8_sign_verified(s_gnss_info.hw_version, s_gnss_info.prot_version);
+}
 
 static int32_t tp5_delay(const tp5_config_t &cfg)
 {
@@ -652,111 +685,196 @@ static bool tp5_restore(const tp5_config_t &original, bool runtime)
     return tp5_write_verify(original, runtime);
 }
 
+/* Apply an ABSOLUTE setting, never an offset from the observed startup
+ * value. This also handles MCU-only reboot with the receiver still powered.
+ * Preserve other TP5 fields and verify/roll back exactly as before. */
+static bool tp5_apply_absolute(int32_t target, bool runtime)
+{
+    tp5_config_t before;
+    if (!tp5_poll(before, runtime)) {
+        s_tp5_have_readback = false;
+        gpsdo_log_event(GPSDO_LOG_WARN, "GPS",
+                        "PPS timing offset not applied; receiver configuration could not be read.");
+        return false;
+    }
+    s_tp5_have_readback = true;
+    s_tp5_readback_ns = tp5_delay(before);
+    tp5_config_t desired = before;
+    tp5_set_delay(desired, target);
+    if (tp5_equal(before, desired) || tp5_write_verify(desired, runtime)) {
+        s_tp5_readback_ns = target;
+        gpsdo_logf(GPSDO_LOG_INFO, "GPS",
+                   "GPSPPS timing offset configured: %+ld ns (userConfigDelay %+ld ns).",
+                   (long)-target, (long)target);
+        return true;
+    }
+    if (tp5_restore(before, runtime)) {
+        gpsdo_log_event(GPSDO_LOG_WARN, "GPS",
+                        "PPS timing offset not verified; previous receiver configuration restored.");
+    } else {
+        s_tp5_have_readback = false;
+        s_tp5_supported = false;
+        gpsdo_log_event(GPSDO_LOG_ERROR, "GPS",
+                        "PPS timing adjustment disabled; previous receiver timing could not be restored. UTC alignment is not assured.");
+    }
+    return false;
+}
+
 static void tp5_probe(void)
 {
     s_tp5_supported = false;
+    if (!tp5_known_sign()) {
+        gpsdo_log_event(GPSDO_LOG_WARN, "GPS",
+                        "Automatic UTCPPS delay compensation disabled: incompatible receiver.");
+        return;
+    }
     tp5_config_t original;
     if (!tp5_poll(original, false)) {
         gpsdo_log_event(GPSDO_LOG_WARN, "GPS",
-                        "PPS timing adjustment unavailable; receiver configuration could not be read.");
+                        "Automatic UTCPPS delay compensation disabled: receiver configuration could not be read.");
         return;
     }
-    s_tp5_baseline_ns = tp5_delay(original);
-    // Use a distinct, representable signed test value. Restore even if the
-    // write appears to fail: an absent response does not imply no change.
+    const int32_t original_ns = tp5_delay(original);
+    s_tp5_have_readback = true;
+    s_tp5_readback_ns = original_ns;
+    // Test a distinct representable value and always restore the original.
     tp5_config_t test = original;
-    tp5_set_delay(test, s_tp5_baseline_ns >= INT32_MIN + 1000
-                       ? s_tp5_baseline_ns - 1000 : s_tp5_baseline_ns + 1000);
-    bool accepted = tp5_write_verify(test, false);
-    bool restored = tp5_restore(original, false);
+    tp5_set_delay(test, original_ns >= INT32_MIN + 1000
+                       ? original_ns - 1000 : original_ns + 1000);
+    const bool accepted = tp5_write_verify(test, false);
+    const bool restored = tp5_restore(original, false);
     s_tp5_supported = accepted && restored;
+    s_tp5_have_readback = restored;
     if (!restored) {
         gpsdo_log_event(GPSDO_LOG_ERROR, "GPS",
                         "PPS timing adjustment disabled; original receiver timing could not be verified after the test.");
     } else if (!accepted) {
         gpsdo_log_event(GPSDO_LOG_WARN, "GPS",
-                        "PPS timing adjustment unavailable; receiver did not verify the test change.");
+                        "Automatic UTCPPS delay compensation disabled: receiver did not verify the test change.");
     } else {
-        gpsdo_logf(GPSDO_LOG_INFO, "GPS",
-                   "PPS timing adjustment supported; original receiver delay restored (%+ld ns).",
-                   (long)s_tp5_baseline_ns);
+        gpsdo_log_event(GPSDO_LOG_INFO, "GPS", "PPS timing adjustment supported.");
+        const PpsTimingCal_t cal = hw_cal_pps_timing();
+        const PpsOffsetPlan plan = gpsdo_pps_timing_plan(cal);
+        s_tp5_attempted_ns = plan.receiver_ns;
+        if (g_ppt_auto && pps_phase_control() && !cal.utcpps_valid) {
+            gpsdo_log_event(GPSDO_LOG_WARN, "GPS",
+                            "Automatic PPS timing compensation pending; UTCPPS delay has not been measured.");
+        }
+        tp5_apply_absolute(plan.receiver_ns, false);
     }
+    // Probe and application may change physical edges after readback.
+    // ControlTask releases the guard only after fresh PPS intervals arrive;
+    // no counting, calibration or picDIV synchronization can race the change.
+    g_pps_timing_transition = true;
 }
 
-/* Single request mailbox: CLI submits, GPS task owns Serial1 and completes
- * the transaction. A request remains busy until its result is reported. */
-static bool s_tp5_busy = false;
+/* Single mailbox: CLI may query, ControlTask may queue an absolute write.
+ * The busy flag remains set until the result is reported. */
+static volatile bool s_tp5_busy = false;
 static bool s_tp5_query = false;
-static int32_t s_tp5_offset_ns = 0;
+static int32_t s_tp5_target_ns = 0;
 
-bool gpsdo_pps_timing_request(bool query, int32_t relative_ns)
+bool gpsdo_pps_timing_supported(void) { return s_tp5_supported; }
+bool gpsdo_pps_timing_busy(void) { return s_tp5_busy; }
+
+bool gpsdo_pps_timing_query(void)
 {
-    if (relative_ns < -5000 || relative_ns > 5000) return false;
     taskENTER_CRITICAL();
-    bool queued = !s_tp5_busy;
+    const bool queued = !s_tp5_busy;
     if (queued) {
-        s_tp5_query = query;
-        s_tp5_offset_ns = relative_ns;
+        s_tp5_query = true;
         s_tp5_busy = true;
     }
     taskEXIT_CRITICAL();
     return queued;
 }
 
+void gpsdo_pps_timing_retry(void)
+{
+    taskENTER_CRITICAL();
+    s_tp5_retry = true;
+    taskEXIT_CRITICAL();
+}
+
+bool gpsdo_pps_timing_check_update(int32_t target)
+{
+    taskENTER_CRITICAL();
+    const bool needed = ppt_update_needed(s_tp5_supported, target, s_tp5_attempted_ns,
+                                          s_tp5_retry, s_tp5_have_readback, s_tp5_readback_ns);
+    // Consume a redundant retry only when no transaction is in progress.
+    if (!needed && !s_tp5_busy) s_tp5_retry = false;
+    taskEXIT_CRITICAL();
+    return needed;
+}
+
+bool gpsdo_pps_timing_apply(int32_t target)
+{
+    taskENTER_CRITICAL();
+    const bool queued = s_tp5_supported && g_pps_timing_transition && !s_tp5_busy;
+    if (queued) {
+        s_tp5_query = false;
+        s_tp5_target_ns = target;
+        s_tp5_attempted_ns = target;
+        s_tp5_retry = false;
+        s_tp5_busy = true;
+    }
+    taskEXIT_CRITICAL();
+    return queued;
+}
+
+static void tp5_report(void)
+{
+    const PpsTimingCal_t cal = hw_cal_pps_timing();
+    const PpsOffsetPlan plan = gpsdo_pps_timing_plan(cal);
+    tp5_config_t cfg;
+    const bool read_ok = tp5_poll(cfg, true);
+    s_tp5_have_readback = read_ok;
+    if (read_ok) s_tp5_readback_ns = tp5_delay(cfg);
+
+    const char *status = ppt_auto_status(g_ppt_auto, s_tp5_supported, tp5_known_sign(),
+        pps_phase_control(), cal.utcpps_valid);
+    char measured[24];
+    if (cal.utcpps_valid) dtostrf(cal.utcpps_delay_ns, 0, 1, measured);
+    else strcpy(measured, "unavailable");
+    char receiver[24];
+    if (read_ok) snprintf(receiver, sizeof(receiver), "%7ld   ns", (long)s_tp5_readback_ns);
+    else strcpy(receiver, "unknown");
+    static char report[384];
+    snprintf(report, sizeof(report),
+             "PPS timing offset:\r\n"
+             "  %-26s %s\r\n"
+             "  %-26s %9s%s\r\n"
+             "  %-26s %7ld   ns\r\n"
+             "  %-26s %7ld   ns\r\n"
+             "  %-26s %7ld   ns%s\r\n"
+             "  %-26s %s",
+             "Automatic compensation:", status,
+             "Measured UTCPPS delay:", measured, cal.utcpps_valid ? " ns" : "",
+             "Automatic offset:", (long)plan.automatic_ns,
+             "Manual offset:", (long)plan.manual_ns,
+             "Total GPSPPS offset:", (long)plan.total_ns,
+             (s_tp5_supported && read_ok && s_tp5_readback_ns == plan.receiver_ns) ? "" : " (requested)",
+             "Receiver userConfigDelay:", receiver);
+    if (xSemaphoreTake(xSerialMutex, portMAX_DELAY) == pdTRUE) {
+        g_serial.println(report);
+        xSemaphoreGive(xSerialMutex);
+    }
+    if (s_tp5_supported && (!read_ok || s_tp5_readback_ns != plan.receiver_ns))
+        gpsdo_log_event(GPSDO_LOG_WARN, "GPS",
+                        "Requested PPS timing offset is not verified in the receiver.");
+}
+
 static void tp5_timing_step(void)
 {
     taskENTER_CRITICAL();
-    bool busy = s_tp5_busy;
-    bool query = s_tp5_query;
-    int32_t relative_ns = s_tp5_offset_ns;
+    const bool busy = s_tp5_busy;
+    const bool query = s_tp5_query;
+    const int32_t target = s_tp5_target_ns;
     taskEXIT_CRITICAL();
     if (!busy) return;
-
-    if (!s_tp5_supported) {
-        gpsdo_log_event(GPSDO_LOG_WARN, "GPS",
-                        "PPS timing adjustment unavailable; receiver timing adjustment not verified at startup.");
-    } else if (query) {
-        tp5_config_t cfg;
-        if (tp5_poll(cfg, true)) {
-            gpsdo_logf(GPSDO_LOG_INFO, "GPS",
-                       "PPS timing: receiver delay %+ld ns (startup baseline %+ld ns).",
-                       (long)tp5_delay(cfg), (long)s_tp5_baseline_ns);
-        } else {
-            gpsdo_log_event(GPSDO_LOG_WARN, "GPS", "PPS timing: receiver delay could not be read.");
-        }
-    } else {
-        const int64_t target = (int64_t)s_tp5_baseline_ns + relative_ns;
-        if (g_calib_active || g_warmup_active ||
-            (xEventGroupGetBits(xSysEvents) & (EVT_NEED_CT | EVT_NEED_LTIC_CAL | EVT_ARM_PICDIV))) {
-            gpsdo_log_event(GPSDO_LOG_WARN, "GPS",
-                            "PPS timing adjustment unavailable during warmup, calibration or divider arming.");
-        } else if (target < INT32_MIN || target > INT32_MAX) {
-            gpsdo_log_event(GPSDO_LOG_WARN, "GPS", "PPS timing delay is out of range.");
-        } else {
-            tp5_config_t before;
-            if (!tp5_poll(before, true)) {
-                gpsdo_log_event(GPSDO_LOG_WARN, "GPS", "PPS timing: receiver configuration could not be read; no change sent.");
-            } else {
-                tp5_config_t desired = before;
-                tp5_set_delay(desired, (int32_t)target);
-                const bool changed = !tp5_equal(before, desired);
-                if (changed) {
-                    gpsdo_log_event(GPSDO_LOG_WARN, "GPS",
-                                    "Changing GPSPPS timing may disturb phase lock and require reacquisition.");
-                }
-                if (!changed || tp5_write_verify(desired, true)) {
-                    gpsdo_logf(GPSDO_LOG_INFO, "GPS",
-                               "PPS timing: receiver delay %+ld ns (adjustment %+ld ns).",
-                               (long)target, (long)relative_ns);
-                } else if (tp5_restore(before, true)) {
-                    gpsdo_log_event(GPSDO_LOG_WARN, "GPS", "PPS timing change not verified; previous receiver delay restored.");
-                } else {
-                    s_tp5_supported = false;
-                    gpsdo_log_event(GPSDO_LOG_ERROR, "GPS", "PPS timing adjustment disabled; previous receiver timing could not be restored. Check receiver configuration; use manual holdover (MH) if needed.");
-                }
-            }
-        }
-    }
+    if (query) tp5_report();
+    else if (s_tp5_supported && g_pps_timing_transition)
+        tp5_apply_absolute(target, true);
     taskENTER_CRITICAL();
     s_tp5_busy = false;
     taskEXIT_CRITICAL();
@@ -1539,6 +1657,13 @@ static bool ubx_config(void)
     nav5_log_comparison(&before, had_before, &wanted, &after, true);
     return nav5_matches(&after, &wanted);
 }
+#else
+bool gpsdo_pps_timing_supported(void) { return false; }
+bool gpsdo_pps_timing_busy(void) { return false; }
+bool gpsdo_pps_timing_query(void) { return false; }
+void gpsdo_pps_timing_retry(void) {}
+bool gpsdo_pps_timing_check_update(int32_t) { return false; }
+bool gpsdo_pps_timing_apply(int32_t) { return false; }
 #endif /* UBX_CONFIG */
 
 /* ---- Tunnel mode ------------------------------------------------------ */
@@ -1653,6 +1778,10 @@ void vGpsTask(void *pvParameters)
 
     for (;;)
     {
+#ifdef GPSDO_UBX_CONFIG
+        // Finish a queued transaction before entering a newly requested tunnel.
+        tp5_timing_step();
+#endif
         /* ---- Tunnel mode ---- */
         if (xEventGroupGetBits(xSysEvents) & EVT_TUNNEL_MODE) {
             run_tunnel_mode();
@@ -1660,9 +1789,6 @@ void vGpsTask(void *pvParameters)
             continue;
         }
 
-#ifdef GPSDO_UBX_CONFIG
-        tp5_timing_step();
-#endif
         /* ---- Drain Serial1 RX for GPS_READ_BURST_MS ---- */
         uint32_t burst_end = millis() + GPS_READ_BURST_MS;
         while (millis() < burst_end) {

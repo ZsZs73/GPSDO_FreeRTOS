@@ -386,24 +386,29 @@ extern "C" {
 
 /* ── RTOS stack sizes (words = 4 bytes each) ─────────────────────────────
  *
- * FreqRelayTask: small — only PpsEvent processing + ring buffer math,
- *                no FP, no snprintf, no I2C.              192 words = 768B
- * ControlTask:   medium — calibration and control-loop math (double),
- *                ADC reads, no large locals.               384 words = 1.5KB
- * GpsTask:       medium — TinyGPS++ state machine,
- *                NMEA buffer (256B internal to TinyGPS++). 384 words = 1.5KB
- * CliTask:       small — 64-byte line buffer, strcmp dispatch.
- *                                                          256 words = 1KB
- * SensorTask:    medium — Adafruit I2C libs use heap but also stack.
- *                                                          384 words = 1.5KB
- * DisplayTask:   large — 640-byte serial TX buffer (static),
- *                snprintf scratch, OLED/LCD line buffers.  512 words = 2KB
- * UptimeTask:    tiny — just increments and formats two strings.
+ * FreqRelayTask: PpsEvent processing and frequency ring buffer math.
  *                                                          192 words = 768B
+ * ControlTask:   Calibration, control-loop math, ADC reads and
+ *                persistent calibration/live state storage.
+ *                                                          832 words = 3328B
+ * GpsTask:       TinyGPS++ state machine, NMEA/UBX processing,
+ *                receiver configuration and PPS timing adjustment.
+ *                                                          640 words = 2560B
+ * CliTask:       Command parsing, formatted responses and
+ *                persistent settings storage.
+ *                                                          768 words = 3072B
+ * SensorTask:    Sensor acquisition and I2C library calls.
+ *                                                          384 words = 1536B
+ * DisplayTask:   Serial report formatting and display updates.
+ *                                                          512 words = 2048B
+ * UptimeTask:    Uptime counting and string formatting.
+ *                                                          192 words = 768B
+ *
+ * Verify stack margins with SW after significant firmware changes.
  * ─────────────────────────────────────────────────────────────────────── */
 #define STACK_ISR_RELAY  192
 #define STACK_CONTROL    832   /* writes the ring too: CT auto-save, live_store */
-#define STACK_GPS        384
+#define STACK_GPS        640   /* Includes runtime PPS timing configuration */
 /* CLI and CONTROL both write the flash ring, and that path is stack-hungry:
  * fr_write() builds a 512-byte slot image and a second 512-byte read-back copy
  * on the stack, and settings_store adds a ~324-byte SettingsBlock_t on top —

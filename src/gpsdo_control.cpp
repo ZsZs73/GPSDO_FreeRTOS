@@ -28,6 +28,7 @@
 #include "gpsdo_settings_store.h"
 #include "gpsdo_algorithms.h"
 #include "gpsdo_hw_cal.h"
+#include "gpsdo_gps.h"
 #include "gpsdo_adc.h"
 #include "gpsdo_ltic.h"
 #include "gpsdo_ubx_timtp.h"
@@ -2157,6 +2158,49 @@ static void calibration_finished(EventBits_t request)
     xEventGroupClearBits(xSysEvents, request);
 }
 
+/* Control owns the reference transition, not the GPS UART task. Keep
+ * averaging/calibration/discipline paused until the receiver transaction and
+ * a conservative sequence of consecutive PPS intervals have completed. */
+static void service_pps_timing(bool reference_ok)
+{
+    static PptSettleGuard settle = {};
+    static bool settling = false;
+    if (g_pps_timing_transition) {
+        if (gpsdo_pps_timing_busy() || (xEventGroupGetBits(xSysEvents) & EVT_TUNNEL_MODE)) {
+            settling = false;
+            return;
+        }
+        if (!settling) {
+            settle.start(gUpPpsMs);
+            settling = true;
+        }
+        if (!settle.observe(millis(), gUpPpsMs, reference_ok)) return;
+        // Relay has discarded all transition intervals; the next valid count
+        // starts a new average. Re-seed existing algorithms, no math changes.
+        algo_request_restart();
+        health_reset();
+        g_pps_timing_transition = false;
+        settling = false;
+        gpsdo_log_event(GPSDO_LOG_INFO, "GPS",
+                        "GPSPPS timing settled; rebuilding frequency averages.");
+        return;
+    }
+    if (!reference_ok || g_calib_active || g_calib_edit_active || g_warmup_active ||
+        s_arm_active || gpsdo_pps_timing_busy() ||
+        (xEventGroupGetBits(xSysEvents) & (EVT_NEED_CT | EVT_NEED_LTIC_CAL | EVT_ARM_PICDIV | EVT_TUNNEL_MODE)))
+        return;
+    const PpsOffsetPlan plan = gpsdo_pps_timing_plan(hw_cal_pps_timing());
+    if (!gpsdo_pps_timing_check_update(plan.receiver_ns)) return;
+    // Publish the guard before GPS can write or FreqRelay can consume a step.
+    g_pps_timing_transition = true;
+    if (!gpsdo_pps_timing_apply(plan.receiver_ns)) {
+        g_pps_timing_transition = false;
+        return;
+    }
+    gpsdo_log_event(GPSDO_LOG_INFO, "GPS",
+                    "Changing GPSPPS timing; pausing discipline and frequency averaging.");
+}
+
 void vControlTask(void *pvParameters)
 {
     (void)pvParameters;
@@ -2177,6 +2221,7 @@ void vControlTask(void *pvParameters)
     bool auto_ct_attempted = false;
 #ifdef GPSDO_LTIC
     bool auto_lc_attempted = false;
+    bool auto_pps_lc_checked = false;
 #endif
 
     for (;;)
@@ -2191,8 +2236,9 @@ void vControlTask(void *pvParameters)
             (last_pps_ms != 0u) &&
             ((uint32_t)(millis() - last_pps_ms) < PPS_LOST_TIMEOUT_MS);
         const bool calibration_reference_ok = fix_ok && pps_ok;
+        service_pps_timing(calibration_reference_ok);
 
-        if (!auto_ct_attempted &&
+        if (!g_pps_timing_transition && !auto_ct_attempted &&
             !hw_cal_k_valid() &&
             calibration_reference_ok) {
             auto_ct_attempted = true;
@@ -2201,36 +2247,66 @@ void vControlTask(void *pvParameters)
             xEventGroupSetBits(xSysEvents, EVT_NEED_CT);
         }
 
-        if (xEventGroupGetBits(xSysEvents) & EVT_NEED_CT) {
+        if (!g_pps_timing_transition && (xEventGroupGetBits(xSysEvents) & EVT_NEED_CT)) {
             if (g_calib_edit_active) {
                 vTaskDelay(pdMS_TO_TICKS(10));
                 continue;
             }
             do_calibrate_tune();
             calibration_finished(EVT_NEED_CT);
+            continue;  // refresh the GPS reference before LC
         }
 
 #ifdef GPSDO_LTIC
-        /* CT provides the plant slope used by LC, so never auto-run LC first. */
-        if (!auto_lc_attempted &&
-            hw_cal_k_valid() &&
-            !hw_cal_ltic_valid() &&
-            calibration_reference_ok) {
+        /* CT provides the plant slope used by LC, so never auto-run LC first.
+         * Check missing digital calibration once per boot (or newly enabled
+         * AUTO). Do not loop if an independent digital fit fails. A deliberate
+         * manual LTIC edit later invalidates the offset but is not overwritten
+         * by a surprise automatic LC in the same operating session. */
+        if (!g_ppt_auto) auto_pps_lc_checked = false;
+#ifdef GPSDO_PPS_CAPTURE
+        const bool capture_enabled = true;
+#else
+        const bool capture_enabled = false;
+#endif
+        const bool phase_control = gCtrl.active_algo >= 11u && gCtrl.active_algo <= 13u;
+        bool digital_missing = false;
+        if (!g_pps_timing_transition && !auto_pps_lc_checked && !g_calib_edit_active && calibration_reference_ok &&
+            hw_cal_k_valid() && ppt_auto_lc_eligible(g_ppt_auto, phase_control,
+                gpsdo_pps_timing_supported(), capture_enabled)) {
+            auto_pps_lc_checked = true;
+            digital_missing = !hw_cal_pps_timing().utcpps_valid;
+        }
+        const bool analog_missing = !hw_cal_ltic_valid();
+        if (!g_pps_timing_transition && hw_cal_k_valid() && calibration_reference_ok &&
+            ((analog_missing && !auto_lc_attempted) || (!analog_missing && digital_missing))) {
             auto_lc_attempted = true;
-            gpsdo_log_event(GPSDO_LOG_INFO, "CAL",
-                            "No valid LTIC calibration found; starting LC automatically.");
+            gpsdo_log_event(GPSDO_LOG_INFO, "CAL", !hw_cal_ltic_valid()
+                ? "No valid LTIC calibration found; starting LC automatically."
+                : "UTCPPS delay measurement missing; starting LC automatically.");
             xEventGroupSetBits(xSysEvents, EVT_NEED_LTIC_CAL);
         }
 
-        if (xEventGroupGetBits(xSysEvents) & EVT_NEED_LTIC_CAL) {
+        if (!g_pps_timing_transition && (xEventGroupGetBits(xSysEvents) & EVT_NEED_LTIC_CAL)) {
             if (g_calib_edit_active) {
                 vTaskDelay(pdMS_TO_TICKS(10));
                 continue;
             }
+            auto_lc_attempted = true;
+            if (g_ppt_auto) auto_pps_lc_checked = true;
             do_ltic_calibrate();
             if (!s_lc_last_passed)
                 handle_lc_failure();
+            else {
+                gpsdo_pps_timing_retry();
+                if (g_ppt_auto && phase_control && gpsdo_pps_timing_supported() &&
+                    !hw_cal_pps_timing().utcpps_valid)
+                    gpsdo_log_event(GPSDO_LOG_WARN, "CAL",
+                                    "UTCPPS delay measurement unavailable; continuing without automatic compensation.");
+            }
             calibration_finished(EVT_NEED_LTIC_CAL);
+            // Re-evaluate the freshly installed delay before any discipline.
+            continue;
         }
 #endif
 
@@ -2254,9 +2330,9 @@ void vControlTask(void *pvParameters)
          * bound phase, or re-arm (AP) when drift accumulates.
          * ---------------------------------------------------------------- */
 #ifdef GPSDO_PICDIV
-        service_picdiv_arm();
+        if (!g_pps_timing_transition) service_picdiv_arm();
 #else
-        if (xEventGroupGetBits(xSysEvents) & EVT_ARM_PICDIV)
+        if (!g_pps_timing_transition && (xEventGroupGetBits(xSysEvents) & EVT_ARM_PICDIV))
             xEventGroupClearBits(xSysEvents, EVT_ARM_PICDIV);
 #endif
         /* ---- ADC readings ---- */
@@ -2338,7 +2414,7 @@ void vControlTask(void *pvParameters)
 
             bool freq_ready = false;
             if (xSemaphoreTake(xFreqMutex, pdMS_TO_TICKS(5)) == pdTRUE) {
-                freq_ready = gFreq.full100;
+                freq_ready = gFreq.full100 && !g_pps_timing_transition;
                 xSemaphoreGive(xFreqMutex);
             }
 
@@ -2575,7 +2651,8 @@ void vControlTask(void *pvParameters)
                 calibration_ok = calibration_ok && hw_cal_ltic_valid();
 #endif
 
-            if (adjust && !holdover && !g_calib_active && calibration_ok) {
+            if (adjust && !holdover && !g_calib_active && !g_calib_edit_active &&
+                !g_pps_timing_transition && calibration_ok) {
                 uint16_t new_pwm = adjustVctlPWM(old_pwm, pps, algo);
                 if (s_reference_recovery_log_pending) {
                     log_reference_recovery_handoff(avg100, algo);
@@ -2617,6 +2694,6 @@ void vControlTask(void *pvParameters)
 
         /* persist learned/calibration data to the flash ring with hysteresis
          * (no-op when the ring is disabled or nothing has changed enough) */
-        live_store_tick((uint32_t)millis());
+        if (!g_calib_edit_active) live_store_tick((uint32_t)millis());
     }
 }

@@ -393,6 +393,9 @@ static void log_common_settings_values(void)
         cfg_saw_mode(),
         cfg_onoff(g_warmup_enable),
         cfg_onoff(g_svin_enabled));
+    gpsdo_logf(GPSDO_LOG_INFO, "CONFIG",
+               "PPS timing settings: automatic compensation requested %s, manual offset %+ld ns.",
+               cfg_onoff(g_ppt_auto), (long)g_ppt_manual_ns);
 }
 
 static void log_misc_settings_values(void)
