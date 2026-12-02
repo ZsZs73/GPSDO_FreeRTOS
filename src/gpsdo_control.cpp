@@ -54,6 +54,7 @@ bool   g_report_paused  = false;
 bool   g_svin_enabled   = true;    /* true = run survey-in on timing module */
 
 volatile bool     g_calib_active    = false;
+volatile bool     g_calib_edit_active = false;
 /* Which calibration is running — the status line names the procedure instead
  * of a generic "CAL", since CT and LC take very different times and a user
  * watching a long countdown should know which one they started. */
@@ -376,16 +377,11 @@ static bool ct_measure3(uint16_t pa, uint16_t pb, uint16_t pc,
     return true;
 }
 
-/* Every CT failure exits the same way: put the loop's code back, drop the
- * event bit, leave the coefficients untouched. The message is the caller's
- * to print — it knows what went wrong, this only knows how to leave. */
+/* Every CT failure restores the loop's code and leaves the coefficients
+ * untouched. The control task releases the calibration request after return. */
 static void ct_fail(void)
 {
     gpsdo_dac_write16(gCtrl.pwm_output);
-    xEventGroupClearBits(xSysEvents, EVT_NEED_CT);
-    g_calib_active = false;
-    g_calib_kind   = CALIB_NONE;
-    g_calib_remaining = 0;
 }
 
 /* ======================================================================
@@ -563,10 +559,7 @@ static void do_calibrate_tune(void)
      * stale pre-calibration state. */
     algo_request_restart();
 
-    xEventGroupClearBits(xSysEvents, EVT_NEED_CT);
-    g_calib_active = false;
-    g_calib_kind   = CALIB_NONE;
-    g_calib_remaining = 0;
+    calib_status_setf("saving plant calibration");
     /* Auto-save the hardware fact CT just measured. hw_cal_save() preserves
      * the already-loaded LTIC and digital timing calibration in REC_HW_CAL, while the new
      * centred PWM is saved independently as live operating state. */
@@ -858,10 +851,6 @@ static __attribute__((noinline)) void do_ltic_calibrate(void)
             if (!arm_picdiv_and_wait()) {
                 gpsdo_log_event(GPSDO_LOG_ERROR, "CAL", "LTIC calibration failed: picDIV could not be armed.");
                 gpsdo_dac_write16(saved_pwm);
-                xEventGroupClearBits(xSysEvents, EVT_NEED_LTIC_CAL);
-                g_calib_active = false;
-                g_calib_kind = CALIB_NONE;
-                g_calib_remaining = 0;
                 return;
             }
             wait_secs_pwm(2, saved_pwm);
@@ -1058,10 +1047,6 @@ static __attribute__((noinline)) void do_ltic_calibrate(void)
             if (!arm_picdiv_and_wait()) {
                 gpsdo_log_event(GPSDO_LOG_ERROR, "CAL", "LTIC calibration failed: picDIV could not be armed.");
                 gpsdo_dac_write16(saved_pwm);
-                xEventGroupClearBits(xSysEvents, EVT_NEED_LTIC_CAL);
-                g_calib_active = false;
-                g_calib_kind = CALIB_NONE;
-                g_calib_remaining = 0;
                 return;
             }
 
@@ -1087,10 +1072,6 @@ static __attribute__((noinline)) void do_ltic_calibrate(void)
                 gpsdo_log_event(GPSDO_LOG_ERROR, "CAL",
                                 "LTIC calibration failed: detector phase did not enter the usable ramp within 120 s.");
                 gpsdo_dac_write16(saved_pwm);
-                xEventGroupClearBits(xSysEvents, EVT_NEED_LTIC_CAL);
-                g_calib_active = false;
-                g_calib_kind = CALIB_NONE;
-                g_calib_remaining = 0;
                 return;
             }
 
@@ -1286,8 +1267,6 @@ static __attribute__((noinline)) void do_ltic_calibrate(void)
                                                   ramp_endpoint_rate);
     if (rate_fault) {
         gpsdo_dac_write16(saved_pwm);
-        xEventGroupClearBits(xSysEvents, EVT_NEED_LTIC_CAL);
-        g_calib_active = false; g_calib_kind = CALIB_NONE; g_calib_remaining = 0;
         gpsdo_logf(GPSDO_LOG_ERROR, "CAL",
                    "LTIC calibration failed: %s; sweep rate not verified, result not saved.",
                    rate_fault);
@@ -1328,8 +1307,6 @@ static __attribute__((noinline)) void do_ltic_calibrate(void)
         gpsdo_log_event(GPSDO_LOG_ERROR, "CAL",
                         "LTIC calibration failed: too few usable transit points; previous calibration unchanged.");
         gpsdo_dac_write16(saved_pwm);
-        xEventGroupClearBits(xSysEvents, EVT_NEED_LTIC_CAL);
-        g_calib_active = false; g_calib_kind = CALIB_NONE; g_calib_remaining = 0;
         return;
     }
 
@@ -1791,8 +1768,7 @@ static __attribute__((noinline)) void do_ltic_calibrate(void)
         gFreq.flush_requested = true;
         xSemaphoreGive(xFreqMutex);
     }
-    xEventGroupClearBits(xSysEvents, EVT_NEED_LTIC_CAL);
-    g_calib_active = false; g_calib_kind = CALIB_NONE; g_calib_remaining = 0;
+    calib_status_setf("validating and saving detector calibration");
 
     {
         bool span_sane = span > 0.30 && span <= 3.4;   /* ramp: expect ~1.5-3 V */
@@ -2170,6 +2146,17 @@ static void log_reference_recovery_handoff(double avg100, uint8_t algo)
         freq_sign, freq_whole, freq_frac, (unsigned)algo);
 }
 
+/* Keep calibration busy through result installation, persistence and failure
+ * recovery. In particular, a CLI write must not invalidate an in-flight LC
+ * result or race the shared CT/LTIC/digital flash record. */
+static void calibration_finished(EventBits_t request)
+{
+    g_calib_remaining = 0;
+    g_calib_kind = CALIB_NONE;
+    g_calib_active = false;
+    xEventGroupClearBits(xSysEvents, request);
+}
+
 void vControlTask(void *pvParameters)
 {
     (void)pvParameters;
@@ -2214,8 +2201,14 @@ void vControlTask(void *pvParameters)
             xEventGroupSetBits(xSysEvents, EVT_NEED_CT);
         }
 
-        if (xEventGroupGetBits(xSysEvents) & EVT_NEED_CT)
+        if (xEventGroupGetBits(xSysEvents) & EVT_NEED_CT) {
+            if (g_calib_edit_active) {
+                vTaskDelay(pdMS_TO_TICKS(10));
+                continue;
+            }
             do_calibrate_tune();
+            calibration_finished(EVT_NEED_CT);
+        }
 
 #ifdef GPSDO_LTIC
         /* CT provides the plant slope used by LC, so never auto-run LC first. */
@@ -2230,9 +2223,14 @@ void vControlTask(void *pvParameters)
         }
 
         if (xEventGroupGetBits(xSysEvents) & EVT_NEED_LTIC_CAL) {
+            if (g_calib_edit_active) {
+                vTaskDelay(pdMS_TO_TICKS(10));
+                continue;
+            }
             do_ltic_calibrate();
             if (!s_lc_last_passed)
                 handle_lc_failure();
+            calibration_finished(EVT_NEED_LTIC_CAL);
         }
 #endif
 

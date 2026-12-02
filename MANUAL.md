@@ -456,7 +456,7 @@ Use `LC` for routine service recalibration; it retains the existing anchor. Use 
 
 When digital PPS capture is available, `LC` and `LC R` use one sweep for both LTIC and digital TIC calibration. The two measurement paths, calibration models and readout commands remain separate. Passing PICPPS and UTCPPS delays at LRV are saved automatically and restored on reboot. Each digital result is checked independently; a failed or missing result does not invalidate a passing analog calibration.
 
-A successful LC replaces the digital results, marking a failed or missing fit unavailable instead of keeping an older delay. A failed analog LC keeps the previous valid calibration, including its associated digital delays. Manual changes to LNV, LRV, LRN or LPOL invalidate digital calibration in RAM until LC is run again. LNV/LRV changes are RAM-only until a later hardware-calibration save; LRN/LPOL request a save.
+A successful LC replaces the digital results, marking a failed or missing fit unavailable instead of keeping an older delay. A failed analog LC keeps the previous valid calibration, including its associated digital delays. Manual changes to LNV, LRV, LRN or LPOL invalidate digital calibration in RAM until LC is run again. LNV/LRV changes are RAM-only until a later hardware-calibration save; LRN/LPOL request a save. Manual writes to `LNV`, `LRV` (including `LZO`), `LRN` and `LPOL` are rejected while CT or LC is pending or running, including result saving and failure recovery. Read-only queries remain available.
 
 If upgrading from firmware without saved digital timing calibration, use `LC` to measure it when needed. Missing digital calibration does not prevent normal discipline. The saved delays are not yet used for automatic GPSPPS timing adjustment.
 

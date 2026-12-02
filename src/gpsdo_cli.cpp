@@ -103,6 +103,39 @@ static void cli_reject(const char *msg)
     cli_putln(msg);
 }
 
+/* Reserve a manual LTIC write until its handler (including any flash save)
+ * returns. Control defers automatic calibration while the reservation is held.
+ * Check pending requests as well as running calibration; the short critical
+ * section closes the gap between the check and the reservation. */
+class CliLticEditGuard {
+public:
+    explicit CliLticEditGuard(bool requested) : held_(false), allowed_(!requested)
+    {
+        if (!requested) return;
+        taskENTER_CRITICAL();
+        if (!g_calib_active && !g_calib_edit_active &&
+            !(xEventGroupGetBits(xSysEvents) & (EVT_NEED_CT | EVT_NEED_LTIC_CAL))) {
+            g_calib_edit_active = true;
+            held_ = allowed_ = true;
+        }
+        taskEXIT_CRITICAL();
+    }
+    ~CliLticEditGuard()
+    {
+        if (held_) {
+            taskENTER_CRITICAL();
+            g_calib_edit_active = false;
+            taskEXIT_CRITICAL();
+        }
+    }
+    bool allowed() const { return allowed_; }
+    CliLticEditGuard(const CliLticEditGuard &) = delete;
+    CliLticEditGuard &operator=(const CliLticEditGuard &) = delete;
+private:
+    bool held_;
+    bool allowed_;
+};
+
 static const char *cli_saw_mode_name(uint8_t mode)
 {
     return (mode == QERR_MODE_ON) ? "1 (on, default)" : "0 (off)";
@@ -1313,6 +1346,16 @@ static void dispatch(char *line)
                 cli_putln(msg);
             }
         }
+        return;
+    }
+
+    /* Reserve only writes; read-only queries remain available throughout CT/LC. */
+    const bool ltic_edit = arg != NULL &&
+        (cli_ieq(verb, "LNV") || cli_ieq(verb, "LRV") || cli_ieq(verb, "LZO") ||
+         cli_ieq(verb, "LRN") || cli_ieq(verb, "LPOL"));
+    const CliLticEditGuard ltic_edit_guard(ltic_edit);
+    if (!ltic_edit_guard.allowed()) {
+        cli_reject("Busy: calibration requested or running; wait for CT/LC to finish before changing LTIC calibration.");
         return;
     }
 

@@ -242,6 +242,7 @@ extern bool   g_svin_enabled;         /* true = run survey-in on timing rx */
 #define CALIB_LC     3u   /* LC — LTIC detector self-calibration */
 
 extern volatile bool     g_calib_active;     /* true while CT/LC running */
+extern volatile bool     g_calib_edit_active; /* CLI LTIC write in progress */
 extern volatile uint8_t  g_calib_kind;       /* CALIB_* — which one         */
 extern volatile uint16_t g_calib_remaining;  /* seconds left in this step */
 
