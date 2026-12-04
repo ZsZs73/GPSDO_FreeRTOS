@@ -20,18 +20,9 @@ Real hardware use gradually led to different priorities. The aim is to keep the 
 
 A major goal is that the GPSDO can be used as an appliance. Someone should be able to power it up, see what it is doing, understand whether it is waiting for GPS, acquiring, frequency-locked, phase-locked or in holdover, and diagnose common problems without needing to understand the source code or the details of the control algorithms.
 
-The fork therefore focuses on:
+The fork prioritizes reliable hardware operation, clear operator feedback and automatic calibration where appropriate. It deliberately limits the supported hardware and algorithms to those needed for the board actually built.
 
-- clear operator-visible control and lock states
-- concise, human-readable diagnostics
-- reliable calibration and hardware checks
-- sensible defaults and automation where it helps
-- automatic recovery of missing hardware calibration
-- more robust PPS handling, so brief interruptions do not immediately force a control-state change
-- bumpless handoffs between already-locked discipline algorithms, preserving the established OCXO operating point so changing algorithms does not cause an avoidable PWM step
-- a simpler feature set matched to the hardware actually built
-
-Useful upstream fixes and algorithm improvements are still brought in when they fit this hardware and these goals.
+Useful upstream fixes and algorithm improvements are still brought in when they fit these goals. The [features developed in this fork](#features-developed-in-this-fork) are described separately below.
 
 ## Versioning
 
@@ -43,21 +34,32 @@ Where upstream discipline algorithms, measurement methods, calibration procedure
 
 The `zz` suffix distinguishes this fork from the original upstream firmware.
 
-## Current fork highlights
+## Features developed in this fork
 
-Recent work has focused on making the GPSDO behave more like an appliance:
+The following contributions build on the upstream GPSDO firmware, discipline algorithms, picDIV and LTIC design.
 
-- missing OCXO calibration is detected and `CT` is started automatically
-- missing LTIC calibration, or a missing UTCPPS delay measurement needed for automatic compensation, triggers `LC` automatically
-- the post-warmup frequency qualification is always built from fresh data
-- the operator-facing control states clearly distinguish waiting, discipline and holdover
-- `ACQ`, `FLCK` and `PLCK` report lock state separately from the control state
-- lock states change only after the required conditions have been met, avoiding rapid changes between states; Algorithm 0 reports frequency lock only, and the OLED and serial reports show the same lock state even after reports have been paused
-- discrete events, results, warnings and errors use `LOG1`
-- changing calibration activity is shown in the normal 1 Hz telemetry
-- loss of a previously established GPS reference enters holdover instead of being treated like first acquisition; reference restoration and return to active discipline are logged separately
-- only the algorithms used by this fork are exposed: 0, 11, 12 and 13
-- self-measuring PPS timing and automatic UTCPPS delay compensation; see [Features developed in this fork](#features-developed-in-this-fork)
+### Algorithm-independent control and lock states
+
+This fork separates what the GPSDO is doing from the quality of its frequency and phase lock, independently of the internal states of the selected discipline algorithm.
+
+- **Control states:** Distinguish warm-up, calibration, waiting for GPS fix, waiting for GPSPPS, frequency qualification, active discipline and holdover.
+- **Independent lock qualification:** `ACQ`, `FLCK` and `PLCK` are determined from measured frequency and phase quality rather than algorithm-private lock indicators.
+- **Stable lock reporting:** Separate entry and exit thresholds and qualification times avoid rapid changes between lock states. Qualification starts only during active discipline.
+- **Consistent operator feedback:** The OLED and serial reports share the same lock classification, even when serial reporting has been paused. Algorithm 0 reports frequency lock only; internal algorithm states remain available for diagnosis.
+
+The operator can therefore distinguish between a GPSDO that is actively disciplining its oscillator and one that has actually achieved frequency or phase lock.
+
+### Automatic startup and calibration qualification
+
+- **Automatic calibration:** Missing OCXO or LTIC hardware calibration is detected and the existing `CT` and `LC` procedures are run in the required order, once their prerequisites are satisfied.
+- **Fresh frequency qualification:** Frequency measurements collected during warm-up are discarded; the 100-second qualification window is rebuilt before discipline starts.
+- **Safe fallback:** Valid OCXO calibration is required before steering, and a failed initial LTIC calibration falls back to frequency-only operation rather than enabling phase discipline with invalid calibration.
+
+### Reference recovery and bumpless control handoffs
+
+- **Reference loss and recovery:** Brief interruptions of the GPS reference are tolerated before holdover is triggered. Loss of an established GPS reference enters holdover rather than restarting initial acquisition. Reference restoration and return to active discipline are reported separately.
+- **Preserved phase reference:** Algorithms 11–13 retain the running PICPPS during reference recovery instead of re-arming picDIV unnecessarily. Algorithm 0 waits for frequency recovery before re-arming.
+- **Bumpless algorithm handoffs:** When switching between already-locked phase-discipline algorithms, the established OCXO operating point is preserved to avoid unnecessary PWM steps. The upstream control equations and normal acquisition paths are retained where practical.
 
 ### Improved LTIC self-calibration
 
@@ -68,14 +70,10 @@ The aim is to obtain more consistent and trustworthy calibration results without
 - **More reliable sensitivity measurement:** LC uses a series of frequency-counter readings rather than relying only on the start and end readings to estimate how quickly the phase changes. This reduces errors caused by the limited resolution of the counter.
 - **Protection against bad calibration:** LC checks that the measurements are trustworthy and cover the required part of the detector's operating range. If recalibration fails, the last valid calibration is kept.
 - **Stable phase-lock target:** Normal `LC` recalculates the detector sensitivity and range without moving the saved LTIC reference voltage (LRV). The first calibration chooses this voltage automatically. `LC R` deliberately chooses a new one, for example after a hardware change.
-- **Direct PPS delay measurement:** When digital capture is fitted, LC uses the same phase sweep for analog and digital measurements, while retaining separate calibration models. See the fork-developed PPS timing features below.
+- **Direct PPS delay measurement:** When digital capture is fitted, LC uses the same phase sweep for analog and digital measurements, while retaining separate calibration models. See [Digital PPS measurement and automatic UTCPPS delay compensation](#digital-pps-measurement-and-automatic-utcpps-delay-compensation).
 - **Clearer diagnostics:** Calibration messages explain what was measured, whether corrections were used, and whether the result was saved or the previous calibration kept.
 
-The final firmware passed two consecutive calibrations with the same operating point, and restored the saved calibration after a restart. These improvements make calibration more dependable; their effect on absolute PPS timing accuracy and long-term frequency stability has not yet been measured independently.
-
-## Features developed in this fork
-
-The following contributions were developed in this fork, building on the upstream GPSDO, picDIV and LTIC design rather than replacing the upstream discipline algorithms.
+Two consecutive hardware calibrations succeeded with the same LTIC reference voltage, and the saved calibration was restored after a restart.
 
 ### Digital PPS measurement and automatic UTCPPS delay compensation
 
@@ -89,6 +87,16 @@ Phase lock at the LTIC reference voltage (LRV) does not by itself align the fron
 Use `PPD` for live digital delays, `PPL` for the saved digital calibration, `LL` for analog LTIC calibration and `PPT` for timing compensation. See [PPS delay measurement](MANUAL.md#pps-delay-measurement-ppd) and [Useful commands](MANUAL.md#15-useful-commands).
 
 Hardware tests have verified repeatable delay calibration, automatic compensation and restoration after reboot. Absolute UTC alignment has not yet been verified against an independent timing reference.
+
+### Persistent settings and calibration architecture
+
+The persistence layer separates user settings, board-specific hardware calibration, learned operating values and per-algorithm settings into independently owned records. This prevents older duplicate values from overriding current calibration or configuration. Flash-ring recycling preserves the newest valid record of each domain.
+
+### Operator diagnostics and remote monitoring
+
+- **Startup diagnostics:** Hardware checks, receiver identification and capability reporting make startup problems easier to diagnose.
+- **Structured event reporting:** `LOG1` carries discrete events, results, warnings and errors, while the normal 1 Hz telemetry reports live state and calibration progress. The two serve different purposes without requiring the operator to interpret algorithm internals.
+- **Remote tuner connection:** The existing PC tuner supports raw TCP serial bridges (`ser2net`) in addition to local serial ports, using the same monitoring, plotting and command interface.
 
 ## Hardware
 
